@@ -1,0 +1,11 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "references": {
+    "cpa-plugins": {
+      "path": "~/cpa-quota-api-extension"
+    },
+    "k8s-conf": {
+      "path": "~/k8s-conf"
+    }
+  }
+}
