@@ -57,6 +57,9 @@ type Options struct {
 	// Upstreams names the stub Upstreams to start. Values templates reach
 	// them with {{ upstream "<name>" }}.
 	Upstreams []string
+	// Handlers overrides the default handler of the named stub Upstreams
+	// from the start, so it also answers the Gateway's boot-time model listing.
+	Handlers map[string]http.Handler
 	// Values are extra values templates, relative to the e2e directory,
 	// applied after testdata/site-values.yaml.tmpl.
 	Values []string
@@ -69,6 +72,7 @@ type Gateway struct {
 
 	t         *testing.T
 	upstreams map[string]*Upstream
+	env       map[string]string
 }
 
 // templateData is what values templates can reference.
@@ -111,6 +115,9 @@ func Start(t *testing.T, opts Options) *Gateway {
 			t.Fatalf("stub Upstream name %q is taken", name)
 		}
 		u := newUpstream(name)
+		if h, ok := opts.Handlers[name]; ok {
+			u.Handle(h)
+		}
 		t.Cleanup(u.close)
 		g.upstreams[name] = u
 	}
@@ -137,6 +144,7 @@ func Start(t *testing.T, opts Options) *Gateway {
 	}
 	t.Cleanup(func() { _ = nw.Remove(ctx) })
 
+	g.env = env
 	g.startPostgres(ctx, nw, cfg, env)
 	g.startMinIO(ctx, nw, cfg, env)
 	hostIP := g.startHostTunnel(ctx, nw)
@@ -152,6 +160,10 @@ func (g *Gateway) Upstream(name string) *Upstream {
 	}
 	return u
 }
+
+// Env returns the value the Gateway container got for an env var, including
+// the random values the harness generated for Secret references.
+func (g *Gateway) Env(name string) string { return g.env[name] }
 
 func (g *Gateway) render(extra []string, data templateData) *rendered {
 	t := g.t

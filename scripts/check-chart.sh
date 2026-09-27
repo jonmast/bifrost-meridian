@@ -3,7 +3,7 @@
 # then assert on the render:
 #   - the Gateway runs the image under test
 #   - every Plugin the chart enables exists in that image
-#   - no Secret objects are rendered
+#   - no Secret objects are rendered, and Meridian's PVC is the only volume
 #   - Secret references use the fixed names
 #   - the otel plugin traces to Phoenix as the chart intends
 # Extra values files (e.g. ones enabling Plugins) may follow the image.
@@ -17,7 +17,7 @@ repo=${image%:*}
 tag=${image##*:}
 root=$(cd "$(dirname "$0")/.." && pwd)
 chart="$root/charts/bifrost-meridian"
-secret_names="bifrost-secrets bifrost-postgres-credentials postgres-superuser bifrost-phoenix-key"
+secret_names="bifrost-secrets bifrost-postgres-credentials postgres-superuser bifrost-phoenix-key meridian-api-key meridian-claude-token"
 
 for f in "$@"; do
 	set -- "$@" -f "$f"
@@ -49,8 +49,9 @@ fail() {
 secrets=$(yq ea -N 'select(.kind == "Secret") | .metadata.name' "$out")
 [ -z "$secrets" ] || fail "chart renders Secret objects: $secrets"
 
-volumes=$(yq ea -N 'select(.kind == "PersistentVolumeClaim" or .kind == "StatefulSet") | .metadata.name' "$out")
-[ -z "$volumes" ] || fail "chart renders a PVC or StatefulSet: $volumes"
+# Meridian's $HOME PVC is the only volume.
+volumes=$(yq ea -N 'select((.kind == "PersistentVolumeClaim" and .metadata.name != "meridian") or .kind == "StatefulSet") | .metadata.name' "$out")
+[ -z "$volumes" ] || fail "chart renders an unexpected PVC or StatefulSet: $volumes"
 
 deploy='select(.kind == "Deployment" and .metadata.labels["app.kubernetes.io/name"] == "bifrost")'
 gateway_image=$(yq ea -N "$deploy | .spec.template.spec.containers[] | select(.name == \"bifrost\") | .image" "$out")
