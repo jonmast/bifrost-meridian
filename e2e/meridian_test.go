@@ -3,35 +3,14 @@
 package e2e
 
 import (
-	"io"
 	"net/http"
 	"strings"
 	"testing"
 )
 
-// meridianStub answers like Meridian's Anthropic-compatible API.
-func meridianStub(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	if strings.HasSuffix(r.URL.Path, "/models") {
-		_, _ = io.WriteString(w, `{"data": [{"type": "model", "id": "claude-sonnet-4-5", "display_name": "Claude Sonnet 4.5", "created_at": "2025-09-29T00:00:00Z"}], "has_more": false}`)
-		return
-	}
-	_, _ = io.WriteString(w, `{
-  "id": "msg_stub",
-  "type": "message",
-  "role": "assistant",
-  "model": "claude-sonnet-4-5",
-  "content": [{"type": "text", "text": "hello from meridian stub"}],
-  "stop_reason": "end_turn",
-  "usage": {"input_tokens": 1, "output_tokens": 4}
-}`)
-}
-
 func TestClaudePassthroughReachesMeridianWithBareHeaders(t *testing.T) {
 	gw := Start(t, Options{
 		Upstreams: []string{"meridian"},
-		Handlers:  map[string]http.Handler{"meridian": http.HandlerFunc(meridianStub)},
-		Values:    []string{"testdata/meridian-values.yaml.tmpl"},
 	})
 	meridian := gw.Upstream("meridian")
 	vk := gw.CreateVirtualKey("e2e-claude")

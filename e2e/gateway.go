@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"text/template"
@@ -42,6 +43,13 @@ const (
 	hostAlias = "e2e-host"
 	// traceCollector is the harness-owned stub standing in for Phoenix.
 	traceCollector = "trace-collector"
+	// egressGuard is the harness-owned HTTP(S) proxy the Gateway is given for
+	// every host that isn't a harness container or stub. Any request it sees
+	// is an attempted call to the internet and fails the test.
+	egressGuard = "egress-guard"
+	// datasheet stands in for getbifrost.ai's pricing, model parameter and
+	// MCP catalog feeds, which the Gateway fetches at startup.
+	datasheet = "datasheet"
 
 	// Env vars the upstream chart fills from the MinIO Secret. They are
 	// optional refs in the chart, so the harness supplies them explicitly.
@@ -82,6 +90,7 @@ type templateData struct {
 	PostgresPort      int
 	MinIOEndpoint     string
 	TraceCollectorURL string
+	DatasheetURL      string
 }
 
 // Image is the Gateway image under test (E2E_IMAGE, default bifrost-meridian:dev).
@@ -111,11 +120,34 @@ func Start(t *testing.T, opts Options) *Gateway {
 	collector.Handle(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	t.Cleanup(collector.close)
 	g.upstreams[traceCollector] = collector
-	for _, name := range opts.Upstreams {
+	guard := newUpstream(egressGuard)
+	guard.Handle(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "e2e: outbound call to a non-stub host", http.StatusForbidden)
+	}))
+	t.Cleanup(guard.close)
+	g.upstreams[egressGuard] = guard
+	sheet := newUpstream(datasheet)
+	sheet.Handle(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/mcp-library" {
+			_, _ = io.WriteString(w, `{"servers": []}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	t.Cleanup(sheet.close)
+	g.upstreams[datasheet] = sheet
+	for _, name := range append(append([]string(nil), DefaultUpstreams...), opts.Upstreams...) {
 		if _, taken := g.upstreams[name]; taken {
+			if slices.Contains(DefaultUpstreams, name) {
+				continue // a test may list a default stub it asserts on
+			}
 			t.Fatalf("stub Upstream name %q is taken", name)
 		}
 		u := newUpstream(name)
+		if h, ok := defaultHandlers[name]; ok {
+			u.Handle(h)
+		}
 		if h, ok := opts.Handlers[name]; ok {
 			u.Handle(h)
 		}
@@ -124,10 +156,11 @@ func Start(t *testing.T, opts Options) *Gateway {
 	}
 
 	r := g.render(opts.Values, templateData{
-		PostgresHost:  postgresAlias,
-		PostgresPort:  5432,
+		PostgresHost:      postgresAlias,
+		PostgresPort:      5432,
 		MinIOEndpoint:     "http://" + minioAlias + ":9000",
 		TraceCollectorURL: collector.URL + "/v1/traces",
+		DatasheetURL:      sheet.URL,
 	})
 
 	env, err := resolveEnv(r.Env)
@@ -138,6 +171,10 @@ func Start(t *testing.T, opts Options) *Gateway {
 	if err := json.Unmarshal(r.ConfigJSON, &cfg); err != nil {
 		t.Fatalf("parse rendered config.json: %v", err)
 	}
+	if err := checkProvidersStubbed(cfg); err != nil {
+		t.Fatal(err)
+	}
+	g.guardEgress(env)
 
 	nw, err := network.New(ctx)
 	if err != nil {
@@ -151,6 +188,48 @@ func Start(t *testing.T, opts Options) *Gateway {
 	hostIP := g.startHostTunnel(ctx, nw)
 	g.startGateway(ctx, nw, r.ConfigJSON, env, hostIP)
 	return g
+}
+
+// DefaultUpstreams are the stubs every Gateway gets, one per provider the
+// chart enables by default. testdata/site-values.yaml.tmpl points each
+// provider at its stub so no test reaches a real Upstream.
+var DefaultUpstreams = []string{"opencode-go", "meridian"}
+
+// defaultHandlers answer for default stubs that don't speak the OpenAI API,
+// including the Gateway's boot-time model listing.
+var defaultHandlers = map[string]http.Handler{"meridian": http.HandlerFunc(meridianStub)}
+
+// checkProvidersStubbed fails if any provider in the rendered config would
+// reach a host other than a harness stub. Provider clients don't all honour
+// the proxy env, so this is checked statically.
+func checkProvidersStubbed(cfg gatewayConfig) error {
+	for name, p := range cfg.Providers {
+		u, err := url.Parse(p.NetworkConfig.BaseURL)
+		if err != nil || u.Hostname() != hostAlias {
+			return fmt.Errorf("provider %s base_url %q is not a stub Upstream; point it at one in testdata/site-values.yaml.tmpl (and add it to DefaultUpstreams)", name, p.NetworkConfig.BaseURL)
+		}
+	}
+	return nil
+}
+
+// guardEgress routes the Gateway's proxy-aware HTTP clients through the egress
+// guard, exempting harness containers and stubs, and fails the test if the
+// guard saw any request.
+func (g *Gateway) guardEgress(env map[string]string) {
+	guard := g.upstreams[egressGuard]
+	noProxy := strings.Join([]string{hostAlias, postgresAlias, minioAlias, "localhost", "127.0.0.1"}, ",")
+	// Uppercase only: Go reads these, while the image's busybox wget
+	// HEALTHCHECK reads only the lowercase ones and ignores no_proxy.
+	env["HTTP_PROXY"], env["HTTPS_PROXY"], env["NO_PROXY"] = guard.URL, guard.URL, noProxy
+	g.t.Cleanup(func() {
+		var hosts []string
+		for _, r := range guard.Requests() {
+			hosts = append(hosts, r.Host)
+		}
+		if len(hosts) > 0 {
+			g.t.Errorf("Gateway tried to reach non-stub hosts: %v", hosts)
+		}
+	})
 }
 
 // Upstream returns the stub Upstream started under name.
@@ -227,6 +306,11 @@ func randomSecret() string {
 }
 
 type gatewayConfig struct {
+	Providers map[string]struct {
+		NetworkConfig struct {
+			BaseURL string `json:"base_url"`
+		} `json:"network_config"`
+	} `json:"providers"`
 	ConfigStore struct {
 		Config postgresConfig `json:"config"`
 	} `json:"config_store"`

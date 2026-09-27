@@ -62,18 +62,46 @@ bifrost:
       enableLogging: true
       disableContentLogging: false
       logRetentionDays: 30
-      # A set allowlist drops every client header it doesn't list.
+      # A set allowlist drops every header it doesn't list, and forwards the
+      # listed ones to the Upstream under their bare names. Covers every
+      # header the Upstreams rely on (spec #22).
       headerFilterConfig:
         allowlist:
-          - user-agent
-          - x-meridian-agent
-          - anthropic-beta
-          - x-request-id
-          - x-bifrost-meridian-canary
+          # OpenCode session headers: Go needs x-opencode-session for sticky
+          # routing, prompt caching and usage accounting.
           - x-opencode-session
           - x-opencode-request
           - x-opencode-client
           - x-opencode-project
+          # Meridian's client-adapter detection and session resume.
+          - user-agent
+          - x-meridian-agent
+          - anthropic-beta
+          - x-request-id
+          # hello-world canary Plugin.
+          - x-bifrost-meridian-canary
+    # OpenCode Go, served on /v1 as opencode-go/<model>. Default base URL
+    # https://opencode.ai/zen/go.
+    providers:
+      opencode-go:
+        keys:
+          - name: opencode-go
+            value: env.OPENCODE_GO_API_KEY
+            models: ["*"]
+            weight: 1
+      # Meridian takes the anthropic slot. Clients reach it through
+      # /anthropic_passthrough with unprefixed Claude model IDs.
+      anthropic:
+        keys:
+          - name: meridian
+            value: env.MERIDIAN_API_KEY
+            models: ["*"]
+            weight: 1
+        network_config:
+          base_url: http://meridian:3456
+          # Meridian is a ClusterIP Service; without this the Gateway returns a bare 502.
+          allow_private_network: true
+          default_request_timeout_in_seconds: 600
     plugins:
       # Enabled subset of the Plugins built into the image. Each entry:
       #   {name: <dir>, enabled: true, path: /app/plugins/<dir>.so, config: {}}
@@ -110,20 +138,10 @@ bifrost:
         existingSecret: meridian-api-key
         key: api-key
         envVar: MERIDIAN_API_KEY
-    providers:
-      # Meridian takes the anthropic slot. Clients reach it through
-      # /anthropic_passthrough with unprefixed Claude model IDs.
-      anthropic:
-        keys:
-          - name: meridian
-            value: env.MERIDIAN_API_KEY
-            models: ["*"]
-            weight: 1
-        network_config:
-          base_url: http://meridian:3456
-          # Meridian is a ClusterIP Service; without this the Gateway returns a bare 502.
-          allow_private_network: true
-          default_request_timeout_in_seconds: 600
+      opencode-go:
+        existingSecret: bifrost-secrets
+        key: opencode_go_api_key
+        envVar: OPENCODE_GO_API_KEY
 
   storage:
     mode: postgres

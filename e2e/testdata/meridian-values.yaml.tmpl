@@ -1,8 +1,0 @@
-# Test-only: point the chart's anthropic provider (Meridian) at the "meridian"
-# stub. Everything else, including the key and header allowlist, is the chart default.
-bifrost:
-  bifrost:
-    providers:
-      anthropic:
-        network_config:
-          base_url: {{ upstream "meridian" }}
