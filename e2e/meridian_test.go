@@ -49,6 +49,9 @@ func TestClaudePassthroughReachesMeridianWithBareHeaders(t *testing.T) {
 		"user-agent":         "opencode/1.2.3 e2e",
 		"anthropic-beta":     "interleaved-thinking-2025-05-14",
 		"x-request-id":       "req-e2e-27",
+		"x-opencode-request": "req_e2e",
+		"x-opencode-client":  "cli",
+		"x-opencode-project": "proj_e2e",
 	}
 	for k, v := range forwarded {
 		req.Header.Set(k, v)
@@ -74,6 +77,10 @@ func TestClaudePassthroughReachesMeridianWithBareHeaders(t *testing.T) {
 			t.Errorf("stub Meridian saw %s = %q, want %q", k, v, want)
 		}
 	}
+
+	// Bifrost doesn't apply header_filter_config to passthrough: every client
+	// header except credentials and hop-by-hop ones reaches Meridian, so
+	// there is no "unlisted header is dropped" assertion here. See #65.
 
 	key := gw.Env("MERIDIAN_API_KEY")
 	if key == "" {
