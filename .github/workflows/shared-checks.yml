@@ -71,3 +71,22 @@ jobs:
           export PATH="/tmp/linux-amd64:/tmp:$PATH"
           yq --version | grep -q mikefarah || { echo "check-chart.sh needs mikefarah yq v4"; exit 1; }
           scripts/check-chart.sh bifrost-meridian:ci charts/bifrost-meridian/ci/plugins-values.yaml
+
+      # The Quota Service is its own module, outside go.work.
+      - name: Test Quota Service
+        working-directory: quota-service
+        env:
+          GOWORK: "off"
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Build Quota Service image
+        uses: docker/build-push-action@v6
+        with:
+          context: quota-service
+          platforms: linux/amd64
+          push: false
+          tags: ghcr.io/jonmast/quota-service:ci
+          cache-from: type=gha,scope=quota-service
+          cache-to: type=gha,mode=max,scope=quota-service
