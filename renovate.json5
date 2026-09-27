@@ -23,6 +23,13 @@
       enabled: false,
     },
     {
+      // Must track upstream's transports Dockerfile and share one toolchain with the Plugins.
+      description: 'Gateway Dockerfile base images are re-synced by hand with each Bifrost bump',
+      matchManagers: ['dockerfile'],
+      matchFileNames: ['Dockerfile'],
+      enabled: false,
+    },
+    {
       description: 'Our own images are stamped at release time',
       matchDatasources: ['docker'],
       matchPackageNames: ['ghcr.io/jonmast/**'],
