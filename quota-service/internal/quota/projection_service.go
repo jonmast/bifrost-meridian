@@ -1,0 +1,59 @@
+package quota
+
+import (
+	"context"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// samplesSince returns every sample observed at or after since, grouped by
+// "upstream/window".
+func (s *store) samplesSince(ctx context.Context, since time.Time) (map[string][]Sample, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT upstream, "window", observed_at, utilization, resets_at
+		FROM samples
+		WHERE observed_at >= $1
+		ORDER BY upstream, "window", observed_at`, since)
+	if err != nil {
+		return nil, err
+	}
+	samples, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (Sample, error) {
+		var smp Sample
+		err := r.Scan(&smp.Upstream, &smp.Window, &smp.ObservedAt, &smp.Utilization, &smp.ResetsAt)
+		return smp, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	series := map[string][]Sample{}
+	for _, smp := range samples {
+		key := smp.Upstream + "/" + smp.Window
+		series[key] = append(series[key], smp)
+	}
+	return series, nil
+}
+
+// attachProjections fills projected_exhaustion, verdict and confidence on
+// every projectable window, building each window's profile from its own
+// sample history at query time.
+func (s *Service) attachProjections(ctx context.Context, resp *quotaResponse, now time.Time) error {
+	series, err := s.store.samplesSince(ctx, now.Add(-profileHistory))
+	if err != nil {
+		return err
+	}
+	for name, up := range resp.Upstreams {
+		for id, w := range up.Windows {
+			profile := buildUsageProfile(series[name+"/"+id], s.loc)
+			p := computeWindowProjection(id, w.Utilization, w.ResetsAt, profile, now, s.loc)
+			if p == nil {
+				continue
+			}
+			w.ProjectedExhaustion = p.ProjectedExhaustionAt
+			w.Verdict = &p.Verdict
+			w.Confidence = &p.Confidence
+			up.Windows[id] = w
+		}
+	}
+	return nil
+}
