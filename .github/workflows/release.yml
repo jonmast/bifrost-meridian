@@ -2,9 +2,8 @@ name: Release
 
 # Pushing tag vX.Y.Z (or `gh release create vX.Y.Z`) publishes every artifact
 # at exactly X.Y.Z (ADR 0002, docs/runbooks/release.md). Nothing is committed.
-# To ship another artifact at the same version (Quota Service image, Client
-# Plugin npm package), add a job that needs `version` and add it to the
-# `github-release` job's needs and notes.
+# To ship another artifact at the same version, add a job that needs
+# `version` and add it to the `github-release` job's needs and notes.
 on:
   push:
     tags: ["v*"]
@@ -152,8 +151,54 @@ jobs:
           echo "$GH_TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
           helm push "/tmp/chart/bifrost-meridian-$VERSION.tgz" "$CHART_REGISTRY"
 
+  # Published last: npm versions on GitHub Packages can't be replaced.
+  client-plugin:
+    needs: [version, chart]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    outputs:
+      package: ${{ steps.publish.outputs.package }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.13
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://npm.pkg.github.com
+          scope: "@jonmast"
+      - name: Stamp Client Plugin
+        run: scripts/stamp-client-plugin.sh client-plugin "$VERSION"
+      - name: Build Client Plugin
+        working-directory: client-plugin
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - name: Publish Client Plugin
+        id: publish
+        working-directory: client-plugin
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          name=$(jq -r .name package.json)
+          # Re-runs skip a version that is already published.
+          if npm view "$name@$VERSION" version >/dev/null 2>/tmp/view.err; then
+            echo "$name@$VERSION already published"
+          elif grep -q E404 /tmp/view.err; then
+            npm publish
+          else
+            cat /tmp/view.err
+            exit 1
+          fi
+          echo "package=$name@$VERSION" >> "$GITHUB_OUTPUT"
+
   github-release:
-    needs: [version, gateway-image, quota-image, chart]
+    needs: [version, gateway-image, quota-image, chart, client-plugin]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -165,6 +210,7 @@ jobs:
       BIFROST: ${{ needs.version.outputs.bifrost }}
       DIGEST: ${{ needs.gateway-image.outputs.digest }}
       QUOTA_DIGEST: ${{ needs.quota-image.outputs.digest }}
+      CLIENT_PLUGIN: ${{ needs.client-plugin.outputs.package }}
     steps:
       - name: Create or update GitHub Release
         run: |
@@ -176,6 +222,7 @@ jobs:
           | Gateway image | \`$GATEWAY_IMAGE:$VERSION@$DIGEST\` |
           | Quota Service image | \`$QUOTA_IMAGE:$VERSION@$QUOTA_DIGEST\` |
           | Chart | \`$CHART_REGISTRY/bifrost-meridian\` version \`$VERSION\` |
+          | Client Plugin | \`$CLIENT_PLUGIN\` on GitHub Packages npm |
 
           Image digest: \`$DIGEST\`
 

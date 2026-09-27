@@ -57,6 +57,8 @@ bifrost:
     authConfig:
       isEnabled: false
     client:
+      # Every inference request needs a Virtual Key (x-api-key, Bearer or x-bf-vk).
+      enforceAuthOnInference: true
       enableLogging: true
       disableContentLogging: false
       logRetentionDays: 30
@@ -130,6 +132,37 @@ bifrost:
       sslMode: disable
       existingSecret: bifrost-postgres-credentials
       passwordKey: password
+
+# LAN routes: two Traefik Ingresses on one host (upstream `ingress` stays off).
+# `bifrost-inference` serves inferencePrefixes with no auth (the Gateway
+# enforces Virtual Keys); `bifrost-ui` serves `/` behind forward-auth, covering
+# the dashboard, /api (which returns Virtual Key values), /ws, /metrics and MCP.
+routes:
+  enabled: true
+  host: bifrost.homelab.jonmast.com
+  className: traefik
+  tlsSecret: bifrost-tls
+  clusterIssuer: cf-jonmast
+  # Site: Traefik forward-auth Middleware, as <namespace>-<name>@kubernetescrd.
+  middleware: ""
+  inferencePrefixes:
+    - /v1/
+    - /openai/
+    - /anthropic/
+    - /genai/
+    - /litellm/
+    - /langchain/
+    - /pydanticai/
+    - /bedrock/
+    - /cohere/
+    - /typesafe/
+    - /cursor/
+    - /anthropic_passthrough/
+    - /openai_passthrough/
+    - /azure_passthrough/
+    - /genai_passthrough/
+    - /runware_passthrough/
+    - /chatgpt_passthrough/
 
 # Quota Service: bjw-s app-template, aliased. Its database and role are created
 # by k8s-conf's postgres-init, with credentials in quota-postgres-credentials.

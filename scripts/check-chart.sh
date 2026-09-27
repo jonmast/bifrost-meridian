@@ -6,6 +6,8 @@
 #   - no Secret objects are rendered
 #   - Secret references use the fixed names
 #   - the otel plugin traces to Phoenix as the chart intends
+#   - Virtual Keys are enforced and none are rendered into config.json
+#   - the bifrost-inference and bifrost-ui Ingresses route as intended
 #   - the Quota Service runs $QUOTA_IMAGE (default: the chart's) and its
 #     Ingress serves quota.homelab.jonmast.com over TLS with no middleware
 # Extra values files (e.g. ones enabling Plugins) may follow the image.
@@ -111,6 +113,41 @@ else
 fi
 auth=$(yq ea -N "$deploy | .spec.template.spec.containers[] | select(.name == \"bifrost\") | .env[] | select(.name == \"PHOENIX_OTLP_AUTH\") | .valueFrom.secretKeyRef.name" "$out")
 [ "$auth" = "bifrost-phoenix-key" ] || fail "PHOENIX_OTLP_AUTH comes from '$auth', want Secret bifrost-phoenix-key"
+
+# Virtual Keys: enforced on inference, and none in config.json, so keys made
+# in the dashboard live only in the DB and are never pruned.
+enforce=$(echo "$config" | yq -p json '.client.enforce_auth_on_inference')
+[ "$enforce" = "true" ] || fail "client.enforce_auth_on_inference is '$enforce', want true"
+vks=$(echo "$config" | yq -p json '.governance.virtual_keys')
+[ "$vks" = "null" ] || fail "config.json renders governance.virtual_keys"
+
+# LAN routes: every inference prefix with no middleware, and / behind forward-auth.
+# The prefix list is repeated on purpose, so an edit to the default is deliberate.
+ingress() { yq ea -N "select(.kind == \"Ingress\" and .metadata.name == \"$1\") | $2" "$out"; }
+inference_prefixes="/v1/ /openai/ /anthropic/ /genai/ /litellm/ /langchain/ /pydanticai/ /bedrock/ /cohere/ /typesafe/ /cursor/ /anthropic_passthrough/ /openai_passthrough/ /azure_passthrough/ /genai_passthrough/ /runware_passthrough/ /chatgpt_passthrough/"
+got=$(ingress bifrost-inference '.spec.rules[].http.paths[].path' | tr '\n' ' ')
+[ "$got" = "$inference_prefixes " ] || fail "bifrost-inference paths are '$got', want '$inference_prefixes'"
+got=$(ingress bifrost-inference '.metadata.annotations["traefik.ingress.kubernetes.io/router.middlewares"]')
+[ "$got" = "null" ] || fail "bifrost-inference has middleware '$got', want none"
+got=$(ingress bifrost-ui '.spec.rules[].http.paths[].path')
+[ "$got" = "/" ] || fail "bifrost-ui paths are '$got', want '/'"
+got=$(ingress bifrost-ui '.metadata.annotations["traefik.ingress.kubernetes.io/router.middlewares"]')
+[ "$got" = "bifrost-tinyauth@kubernetescrd" ] || fail "bifrost-ui middleware is '$got', want the site value"
+got=$(ingress bifrost-ui '.metadata.annotations["cert-manager.io/cluster-issuer"]')
+[ "$got" = "cf-jonmast" ] || fail "bifrost-ui cluster-issuer is '$got', want cf-jonmast"
+got=$(ingress bifrost-inference '.metadata.annotations["cert-manager.io/cluster-issuer"]')
+[ "$got" = "null" ] || fail "bifrost-inference also requests the certificate (issuer '$got'); only bifrost-ui should"
+svc=$(yq ea -N 'select(.kind == "Service" and .metadata.labels["app.kubernetes.io/name"] == "bifrost") | .metadata.name' "$out" | head -1)
+for name in bifrost-inference bifrost-ui; do
+	for pair in '.spec.rules[].host:bifrost.homelab.jonmast.com' '.spec.tls[].secretName:bifrost-tls'; do
+		path=${pair%%:*}
+		want=${pair#*:}
+		got=$(ingress "$name" "$path")
+		[ "$got" = "$want" ] || fail "$name $path is '$got', want '$want'"
+	done
+	other=$(ingress "$name" ".spec.rules[].http.paths[].backend.service.name | select(. != \"$svc\")")
+	[ -z "$other" ] || fail "$name routes to '$other', want the Gateway Service '$svc'"
+done
 
 # Quota Service: image, fixed Secret names, and an Ingress with TLS and no auth.
 quota='select(.metadata.labels["app.kubernetes.io/name"] == "quota-service")'
