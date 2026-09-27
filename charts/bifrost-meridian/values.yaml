@@ -65,6 +65,33 @@ bifrost:
       #   {name: <dir>, enabled: true, path: /app/plugins/<dir>.so, config: {}}
       # CI checks every path exists in the image under test.
       custom: []
+      # Built-in otel plugin: traces every request to Phoenix, project `bifrost`,
+      # one trace per OpenCode session. Passthrough spans carry session, latency,
+      # cost and request id, but no prompts, tools or tokens (accepted gap).
+      otel:
+        enabled: true
+        config:
+          service_name: bifrost
+          # Site: Phoenix OTLP/HTTP traces URL, path included (Bifrost doesn't append it).
+          collector_url: ""
+          protocol: http
+          trace_type: genai_extension
+          headers:
+            Authorization: env.PHOENIX_OTLP_AUTH
+            x-project-name: bifrost
+          group_traces_by_session: true
+          # Include mode with no plugins drops every plugin.* span.
+          plugin_span_filter:
+            mode: include
+            plugins: []
+          export_overhead_spans: false
+    # Phoenix isn't a provider: providerSecrets is just upstream's way to inject
+    # an env var from an existing Secret. PHOENIX_OTLP_AUTH holds `Bearer <key>`.
+    providerSecrets:
+      phoenix:
+        existingSecret: bifrost-phoenix-key
+        key: authorization
+        envVar: PHOENIX_OTLP_AUTH
 
   storage:
     mode: postgres

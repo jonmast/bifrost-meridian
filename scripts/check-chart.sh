@@ -5,6 +5,7 @@
 #   - every Plugin the chart enables exists in that image
 #   - no Secret objects are rendered
 #   - Secret references use the fixed names
+#   - the otel plugin traces to Phoenix as the chart intends
 # Extra values files (e.g. ones enabling Plugins) may follow the image.
 # Needs helm, kubeconform, docker and mikefarah yq v4.
 # Usage: scripts/check-chart.sh <repository:tag> [values.yaml...]
@@ -16,7 +17,7 @@ repo=${image%:*}
 tag=${image##*:}
 root=$(cd "$(dirname "$0")/.." && pwd)
 chart="$root/charts/bifrost-meridian"
-secret_names="bifrost-secrets bifrost-postgres-credentials postgres-superuser"
+secret_names="bifrost-secrets bifrost-postgres-credentials postgres-superuser bifrost-phoenix-key"
 
 for f in "$@"; do
 	set -- "$@" -f "$f"
@@ -80,6 +81,30 @@ for pair in INIT_POSTGRES_HOST:host INIT_POSTGRES_USER:user INIT_POSTGRES_DBNAME
 		[ "$init" = "$cfg" ] || fail "postgres-init $var='$init' but $store.$key='$cfg'"
 	done
 done
+
+# Phoenix tracing: the otel plugin's config, and its auth from bifrost-phoenix-key.
+otel=$(echo "$config" | yq -p json -o json -I0 '.plugins // [] | .[] | select(.name == "otel" and .enabled)')
+if [ -z "$otel" ]; then
+	fail "otel plugin not enabled"
+else
+	for pair in \
+		'.config.collector_url:http://phoenix-svc.phoenix.svc.cluster.local:6006/v1/traces' \
+		'.config.protocol:http' \
+		'.config.trace_type:genai_extension' \
+		'.config.headers.Authorization:env.PHOENIX_OTLP_AUTH' \
+		'.config.headers["x-project-name"]:bifrost' \
+		'.config.group_traces_by_session:true' \
+		'.config.plugin_span_filter.mode:include' \
+		'.config.plugin_span_filter.plugins | length:0' \
+		'.config.export_overhead_spans:false'; do
+		path=${pair%%:*}
+		want=${pair#*:}
+		got=$(echo "$otel" | yq -p json "$path")
+		[ "$got" = "$want" ] || fail "otel $path is '$got', want '$want'"
+	done
+fi
+auth=$(yq ea -N "$deploy | .spec.template.spec.containers[] | select(.name == \"bifrost\") | .env[] | select(.name == \"PHOENIX_OTLP_AUTH\") | .valueFrom.secretKeyRef.name" "$out")
+[ "$auth" = "bifrost-phoenix-key" ] || fail "PHOENIX_OTLP_AUTH comes from '$auth', want Secret bifrost-phoenix-key"
 
 plugins=$(echo "$config" | yq -p json '.plugins // [] | .[] | select(.enabled) | .path // ""')
 for path in $plugins; do
