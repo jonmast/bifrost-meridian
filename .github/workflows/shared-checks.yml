@@ -23,6 +23,9 @@ jobs:
           echo "Bifrost submodule at transports/v$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      - name: Test Bifrost bump tag selection
+        run: scripts/latest-bifrost-tag.test.sh
+
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.work

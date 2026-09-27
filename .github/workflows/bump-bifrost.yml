@@ -1,0 +1,95 @@
+name: Bump Bifrost
+
+# Weekly: move the Gateway to the newest stable Bifrost release, paired with
+# the newest upstream bifrost chart, on one rolling PR. Merging releases
+# nothing; releases stay manual tags.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: bump-bifrost
+
+env:
+  BRANCH: bot/bifrost-bump
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          submodules: true
+
+      - name: Test tag selection
+        run: scripts/latest-bifrost-tag.test.sh
+
+      - name: Find newest stable Bifrost tag
+        id: tag
+        run: |
+          tag=$(scripts/latest-bifrost-tag.sh)
+          echo "Newest stable Bifrost release: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.work
+          cache-dependency-path: |
+            plugins/go.sum
+            bifrost/transports/go.sum
+
+      - name: Bump
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          yq --version | grep -q mikefarah || { echo "bump-bifrost.sh needs mikefarah yq v4"; exit 1; }
+          make bump-bifrost
+
+      - name: Push rolling branch
+        id: push
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -eu
+          if git diff --quiet && git diff --cached --quiet; then
+            echo "Already at $TAG with the newest chart; nothing to do."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "$BRANCH"
+          git add -A
+          git commit -m "Bump Bifrost to $TAG"
+          git push --force origin "$BRANCH"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update PR
+        if: steps.push.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -eu
+          title="Bump Bifrost to $TAG"
+          body=.github/PULL_REQUEST_TEMPLATE/bifrost-bump.md
+          pr=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+          # Keep the existing body so ticked checklist items survive.
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --title "$title"
+          else
+            gh pr create --head "$BRANCH" --base main --title "$title" --body-file "$body"
+          fi
+
+      - name: Dispatch CI on the bump branch
+        if: steps.push.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run ci.yml --ref "$BRANCH"
