@@ -108,8 +108,9 @@ jobs:
       - name: Push chart
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
         run: |
-          echo "$GH_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          echo "$GH_TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
           helm push "/tmp/chart/bifrost-meridian-$VERSION.tgz" "$CHART_REGISTRY"
 
   github-release:
