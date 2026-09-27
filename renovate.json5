@@ -1,0 +1,57 @@
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  extends: ['config:best-practices'],
+  // Merging never releases: releases are manual tags (docs/runbooks/release.md).
+  'git-submodules': {
+    // bifrost/ is owned by scripts/bump-bifrost.sh.
+    enabled: false,
+  },
+  'helm-values': {
+    managerFilePatterns: ['/(^|/)charts/[^/]+/values\\.ya?ml$/'],
+  },
+  packageRules: [
+    {
+      description: 'Upstream bifrost chart is owned by scripts/bump-bifrost.sh',
+      matchDatasources: ['helm'],
+      matchPackageNames: ['bifrost'],
+      enabled: false,
+    },
+    {
+      description: 'Plugins module Go deps are owned by scripts/bump-bifrost.sh and constrained by the drift check',
+      matchManagers: ['gomod'],
+      matchFileNames: ['plugins/go.mod'],
+      enabled: false,
+    },
+    {
+      description: 'Our own images are stamped at release time',
+      matchDatasources: ['docker'],
+      matchPackageNames: ['ghcr.io/jonmast/**'],
+      enabled: false,
+    },
+    {
+      description: 'Meridian: patch and digest auto-merge on green CI; minor and major by hand',
+      matchDatasources: ['docker'],
+      matchPackageNames: ['ghcr.io/rynfar/meridian'],
+      automerge: false,
+    },
+    {
+      matchDatasources: ['docker'],
+      matchPackageNames: ['ghcr.io/rynfar/meridian'],
+      matchUpdateTypes: ['patch', 'digest'],
+      automerge: true,
+    },
+    {
+      description: 'app-template: its own PR (both aliases together); patch and minor may auto-merge, majors by hand',
+      matchDatasources: ['helm'],
+      matchPackageNames: ['app-template'],
+      groupName: 'app-template',
+      automerge: false,
+    },
+    {
+      matchDatasources: ['helm'],
+      matchPackageNames: ['app-template'],
+      matchUpdateTypes: ['patch', 'minor'],
+      automerge: true,
+    },
+  ],
+}
