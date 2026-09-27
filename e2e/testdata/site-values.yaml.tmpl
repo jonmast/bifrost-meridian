@@ -14,3 +14,15 @@ bifrost:
       otel:
         config:
           collector_url: {{ .TraceCollectorURL }}
+    # Every default provider goes to its stub (e2e.DefaultUpstreams).
+    providers:
+      opencode-go:
+        network_config:
+          base_url: {{ upstream "opencode-go" }}
+          allow_private_network: true
+    # getbifrost.ai feeds, served by a harness stub.
+    framework:
+      pricing:
+        pricingUrl: {{ .DatasheetURL }}/datasheet
+        modelParametersUrl: {{ .DatasheetURL }}/datasheet/model-parameters
+        mcpLibraryUrl: {{ .DatasheetURL }}/mcp-library

@@ -76,7 +76,7 @@ func TestChartDefaultsWireOpenCodeGo(t *testing.T) {
 
 func TestOpenCodeGoHeadersReachUpstream(t *testing.T) {
 	gw := Start(t, Options{
-		Upstreams: []string{"opencode-go", "anthropic"},
+		Upstreams: []string{"anthropic"},
 		Values:    []string{"testdata/opencode-go-values.yaml.tmpl"},
 	})
 	gw.Upstream("anthropic").Handle(http.HandlerFunc(anthropicStub))

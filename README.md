@@ -38,7 +38,11 @@ If the drift check fails, pin the Plugins module's dependencies to the versions 
 
 ## E2E tests
 
-`e2e/` boots the built Gateway image with the `config.json` that `helm template` renders from the chart defaults. Only site endpoints are overridden (`e2e/testdata/site-values.yaml.tmpl`). Throwaway Postgres and MinIO containers stand in for CNPG and MinIO; in-process stub Upstreams stand in for the real Upstreams. Required Secret references get random values, as if `k8s-conf` had created them. Nothing reaches the network beyond pulling container images.
+`e2e/` boots the built Gateway image with the `config.json` that `helm template` renders from the chart defaults. Only site endpoints are overridden (`e2e/testdata/site-values.yaml.tmpl`). Throwaway Postgres and MinIO containers stand in for CNPG and MinIO; in-process stub Upstreams stand in for the real Upstreams. Required Secret references get random values, as if `k8s-conf` had created them. Nothing reaches the network beyond pulling container images, and the harness enforces it:
+
+- Every provider the chart enables by default gets a stub (`e2e.DefaultUpstreams`), wired in `site-values.yaml.tmpl`. Start fails if any rendered provider's `base_url` isn't a stub; a new default provider needs an entry in both places.
+- getbifrost.ai's pricing, model parameter and MCP catalog feeds are served by a harness stub.
+- The Gateway's `HTTP(S)_PROXY` points at an egress guard that refuses every request, with harness containers and stubs exempt. A test fails if the guard saw any request.
 
 - `E2E_IMAGE` picks the image (default `bifrost-meridian:dev`), `E2E_CHART` the chart directory (default `../charts/bifrost-meridian`, relative to `e2e/`).
 - Needs Docker or Podman. For rootless Podman: `DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock TESTCONTAINERS_RYUK_DISABLED=true`.
