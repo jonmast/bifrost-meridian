@@ -1,0 +1,15 @@
+# Test-only: an anthropic provider at the "anthropic" stub so passthrough headers can
+# be checked under the same allowlist. The opencode-go stub is a default
+# (site-values.yaml.tmpl); keys and allowlist come from the chart defaults.
+bifrost:
+  bifrost:
+    providers:
+      anthropic:
+        keys:
+          - name: stub
+            value: stub-anthropic-key
+            models: ["*"]
+            weight: 1
+        network_config:
+          base_url: {{ upstream "anthropic" }}
+          allow_private_network: true

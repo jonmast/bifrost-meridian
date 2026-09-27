@@ -62,6 +62,33 @@ bifrost:
       enableLogging: true
       disableContentLogging: false
       logRetentionDays: 30
+      # A set allowlist drops every header it doesn't list, and forwards the
+      # listed ones to the Upstream under their bare names. Covers every
+      # header the Upstreams rely on (spec #22).
+      headerFilterConfig:
+        allowlist:
+          # OpenCode session headers: Go needs x-opencode-session for sticky
+          # routing, prompt caching and usage accounting.
+          - x-opencode-session
+          - x-opencode-request
+          - x-opencode-client
+          - x-opencode-project
+          # Meridian's client-adapter detection and session resume.
+          - user-agent
+          - x-meridian-agent
+          - anthropic-beta
+          - x-request-id
+          # hello-world canary Plugin.
+          - x-bifrost-meridian-canary
+    # OpenCode Go, served on /v1 as opencode-go/<model>. Default base URL
+    # https://opencode.ai/zen/go.
+    providers:
+      opencode-go:
+        keys:
+          - name: opencode-go
+            value: env.OPENCODE_GO_API_KEY
+            models: ["*"]
+            weight: 1
     plugins:
       # Enabled subset of the Plugins built into the image. Each entry:
       #   {name: <dir>, enabled: true, path: /app/plugins/<dir>.so, config: {}}
@@ -94,6 +121,10 @@ bifrost:
         existingSecret: bifrost-phoenix-key
         key: authorization
         envVar: PHOENIX_OTLP_AUTH
+      opencode-go:
+        existingSecret: bifrost-secrets
+        key: opencode_go_api_key
+        envVar: OPENCODE_GO_API_KEY
 
   storage:
     mode: postgres
