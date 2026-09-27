@@ -9,3 +9,8 @@ bifrost:
       objectStorage:
         endpoint: {{ .MinIOEndpoint }}
         bucket: bifrost-logs
+  bifrost:
+    plugins:
+      otel:
+        config:
+          collector_url: {{ .TraceCollectorURL }}

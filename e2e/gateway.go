@@ -40,6 +40,8 @@ const (
 	gatewayPort   = "8080/tcp"
 	// hostAlias is how the Gateway container reaches stub Upstreams on the host.
 	hostAlias = "e2e-host"
+	// traceCollector is the harness-owned stub standing in for Phoenix.
+	traceCollector = "trace-collector"
 
 	// Env vars the upstream chart fills from the MinIO Secret. They are
 	// optional refs in the chart, so the harness supplies them explicitly.
@@ -71,9 +73,10 @@ type Gateway struct {
 
 // templateData is what values templates can reference.
 type templateData struct {
-	PostgresHost  string
-	PostgresPort  int
-	MinIOEndpoint string
+	PostgresHost      string
+	PostgresPort      int
+	MinIOEndpoint     string
+	TraceCollectorURL string
 }
 
 // Image is the Gateway image under test (E2E_IMAGE, default bifrost-meridian:dev).
@@ -99,7 +102,14 @@ func Start(t *testing.T, opts Options) *Gateway {
 	ctx := context.Background()
 	g := &Gateway{t: t, upstreams: map[string]*Upstream{}}
 
+	collector := newUpstream(traceCollector)
+	collector.Handle(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(collector.close)
+	g.upstreams[traceCollector] = collector
 	for _, name := range opts.Upstreams {
+		if _, taken := g.upstreams[name]; taken {
+			t.Fatalf("stub Upstream name %q is taken", name)
+		}
 		u := newUpstream(name)
 		t.Cleanup(u.close)
 		g.upstreams[name] = u
@@ -108,7 +118,8 @@ func Start(t *testing.T, opts Options) *Gateway {
 	r := g.render(opts.Values, templateData{
 		PostgresHost:  postgresAlias,
 		PostgresPort:  5432,
-		MinIOEndpoint: "http://" + minioAlias + ":9000",
+		MinIOEndpoint:     "http://" + minioAlias + ":9000",
+		TraceCollectorURL: collector.URL + "/v1/traces",
 	})
 
 	env, err := resolveEnv(r.Env)
