@@ -8,6 +8,8 @@
 #   - the otel plugin traces to Phoenix as the chart intends
 #   - Virtual Keys are enforced and none are rendered into config.json
 #   - the bifrost-inference and bifrost-ui Ingresses route as intended
+#   - the Quota Service runs $QUOTA_IMAGE (default: the chart's) and its
+#     Ingress serves quota.homelab.jonmast.com over TLS with no middleware
 # Extra values files (e.g. ones enabling Plugins) may follow the image.
 # Needs helm, kubeconform, docker and mikefarah yq v4.
 # Usage: scripts/check-chart.sh <repository:tag> [values.yaml...]
@@ -19,7 +21,8 @@ repo=${image%:*}
 tag=${image##*:}
 root=$(cd "$(dirname "$0")/.." && pwd)
 chart="$root/charts/bifrost-meridian"
-secret_names="bifrost-secrets bifrost-postgres-credentials postgres-superuser bifrost-phoenix-key meridian-api-key meridian-claude-token"
+secret_names="bifrost-secrets bifrost-postgres-credentials postgres-superuser bifrost-phoenix-key meridian-api-key meridian-claude-token quota-postgres-credentials"
+quota_image=${QUOTA_IMAGE:-}
 
 for f in "$@"; do
 	set -- "$@" -f "$f"
@@ -29,6 +32,7 @@ set -- -f "$chart/ci/site-values.yaml" "$@"
 
 # Helm 3 only builds dependencies from repos it knows about.
 helm repo add bifrost https://maximhq.github.io/bifrost/helm-charts --force-update >/dev/null
+helm repo add bjw-s https://bjw-s-labs.github.io/helm-charts --force-update >/dev/null
 helm dependency build "$chart"
 helm lint "$chart" "$@"
 
@@ -38,7 +42,9 @@ trap 'rm -rf "$tmp"' EXIT
 out="$tmp/render.yaml"
 helm template bifrost-meridian "$chart" -n bifrost "$@" \
 	--set bifrost.image.repository="$repo" \
-	--set bifrost.image.tag="$tag" >"$out"
+	--set bifrost.image.tag="$tag" \
+	${quota_image:+--set quota-service.controllers.quota-service.containers.app.image.repository="${quota_image%:*}"} \
+	${quota_image:+--set quota-service.controllers.quota-service.containers.app.image.tag="${quota_image##*:}"} >"$out"
 
 kubeconform -strict -summary "$out"
 
@@ -143,6 +149,35 @@ for name in bifrost-inference bifrost-ui; do
 	other=$(ingress "$name" ".spec.rules[].http.paths[].backend.service.name | select(. != \"$svc\")")
 	[ -z "$other" ] || fail "$name routes to '$other', want the Gateway Service '$svc'"
 done
+
+# Quota Service: image, fixed Secret names, and an Ingress with TLS and no auth.
+quota='select(.metadata.labels["app.kubernetes.io/name"] == "quota-service")'
+for kind in Deployment Service Ingress; do
+	[ -n "$(yq ea -N "$quota | select(.kind == \"$kind\") | .metadata.name" "$out")" ] || fail "no Quota Service $kind rendered"
+done
+qc="$quota | select(.kind == \"Deployment\") | .spec.template.spec.containers[0]"
+got=$(yq ea -N "$qc | .image" "$out")
+[ -z "$quota_image" ] || [ "$got" = "$quota_image" ] || fail "Quota Service image is '$got', want '$quota_image'"
+case "$got" in ghcr.io/jonmast/quota-service:*) ;; *) fail "Quota Service image is '$got'" ;; esac
+for pair in MERIDIAN_API_KEY:meridian-api-key OPENCODE_GO_API_KEY:bifrost-secrets PGUSER:quota-postgres-credentials PGPASSWORD:quota-postgres-credentials; do
+	var=${pair%%:*}
+	want=${pair#*:}
+	got=$(yq ea -N "$qc | .env[] | select(.name == \"$var\") | .valueFrom.secretKeyRef.name" "$out")
+	[ "$got" = "$want" ] || fail "Quota Service $var comes from '$got', want Secret $want"
+done
+for probe in livenessProbe readinessProbe; do
+	got=$(yq ea -N "$qc | .$probe.httpGet.path" "$out")
+	[ "$got" = "/healthz" ] || fail "Quota Service $probe path is '$got', want /healthz"
+done
+qi="$quota | select(.kind == \"Ingress\")"
+got=$(yq ea -N "$qi | .spec.rules[].host" "$out")
+[ "$got" = "quota.homelab.jonmast.com" ] || fail "Quota Service Ingress host is '$got'"
+got=$(yq ea -N "$qi | .spec.tls[] | select(.hosts[] == \"quota.homelab.jonmast.com\") | .secretName" "$out")
+[ -n "$got" ] || fail "Quota Service Ingress has no TLS for quota.homelab.jonmast.com"
+got=$(yq ea -N "$qi | .metadata.annotations[\"cert-manager.io/cluster-issuer\"]" "$out")
+[ "$got" = "cf-jonmast" ] || fail "Quota Service Ingress cluster-issuer is '$got', want cf-jonmast"
+got=$(yq ea -N "$qi | .metadata.annotations // {} | keys | .[] | select(test(\"middleware|auth\"))" "$out")
+[ -z "$got" ] || fail "Quota Service Ingress has auth/middleware annotations: $got"
 
 plugins=$(echo "$config" | yq -p json '.plugins // [] | .[] | select(.enabled) | .path // ""')
 for path in $plugins; do

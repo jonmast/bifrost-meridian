@@ -40,3 +40,10 @@ bifrost:
           collector_url: http://phoenix-svc.phoenix.svc.cluster.local:6006/v1/traces
 routes:
   middleware: bifrost-tinyauth@kubernetescrd
+quota-service:
+  controllers:
+    quota-service:
+      containers:
+        app:
+          env:
+            PGHOST: postgres-rw.database.svc.cluster.local

@@ -1,6 +1,6 @@
 # bifrost-meridian chart
 
-Umbrella chart for the stack. It deploys the Gateway and Meridian. The Gateway is the upstream [`bifrost` chart](https://github.com/maximhq/bifrost/tree/main/helm-charts/bifrost), unforked and pinned in `Chart.yaml`, with the wiring from ADR 0001 as defaults. Everything under `bifrost:` in `values.yaml` goes to that chart. Meridian is the bjw-s [`app-template`](https://bjw-s-labs.github.io/helm-charts/docs/app-template/) chart aliased `meridian`; everything under `meridian:` goes to it.
+Umbrella chart for the stack. It deploys the Gateway, Meridian and the Quota Service. The Gateway is the upstream [`bifrost` chart](https://github.com/maximhq/bifrost/tree/main/helm-charts/bifrost), unforked and pinned in `Chart.yaml`, with the wiring from ADR 0001 as defaults. Everything under `bifrost:` in `values.yaml` goes to that chart. Meridian and the Quota Service are each bjw-s [`app-template`](https://github.com/bjw-s-labs/helm-charts), aliased `meridian` and `quota-service`; everything under `meridian:` or `quota-service:` goes to the matching alias.
 
 `version` stays `0.0.0` on `main`; releases stamp it from the tag (ADR 0002).
 
@@ -22,6 +22,7 @@ Umbrella chart for the stack. It deploys the Gateway and Meridian. The Gateway i
 - Meridian (`ghcr.io/rynfar/meridian`, pinned `tag@sha256`) runs as a 1-replica `Recreate` Deployment behind a ClusterIP Service named `meridian` on port 3456, with no Ingress. A 1Gi PVC named `meridian` is mounted at `$HOME` (`/home/claude`: `.claude`, `.config/meridian`, `.cache/meridian`). It has no `helm.sh/resource-policy: keep`, so uninstalling the release deletes it. `MERIDIAN_HOST_ID` is fixed to `meridian`.
 - A `retention` sidecar in the Meridian pod runs `files/meridian-retention.mjs` daily. It deletes SDK transcripts (files under `.claude/projects` and each profile's `projects`) and session-map entries (`.cache/meridian/sessions.json`) untouched for 30 days. It is not a CronJob because the volume is RWO. It rewrites the session map under Meridian's own lock and skips the map when Meridian holds the lock. Test it with `node --test charts/bifrost-meridian/files/meridian-retention.test.mjs`.
 - Bifrost's built-in `otel` plugin traces every request to Phoenix over OTLP/HTTP: trace type `genai_extension`, header `x-project-name: bifrost`, `Authorization` from `env.PHOENIX_OTLP_AUTH`, traces grouped by session (`x-bf-session-id`). All `plugin.*` spans and overhead spans are dropped. No sampling or redaction. Passthrough spans carry session, latency, cost and request id, but no prompts, tools or tokens.
+- Quota Service: 1 replica of `ghcr.io/jonmast/quota-service:dev` (stamped at release), `/healthz` for liveness and readiness, `TZ=America/New_York`. Its Ingress serves `quota.homelab.jonmast.com` with **no auth** (no middleware), `cert-manager.io/cluster-issuer: cf-jonmast` and TLS Secret `quota-tls`. It connects to Postgres database `quota` as the role in `quota-postgres-credentials`; `k8s-conf`'s postgres-init creates that database and role, not this chart.
 
 ## Site values
 
@@ -43,6 +44,9 @@ Umbrella chart for the stack. It deploys the Gateway and Meridian. The Gateway i
 | `routes.host` / `.tlsSecret` / `.clusterIssuer` / `.className` | default `bifrost.homelab.jonmast.com` / `bifrost-tls` / `cf-jonmast` / `traefik` |
 | `routes.inferencePrefixes` | Paths served without SSO. Overriding replaces the whole list. |
 | `bifrost.image.repository` / `.tag` | Gateway image, normally left as released |
+| `quota-service.controllers.quota-service.containers.app.env.PGHOST` | Required: Postgres host for the Quota Service (same CNPG Service). Empty makes pgx fall back to a Unix socket. |
+| `quota-service.ingress.app.hosts[0].host` / `.tls[0]` | Quota Service host and TLS Secret (default `quota.homelab.jonmast.com` / `quota-tls`). Overriding a list replaces it, so set both host lists. |
+| `quota-service.controllers.quota-service.containers.app.image.tag` | Quota Service image, normally left as released |
 | `bifrost.bifrost.plugins.custom` | Plugins to enable: `{name: <dir>, enabled: true, path: /app/plugins/<dir>.so, config: {}}`. Each `path` must exist in the image; CI checks this. |
 
 ## Secrets
@@ -52,11 +56,13 @@ The chart creates no Secrets. `k8s-conf` provides these in the release namespace
 | Secret | Keys | Used for | Override |
 |---|---|---|---|
 | `bifrost-secrets` | `encryption_key` | Gateway `encryption_key` (`env.BIFROST_ENCRYPTION_KEY`) | `bifrost.bifrost.encryptionKeySecret` |
+| | `opencode_go_api_key` | OpenCode Go key for the Quota Service (`OPENCODE_GO_API_KEY`) | the Quota Service env |
 | | `minio_access_key_id`, `minio_secret_access_key` | MinIO credentials (`env.BIFROST_OBJECT_STORAGE_*`) | `bifrost.storage.logsStore.objectStorage.{existingSecret,accessKeyIdKey,secretAccessKeyKey}` |
 | `bifrost-postgres-credentials` | `password` | Gateway role password, for the Gateway (`env.BIFROST_POSTGRES_PASSWORD`) and postgres-init | `bifrost.postgresql.external.{existingSecret,passwordKey}` and the init container |
 | | `session-token`, `role-arn` | Optional upstream references; leave absent for MinIO | |
 | `bifrost-phoenix-key` | `authorization` | Phoenix OTLP auth header value, `Bearer <key>` (`env.PHOENIX_OTLP_AUTH`) | `bifrost.bifrost.providerSecrets.phoenix.{existingSecret,key}` |
-| `meridian-api-key` | `api-key` | Shared secret between the Gateway and Meridian: Meridian's `MERIDIAN_API_KEY`, and the Gateway's `anthropic` key (`env.MERIDIAN_API_KEY`) | `bifrost.bifrost.providerSecrets.anthropic` and the Meridian container env |
+| `quota-postgres-credentials` | `username`, `password` | Quota Service role (`PGUSER`, `PGPASSWORD`); database `quota`, created with the role by `k8s-conf`'s postgres-init | the Quota Service env |
+| `meridian-api-key` | `api-key` | Shared Meridian secret: Meridian's `MERIDIAN_API_KEY`, the Gateway's `anthropic` key (`env.MERIDIAN_API_KEY`), and the Quota Service → Meridian hop | `bifrost.bifrost.providerSecrets.anthropic`, the Meridian container env and the Quota Service env |
 | `meridian-claude-token` | `token` | Claude token from `claude setup-token`, Meridian's one `MERIDIAN_PROFILES` profile. Rotation: [runbook](../../docs/runbooks/meridian-token-rotation.md) | the Meridian container env |
 | `postgres-superuser` | `username`, `password` | Postgres superuser for postgres-init, reflected from the CNPG namespace | the init container |
 
@@ -66,4 +72,4 @@ The chart creates no Secrets. `k8s-conf` provides these in the release namespace
 scripts/check-chart.sh <image> [values.yaml...]
 ```
 
-Builds dependencies, lints, renders with `ci/site-values.yaml`, validates with kubeconform and asserts that the Gateway runs `<image>`, every enabled Plugin exists in it, no Secret is rendered, Meridian's PVC is the only volume, every Secret reference uses a name above, the `otel` plugin config and its auth Secret are as described, Virtual Keys are enforced with none rendered, and both Ingresses route as described. CI runs it against the locally built image with `ci/plugins-values.yaml`, which enables the canary. Needs helm, kubeconform, docker and mikefarah `yq` v4.
+Builds dependencies, lints, renders with `ci/site-values.yaml`, validates with kubeconform and asserts that the Gateway runs `<image>`, every enabled Plugin exists in it, no Secret is rendered, Meridian's PVC is the only volume, every Secret reference uses a name above, the `otel` plugin config and its auth Secret are as described, Virtual Keys are enforced with none rendered, both Ingresses route as described, and the Quota Service runs `$QUOTA_IMAGE` (if set), reads the Secrets above, probes `/healthz` and has a TLS Ingress at `quota.homelab.jonmast.com` without auth middleware. CI runs it against the locally built image with `ci/plugins-values.yaml`, which enables the canary. Needs helm, kubeconform, docker and mikefarah `yq` v4.
