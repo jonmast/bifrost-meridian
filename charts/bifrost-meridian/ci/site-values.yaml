@@ -33,3 +33,8 @@ bifrost:
   postgresql:
     external:
       host: postgres-rw.database.svc.cluster.local
+  bifrost:
+    plugins:
+      otel:
+        config:
+          collector_url: http://phoenix-svc.phoenix.svc.cluster.local:6006/v1/traces

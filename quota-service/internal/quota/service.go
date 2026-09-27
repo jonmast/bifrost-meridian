@@ -22,6 +22,8 @@ type Options struct {
 	After      func(time.Duration) <-chan time.Time
 	HTTPClient *http.Client
 	Logger     *slog.Logger
+	// Location sets the day type and hour for projection profiles; nil means time.Local (TZ).
+	Location *time.Location
 }
 
 // Service is the Quota Service: poller plus HTTP API over one store.
@@ -32,6 +34,7 @@ type Service struct {
 	store     *store
 	after     func(time.Duration) <-chan time.Time
 	upstreams []*upstream
+	loc       *time.Location
 
 	mu        sync.Mutex
 	lastError map[string]string
@@ -51,6 +54,9 @@ func New(ctx context.Context, cfg Config, opts Options) (*Service, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
+	if opts.Location == nil {
+		opts.Location = time.Local
+	}
 	st, err := openStore(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return nil, err
@@ -66,6 +72,7 @@ func New(ctx context.Context, cfg Config, opts Options) (*Service, error) {
 		store:     st,
 		after:     opts.After,
 		lastError: map[string]string{},
+		loc:       opts.Location,
 	}
 	meridian := &meridianClient{baseURL: cfg.MeridianURL, apiKey: cfg.MeridianAPIKey, http: opts.HTTPClient}
 	openCodeGo := &openCodeGoClient{baseURL: cfg.OpenCodeGoURL, apiKey: cfg.OpenCodeGoAPIKey, http: opts.HTTPClient}
@@ -105,6 +112,10 @@ type windowView struct {
 	ResetsAt    *time.Time `json:"resets_at"`
 	FetchedAt   time.Time  `json:"fetched_at"`
 	Stale       bool       `json:"stale"`
+
+	ProjectedExhaustion *time.Time `json:"projected_exhaustion"`
+	Verdict             *string    `json:"verdict"`
+	Confidence          *string    `json:"confidence"`
 }
 
 type upstreamView struct {
@@ -150,6 +161,9 @@ func (s *Service) buildQuota(ctx context.Context) (quotaResponse, error) {
 			FetchedAt:   smp.ObservedAt,
 			Stale:       now.Sub(smp.ObservedAt) > 3*s.cfg.interval(smp.Upstream),
 		}
+	}
+	if err := s.attachProjections(ctx, &resp, now); err != nil {
+		s.log.Error("project quota; serving without projections", "error", err)
 	}
 	s.mu.Lock()
 	for name, up := range resp.Upstreams {
