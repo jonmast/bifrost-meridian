@@ -116,6 +116,8 @@ type windowView struct {
 	ProjectedExhaustion *time.Time `json:"projected_exhaustion"`
 	Verdict             *string    `json:"verdict"`
 	Confidence          *string    `json:"confidence"`
+	// Seeded is true while the imported CPA seed still weighs in the profile.
+	Seeded bool `json:"seeded,omitempty"`
 }
 
 type upstreamView struct {

@@ -42,13 +42,18 @@ func (s *Service) attachProjections(ctx context.Context, resp *quotaResponse, no
 	if err != nil {
 		return err
 	}
+	seeds, err := s.store.seeds(ctx)
+	if err != nil {
+		return err
+	}
 	for name, up := range resp.Upstreams {
 		for id, w := range up.Windows {
-			profile := buildUsageProfile(series[name+"/"+id], s.loc)
+			profile, seeded := blendProfile(buildUsageProfile(series[name+"/"+id], s.loc), seeds[name])
 			p := computeWindowProjection(id, w.Utilization, w.ResetsAt, profile, now, s.loc)
 			if p == nil {
 				continue
 			}
+			w.Seeded = seeded
 			w.ProjectedExhaustion = p.ProjectedExhaustionAt
 			w.Verdict = &p.Verdict
 			w.Confidence = &p.Confidence
