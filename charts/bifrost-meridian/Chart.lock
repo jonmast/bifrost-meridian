@@ -5,5 +5,8 @@ dependencies:
 - name: app-template
   repository: https://bjw-s-labs.github.io/helm-charts
   version: 5.2.1
-digest: sha256:f5f0acc7590f13effe1722fd012483f805ffda596d068e62c1ce60e21c3a94e4
-generated: "2026-09-27T16:34:14.979621187-04:00"
+- name: app-template
+  repository: https://bjw-s-labs.github.io/helm-charts
+  version: 5.2.1
+digest: sha256:9cbb0508d753f3cc3bbb56d49f55ac4feac6b8763120854134b12524073bac30
+generated: "2026-09-27T16:55:01.48145886-04:00"

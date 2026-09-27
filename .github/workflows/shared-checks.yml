@@ -51,6 +51,9 @@ jobs:
           bun run typecheck
           bun test ./src
 
+      - name: Test Meridian retention sweep
+        run: node --test charts/bifrost-meridian/files/meridian-retention.test.mjs
+
       - uses: docker/setup-buildx-action@v3
 
       - name: Build Gateway image

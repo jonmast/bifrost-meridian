@@ -20,6 +20,9 @@ bifrost:
         network_config:
           base_url: {{ upstream "opencode-go" }}
           allow_private_network: true
+      anthropic:
+        network_config:
+          base_url: {{ upstream "meridian" }}
     # getbifrost.ai feeds, served by a harness stub.
     framework:
       pricing:

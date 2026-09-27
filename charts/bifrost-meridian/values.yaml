@@ -89,6 +89,19 @@ bifrost:
             value: env.OPENCODE_GO_API_KEY
             models: ["*"]
             weight: 1
+      # Meridian takes the anthropic slot. Clients reach it through
+      # /anthropic_passthrough with unprefixed Claude model IDs.
+      anthropic:
+        keys:
+          - name: meridian
+            value: env.MERIDIAN_API_KEY
+            models: ["*"]
+            weight: 1
+        network_config:
+          base_url: http://meridian:3456
+          # Meridian is a ClusterIP Service; without this the Gateway returns a bare 502.
+          allow_private_network: true
+          default_request_timeout_in_seconds: 600
     plugins:
       # Enabled subset of the Plugins built into the image. Each entry:
       #   {name: <dir>, enabled: true, path: /app/plugins/<dir>.so, config: {}}
@@ -121,6 +134,10 @@ bifrost:
         existingSecret: bifrost-phoenix-key
         key: authorization
         envVar: PHOENIX_OTLP_AUTH
+      anthropic:
+        existingSecret: meridian-api-key
+        key: api-key
+        envVar: MERIDIAN_API_KEY
       opencode-go:
         existingSecret: bifrost-secrets
         key: opencode_go_api_key
@@ -163,6 +180,111 @@ bifrost:
       sslMode: disable
       existingSecret: bifrost-postgres-credentials
       passwordKey: password
+
+# Meridian: the Claude-subscription Upstream, passed to bjw-s app-template.
+# ClusterIP only and never client-facing; the Gateway reaches it at
+# http://meridian:3456. Every resource is named `meridian`.
+meridian:
+  enabled: true
+  global:
+    fullnameOverride: meridian
+    nameOverride: meridian
+
+  defaultPodOptions:
+    securityContext:
+      runAsUser: 1000
+      runAsGroup: 1000
+      runAsNonRoot: true
+      fsGroup: 1000
+      fsGroupChangePolicy: OnRootMismatch
+
+  controllers:
+    meridian:
+      type: deployment
+      replicas: 1
+      # One RWO volume: the old pod must stop before the new one mounts it.
+      strategy: Recreate
+      containers:
+        app:
+          image: &meridianImage
+            repository: ghcr.io/rynfar/meridian
+            tag: 1.77.1@sha256:0de78ce88161643b610a4fa7617dd026ceaba9a452f1cce08b7875808f7f706d
+          env:
+            - name: MERIDIAN_CLAUDE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: meridian-claude-token
+                  key: token
+            # One setup-token profile. Kubernetes expands $(MERIDIAN_CLAUDE_TOKEN).
+            - name: MERIDIAN_PROFILES
+              value: '[{"id":"claude","oauthToken":"$(MERIDIAN_CLAUDE_TOKEN)"}]'
+            - name: MERIDIAN_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: meridian-api-key
+                  key: api-key
+            # Stable session-lock identity across restarts (one instance).
+            - name: MERIDIAN_HOST_ID
+              value: meridian
+          ports:
+            - name: http
+              containerPort: 3456
+          probes:
+            liveness:
+              enabled: true
+              custom: true
+              spec:
+                httpGet:
+                  path: /health
+                  port: 3456
+            readiness:
+              enabled: true
+              custom: true
+              spec:
+                httpGet:
+                  path: /health
+                  port: 3456
+        # In-pod retention sweep: deletes SDK transcripts and session-map
+        # entries older than 30 days. Not a CronJob: the volume is RWO.
+        retention:
+          image: *meridianImage
+          command: ["node", "/retention/meridian-retention.mjs", "--loop"]
+          env:
+            - name: HOME
+              value: /home/claude
+            - name: MERIDIAN_RETENTION_DAYS
+              value: "30"
+          resources:
+            requests:
+              cpu: 5m
+              memory: 32Mi
+
+  service:
+    meridian:
+      controller: meridian
+      type: ClusterIP
+      ports:
+        http:
+          port: 3456
+
+  persistence:
+    # $HOME: .claude, .config/meridian and .cache/meridian. Deleted with the release.
+    home:
+      type: persistentVolumeClaim
+      accessMode: ReadWriteOnce
+      size: 1Gi
+      # Site: storage class ("" uses the cluster default).
+      storageClass: ""
+      globalMounts:
+        - path: /home/claude
+    retention:
+      type: configMap
+      name: meridian-retention
+      advancedMounts:
+        meridian:
+          retention:
+            - path: /retention
+              readOnly: true
 
 # LAN routes: two Traefik Ingresses on one host (upstream `ingress` stays off).
 # `bifrost-inference` serves inferencePrefixes with no auth (the Gateway

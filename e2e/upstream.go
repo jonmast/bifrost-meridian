@@ -89,3 +89,21 @@ func openAIStub(w http.ResponseWriter, r *http.Request) {
   "usage": {"prompt_tokens": 1, "completion_tokens": 3, "total_tokens": 4}
 }`)
 }
+
+// meridianStub answers like Meridian's Anthropic-compatible API.
+func meridianStub(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if strings.HasSuffix(r.URL.Path, "/models") {
+		_, _ = io.WriteString(w, `{"data": [{"type": "model", "id": "claude-sonnet-4-5", "display_name": "Claude Sonnet 4.5", "created_at": "2025-09-29T00:00:00Z"}], "has_more": false}`)
+		return
+	}
+	_, _ = io.WriteString(w, `{
+  "id": "msg_stub",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-sonnet-4-5",
+  "content": [{"type": "text", "text": "hello from meridian stub"}],
+  "stop_reason": "end_turn",
+  "usage": {"input_tokens": 1, "output_tokens": 4}
+}`)
+}

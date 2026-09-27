@@ -65,6 +65,9 @@ type Options struct {
 	// Upstreams names the stub Upstreams to start. Values templates reach
 	// them with {{ upstream "<name>" }}.
 	Upstreams []string
+	// Handlers overrides the default handler of the named stub Upstreams
+	// from the start, so it also answers the Gateway's boot-time model listing.
+	Handlers map[string]http.Handler
 	// Values are extra values templates, relative to the e2e directory,
 	// applied after testdata/site-values.yaml.tmpl.
 	Values []string
@@ -77,6 +80,7 @@ type Gateway struct {
 
 	t         *testing.T
 	upstreams map[string]*Upstream
+	env       map[string]string
 	container testcontainers.Container
 }
 
@@ -141,6 +145,12 @@ func Start(t *testing.T, opts Options) *Gateway {
 			t.Fatalf("stub Upstream name %q is taken", name)
 		}
 		u := newUpstream(name)
+		if h, ok := defaultHandlers[name]; ok {
+			u.Handle(h)
+		}
+		if h, ok := opts.Handlers[name]; ok {
+			u.Handle(h)
+		}
 		t.Cleanup(u.close)
 		g.upstreams[name] = u
 	}
@@ -172,6 +182,7 @@ func Start(t *testing.T, opts Options) *Gateway {
 	}
 	t.Cleanup(func() { _ = nw.Remove(ctx) })
 
+	g.env = env
 	g.startPostgres(ctx, nw, cfg, env)
 	g.startMinIO(ctx, nw, cfg, env)
 	hostIP := g.startHostTunnel(ctx, nw)
@@ -182,7 +193,11 @@ func Start(t *testing.T, opts Options) *Gateway {
 // DefaultUpstreams are the stubs every Gateway gets, one per provider the
 // chart enables by default. testdata/site-values.yaml.tmpl points each
 // provider at its stub so no test reaches a real Upstream.
-var DefaultUpstreams = []string{"opencode-go"}
+var DefaultUpstreams = []string{"opencode-go", "meridian"}
+
+// defaultHandlers answer for default stubs that don't speak the OpenAI API,
+// including the Gateway's boot-time model listing.
+var defaultHandlers = map[string]http.Handler{"meridian": http.HandlerFunc(meridianStub)}
 
 // checkProvidersStubbed fails if any provider in the rendered config would
 // reach a host other than a harness stub. Provider clients don't all honour
@@ -225,6 +240,10 @@ func (g *Gateway) Upstream(name string) *Upstream {
 	}
 	return u
 }
+
+// Env returns the value the Gateway container got for an env var, including
+// the random values the harness generated for Secret references.
+func (g *Gateway) Env(name string) string { return g.env[name] }
 
 func (g *Gateway) render(extra []string, data templateData) *rendered {
 	t := g.t
