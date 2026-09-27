@@ -392,4 +392,23 @@ describe("Client Plugin", () => {
     host.auth.key = VIRTUAL_KEY
     await eventually(() => expect(host.providers.get(GO_PROVIDER_ID)!.settings.apiKey).toBe(VIRTUAL_KEY))
   })
+
+  test("registers Go reasoning variants on the models that have them", async () => {
+    const gateway = stubGateway([...MODELS, "opencode-go/glm-5.3"])
+    cleanups.push(gateway.down)
+    const host = fakeHost({
+      options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 },
+      key: VIRTUAL_KEY,
+    })
+    await start(host)
+
+    const glm = host.models.get(GO_PROVIDER_ID)!.get("glm-5.3")!
+    expect(glm.variants).toEqual([
+      { id: "low", body: { reasoning_effort: "low" } },
+      { id: "high", body: { reasoning_effort: "high" } },
+      { id: "max", body: { reasoning_effort: "max" } },
+    ])
+    expect(host.models.get(GO_PROVIDER_ID)!.get("kimi-k2")!.variants).toBeUndefined()
+    expect(host.models.get(CLAUDE_PROVIDER_ID)!.get("claude-sonnet-4-6")!.variants).toBeUndefined()
+  })
 })
