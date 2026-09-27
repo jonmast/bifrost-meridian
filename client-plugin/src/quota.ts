@@ -28,7 +28,7 @@ export type QuotaBody = {
 
 export type QuotaReading = {
   body: QuotaBody
-  /** `false` when the refresh was rate-limited and returned the latest data instead. */
+  /** `false` when the Quota Service throttled the refresh and returned its latest data instead. */
   fresh: boolean
   /** Set when the refresh call itself failed; `body` is still the current `GET /v1/quota`. */
   refreshError?: string
@@ -43,17 +43,17 @@ export async function getQuota(input: { quotaURL: string; timeoutMs: number }): 
   return parseBody(await call(`${input.quotaURL}/v1/quota`, "GET", input.timeoutMs))
 }
 
-/** Refreshes, then reads `GET /v1/quota`. A failed refresh is reported, not fatal. */
+/**
+ * Refreshes; the refresh returns the `GET /v1/quota` body. If the refresh
+ * fails, falls back to `GET /v1/quota` and reports the refresh error.
+ */
 export async function refreshQuota(input: { quotaURL: string; timeoutMs: number }): Promise<QuotaReading> {
-  let fresh = true
-  let refreshError: string | undefined
   try {
-    fresh = isFresh(parseBody(await call(`${input.quotaURL}/v1/quota/refresh`, "POST", input.timeoutMs)))
+    const body = parseBody(await call(`${input.quotaURL}/v1/quota/refresh`, "POST", input.timeoutMs))
+    return { body, fresh: isFresh(body) }
   } catch (error) {
-    refreshError = message(error)
+    return { body: await getQuota(input), fresh: false, refreshError: errorMessage(error) }
   }
-  const body = await getQuota(input)
-  return refreshError ? { body, fresh: false, refreshError } : { body, fresh }
 }
 
 async function call(url: string, method: string, timeoutMs: number): Promise<unknown> {
@@ -104,7 +104,7 @@ function splitKey(key: string) {
 export function renderQuota(reading: QuotaReading, now = new Date()): string {
   const lines: string[] = []
   if (reading.refreshError) lines.push(`Refresh failed (${reading.refreshError}); showing the latest data.`)
-  else if (!reading.fresh) lines.push("Not fresh: refreshed less than 30 s ago; showing the latest data.")
+  else if (!reading.fresh) lines.push("Not fresh: the Quota Service throttled the refresh; showing its latest data.")
 
   const upstreams = Object.entries(reading.body.upstreams).sort(([a], [b]) => a.localeCompare(b))
   if (upstreams.length === 0) lines.push("No Upstreams reported.")
@@ -146,6 +146,6 @@ function when(iso: string, now: Date) {
   return `in ${span} (${iso})`
 }
 
-export function message(error: unknown) {
+export function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error)
 }

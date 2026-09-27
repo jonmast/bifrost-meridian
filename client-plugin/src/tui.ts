@@ -2,7 +2,7 @@ import type { Plugin } from "@opencode/plugin/tui"
 import { normalizeGatewayURL } from "./catalog.js"
 import {
   getQuota,
-  message,
+  errorMessage,
   refreshQuota,
   renderQuota,
   verdictChanges,
@@ -42,13 +42,20 @@ type Context = Pick<Plugin.Context, "options" | "keymap" | "ui">
  * toast. It never touches a request hook, so the Quota Service can't delay or
  * fail a chat request.
  */
-export const quotaPlugin = {
+export const clientPluginTui = {
   id: "opencode-bifrost.quota",
   setup: (ctx: Context) => {
     const options = readQuotaOptions(ctx.options)
     let seen: Verdicts | undefined
+    let disposed = false
+    // Readings are observed in the order they were requested, so a slow poll
+    // can't flip a verdict back after a newer command reading.
+    let requested = 0
+    let observed = 0
 
-    const observe = (body: QuotaBody) => {
+    const observe = (ticket: number, body: QuotaBody) => {
+      if (disposed || ticket < observed) return
+      observed = ticket
       const next = verdictsOf(body)
       const changes = seen ? verdictChanges(seen, next) : []
       // Windows missing from this reading keep their last verdict.
@@ -57,20 +64,23 @@ export const quotaPlugin = {
         ctx.ui.toast.show({
           title: "Quota",
           message: `${change.upstream} ${change.window}: ${change.from} → ${change.to}`,
-          variant: change.to === "on_track" ? "info" : "warning",
+          variant: change.to === "on_track" ? "info" : change.to === "will_exhaust" ? "error" : "warning",
         })
       }
     }
 
     const show = async () => {
+      const ticket = ++requested
       try {
         const reading = await refreshQuota({ quotaURL: options.quotaURL, timeoutMs: options.quotaTimeoutMs })
-        observe(reading.body)
+        if (disposed) return
+        observe(ticket, reading.body)
         await ctx.ui.dialog.alert({ title: "Quota", message: renderQuota(reading) })
       } catch (error) {
+        if (disposed) return
         ctx.ui.toast.show({
           title: "Quota",
-          message: `Quota Service unavailable: ${message(error)}`,
+          message: `Quota Service unavailable: ${errorMessage(error)}`,
           variant: "error",
         })
       }
@@ -91,13 +101,17 @@ export const quotaPlugin = {
       ],
     }))
 
-    if (options.quotaPollMs === 0) return
+    const dispose = () => {
+      disposed = true
+    }
+    if (options.quotaPollMs === 0) return dispose
     let polling = false
     const poll = async () => {
       if (polling) return
       polling = true
+      const ticket = ++requested
       try {
-        observe(await getQuota({ quotaURL: options.quotaURL, timeoutMs: options.quotaTimeoutMs }))
+        observe(ticket, await getQuota({ quotaURL: options.quotaURL, timeoutMs: options.quotaTimeoutMs }))
       } catch {
         // The background check is best-effort; the command reports errors.
       } finally {
@@ -106,8 +120,11 @@ export const quotaPlugin = {
     }
     void poll()
     const timer = setInterval(() => void poll(), options.quotaPollMs)
-    return () => clearInterval(timer)
+    return () => {
+      dispose()
+      clearInterval(timer)
+    }
   },
 } satisfies Plugin.Definition
 
-export default quotaPlugin
+export default clientPluginTui

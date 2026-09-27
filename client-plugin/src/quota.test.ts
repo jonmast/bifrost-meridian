@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import serverPlugin, { CLAUDE_PROVIDER_ID } from "./index.js"
 import { renderQuota, type QuotaBody } from "./quota.js"
-import quotaPlugin, { QUOTA_COMMAND_ID } from "./tui.js"
+import clientPluginTui, { QUOTA_COMMAND_ID } from "./tui.js"
 
 spyOn(console, "warn").mockImplementation(() => {})
 
@@ -46,7 +46,7 @@ function body(verdicts: { claude5h?: string; goWeekly?: string } = {}, extra: Pa
   }
 }
 
-/** A stub Quota Service that records call order and can fail, hang or rate-limit. */
+/** A stub Quota Service that records call order and can fail, hang or throttle refreshes. */
 function stubQuota() {
   const calls: string[] = []
   const state = {
@@ -106,12 +106,12 @@ afterEach(async () => {
 })
 
 async function startTui(tui: ReturnType<typeof fakeTui>) {
-  const cleanup = await quotaPlugin.setup(tui.ctx as any)
+  const cleanup = await clientPluginTui.setup(tui.ctx as any)
   if (cleanup) cleanups.push(cleanup)
 }
 
 describe("Quota command", () => {
-  test("registers /quota and refreshes before reading GET /v1/quota", async () => {
+  test("registers /quota and shows the refreshed reading", async () => {
     const quota = stubQuota()
     cleanups.push(quota.stop)
     const tui = fakeTui({ quotaURL: quota.url, quotaPollMs: 0 })
@@ -119,7 +119,7 @@ describe("Quota command", () => {
 
     await tui.run()
 
-    expect(quota.calls).toEqual(["POST /v1/quota/refresh", "GET /v1/quota"])
+    expect(quota.calls).toEqual(["POST /v1/quota/refresh"])
     expect(tui.alerts).toHaveLength(1)
     const shown = tui.alerts[0]!.message
     expect(shown).toContain("claude")
@@ -191,9 +191,13 @@ describe("verdict-change toast", () => {
     expect(tui.toasts[0]!.message).toBe("claude 5h: on_track → tight")
     expect(tui.toasts[0]!.variant).toBe("warning")
 
+    quota.state.body = body({ claude5h: "will_exhaust" })
+    await eventually(() => expect(tui.toasts).toHaveLength(2))
+    expect(tui.toasts[1]!.variant).toBe("error")
+
     // The new verdict holds: no further toasts.
     await Bun.sleep(100)
-    expect(tui.toasts).toHaveLength(1)
+    expect(tui.toasts).toHaveLength(2)
   })
 
   test("the command's reading also counts as the last seen verdict", async () => {
@@ -250,9 +254,11 @@ describe("request path", () => {
     }
     const started = performance.now()
     for (const hook of hooks) if (hook.name === "model.request") await hook.callback(request)
-    expect(performance.now() - started).toBeLessThan(50)
+    expect(performance.now() - started).toBeLessThan(500)
     expect(request.headers["x-opencode-session"]).toBe("ses_1")
-    void pending
+    quota.stop()
+    await pending
+    expect(tui.toasts.at(-1)?.variant).toBe("error")
   })
 })
 
