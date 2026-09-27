@@ -21,6 +21,11 @@ type projectedWindow struct {
 
 func (h *harness) projections(t *testing.T) map[string]projectedWindow {
 	t.Helper()
+	return h.projectionsFor(t, "claude")
+}
+
+func (h *harness) projectionsFor(t *testing.T, name string) map[string]projectedWindow {
+	t.Helper()
 	resp, err := http.Get(h.api.URL + "/v1/quota")
 	if err != nil {
 		t.Fatal(err)
@@ -37,7 +42,7 @@ func (h *harness) projections(t *testing.T) map[string]projectedWindow {
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		t.Fatal(err)
 	}
-	return body.Upstreams["claude"].Windows
+	return body.Upstreams[name].Windows
 }
 
 // seedHistory stores four 7d samples a day, at 10/12/14/16 UTC (the same date in any US zone), on each of
@@ -146,5 +151,35 @@ func TestProjectionUnderTwentySamplesIsLowConfidence(t *testing.T) {
 	}
 	if got := h.projections(t)["7d"]; str(got.Confidence) != "low" {
 		t.Fatalf("confidence = %s, want low under 20 samples", str(got.Confidence))
+	}
+}
+
+func TestProjectionForOpenCodeGoWindows(t *testing.T) {
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	resets := [3]time.Time{
+		now.Add(2 * time.Hour),
+		now.Add(84 * time.Hour), // half the weekly window elapsed
+		time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC),
+	}
+	h, _ := startBoth(t,
+		meridianReturning(0.1, 0.2, now.Add(time.Hour), now.Add(time.Hour)),
+		openCodeGoReturning(50, 80, 10, resets), nil)
+	h.eventuallyAll(t, func(u map[string]upstream) bool { return len(u["opencode-go"].Windows) == 3 })
+
+	windows := h.projectionsFor(t, "opencode-go")
+	weekly := windows["weekly"]
+	// Uniform pace: 80% in 84h reaches 100% 21h later.
+	if str(weekly.Verdict) != "will_exhaust" || str(weekly.Confidence) != "low" {
+		t.Fatalf("weekly verdict = %s, confidence = %s", str(weekly.Verdict), str(weekly.Confidence))
+	}
+	if want := now.Add(21 * time.Hour); weekly.ProjectedExhaustion == nil || !weekly.ProjectedExhaustion.Equal(want) {
+		t.Fatalf("weekly projected_exhaustion = %v, want %v", weekly.ProjectedExhaustion, want)
+	}
+	if monthly := windows["monthly"]; str(monthly.Verdict) != "on_track" || monthly.ProjectedExhaustion != nil {
+		t.Fatalf("monthly verdict = %s, exhaustion = %v; want on_track, null", str(monthly.Verdict), monthly.ProjectedExhaustion)
+	}
+	// rolling is a sliding window: never projected.
+	if rolling := windows["rolling"]; rolling.Verdict != nil || rolling.Confidence != nil || rolling.ProjectedExhaustion != nil {
+		t.Fatalf("rolling = %+v, want no projection", rolling)
 	}
 }
