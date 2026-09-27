@@ -1,0 +1,395 @@
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
+import { createAnthropic } from "@ai-sdk/anthropic"
+import { createOpenAICompatible } from "@ai-sdk/openai-compatible"
+import plugin, { CLAUDE_PROVIDER_ID, GO_PROVIDER_ID, INTEGRATION_ID } from "./index.js"
+
+const VIRTUAL_KEY = "sk-bf-test-key"
+
+// Silence the plugin's transition logging.
+spyOn(console, "warn").mockImplementation(() => {})
+
+type Seen = { method: string; path: string; headers: Headers; body: unknown }
+
+/** A stub Gateway over real HTTP that can go down and come back on the same port. */
+function stubGateway(models: string[]) {
+  const seen: Seen[] = []
+  let server: ReturnType<typeof Bun.serve> | undefined
+  const state = { models }
+  const start = (port = 0) => {
+    server = Bun.serve({
+      port,
+      async fetch(req) {
+        const url = new URL(req.url)
+        const body = req.method === "POST" ? await req.json() : undefined
+        seen.push({ method: req.method, path: url.pathname, headers: req.headers, body })
+        if (url.pathname === "/v1/models") {
+          return Response.json({ object: "list", data: state.models.map((id) => ({ id, object: "model" })) })
+        }
+        if (url.pathname === "/anthropic_passthrough/v1/messages") {
+          return Response.json({
+            id: "msg_1",
+            type: "message",
+            role: "assistant",
+            model: "claude-test",
+            content: [{ type: "text", text: "hi" }],
+            stop_reason: "end_turn",
+            usage: { input_tokens: 1, output_tokens: 1 },
+          })
+        }
+        if (url.pathname === "/v1/chat/completions") {
+          return Response.json({
+            id: "c1",
+            object: "chat.completion",
+            created: 0,
+            model: "x",
+            choices: [{ index: 0, message: { role: "assistant", content: "hi" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+          })
+        }
+        return new Response("not found", { status: 404 })
+      },
+    })
+  }
+  start()
+  const port = server!.port
+  return {
+    url: `http://127.0.0.1:${port}`,
+    seen,
+    state,
+    down: () => server!.stop(true),
+    up: () => start(port),
+  }
+}
+
+/** models.dev stub that can fail on demand. */
+function stubMetadata() {
+  const state = { failing: false }
+  const server = Bun.serve({
+    port: 0,
+    fetch() {
+      if (state.failing) return new Response("down", { status: 503 })
+      return Response.json({
+        anthropic: {
+          models: {
+            "claude-sonnet-4-6": {
+              name: "Claude Sonnet 4.6",
+              tool_call: true,
+              limit: { context: 1_000_000, output: 64_000 },
+              modalities: { input: ["text", "image", "pdf"], output: ["text"] },
+            },
+          },
+        },
+        "opencode-go": {
+          models: { "kimi-k2": { name: "Kimi K2", limit: { context: 262_144, output: 32_768 } } },
+        },
+      })
+    },
+  })
+  return { url: `http://127.0.0.1:${server.port}/api.json`, state, stop: () => server.stop(true) }
+}
+
+type ProviderState = { settings: Record<string, unknown>; name?: string; package?: string; integrationID?: string }
+type ModelState = Record<string, any>
+
+/**
+ * A minimal OpenCode host: it replays registered transforms into plain maps on
+ * `reload()`, keeps storage in memory, and exposes the session hooks.
+ */
+function fakeHost(input: { options: Record<string, unknown>; key?: string; storage?: Map<string, unknown> }) {
+  const storage = input.storage ?? new Map<string, unknown>()
+  const auth = { key: input.key }
+  const providerTransforms: Array<(draft: any) => void> = []
+  const sessionHooks: Array<{ name: string; callback: (input: any) => unknown }> = []
+  let providers = new Map<string, ProviderState>()
+  let models = new Map<string, Map<string, ModelState>>()
+  let reloads = 0
+  const integrations: Record<string, any> = {}
+
+  const replay = () => {
+    providers = new Map()
+    models = new Map()
+    const draft = {
+      update: (id: string, fn: (p: ProviderState) => void) => {
+        const p = providers.get(id) ?? { settings: {} }
+        fn(p)
+        providers.set(id, p)
+      },
+      models: {
+        update: (providerID: string, modelID: string, fn: (m: ModelState) => void) => {
+          const bucket = models.get(providerID) ?? new Map()
+          const m = bucket.get(modelID) ?? { capabilities: {}, limit: {} }
+          fn(m)
+          bucket.set(modelID, m)
+          models.set(providerID, bucket)
+        },
+      },
+    }
+    for (const t of providerTransforms) t(draft)
+  }
+
+  const ctx = {
+    options: input.options,
+    storage: {
+      get: async (k: string) => storage.get(k),
+      set: async (k: string, v: unknown) => void storage.set(k, v),
+    },
+    integration: {
+      transform: async (fn: (draft: any) => void) => {
+        fn({
+          update: (id: string, u: (i: any) => void) => u((integrations[id] ??= { id, methods: [] })),
+          method: { update: (m: any) => (integrations[m.integrationID] ??= { methods: [] }).methods.push(m.method) },
+        })
+        return { dispose: async () => {} }
+      },
+      connection: {
+        active: async (id: string) => (id === INTEGRATION_ID && auth.key ? { id: "conn" } : undefined),
+        resolve: async () => (auth.key ? { type: "key", key: auth.key } : undefined),
+      },
+    },
+    provider: {
+      transform: async (fn: (draft: any) => void) => {
+        providerTransforms.push(fn)
+        replay()
+        return { dispose: async () => {} }
+      },
+      reload: async () => {
+        reloads++
+        replay()
+      },
+    },
+    session: {
+      hook: async (name: string, callback: (input: any) => unknown) => {
+        sessionHooks.push({ name, callback })
+        return { dispose: async () => {} }
+      },
+    },
+  }
+
+  return {
+    ctx,
+    auth,
+    storage,
+    integrations,
+    get providers() {
+      return providers
+    },
+    get models() {
+      return models
+    },
+    get reloads() {
+      return reloads
+    },
+    async modelRequest(request: { sessionID: string; providerID: string; headers?: Record<string, string> }) {
+      const input = {
+        sessionID: request.sessionID,
+        agent: "build",
+        model: { id: "m", providerID: request.providerID },
+        kind: "primary",
+        headers: { ...request.headers },
+      }
+      for (const hook of sessionHooks) if (hook.name === "model.request") await hook.callback(input)
+      return input.headers
+    },
+  }
+}
+
+const cleanups: Array<() => unknown> = []
+afterEach(async () => {
+  for (const c of cleanups.splice(0)) await c()
+})
+
+async function start(host: ReturnType<typeof fakeHost>) {
+  const cleanup = await plugin.setup(host.ctx as any)
+  if (cleanup) cleanups.push(cleanup)
+}
+
+async function eventually(check: () => void, timeoutMs = 2_000) {
+  const end = Date.now() + timeoutMs
+  for (;;) {
+    try {
+      return check()
+    } catch (error) {
+      if (Date.now() > end) throw error
+      await Bun.sleep(10)
+    }
+  }
+}
+
+const MODELS = ["anthropic/claude-sonnet-4-6", "opencode-go/kimi-k2", "openai/gpt-5"]
+
+describe("Client Plugin", () => {
+  test("registers Claude on passthrough and Go under an opencode* ID on /v1, with discovered models", async () => {
+    const gateway = stubGateway(MODELS)
+    const metadata = stubMetadata()
+    cleanups.push(gateway.down, metadata.stop)
+    const host = fakeHost({
+      options: { gatewayURL: gateway.url, modelMetadataURL: metadata.url, refreshMs: 0 },
+      key: VIRTUAL_KEY,
+    })
+    await start(host)
+
+    expect(host.integrations[INTEGRATION_ID].methods).toContainEqual({ type: "key", label: "Virtual Key" })
+
+    const claude = host.providers.get(CLAUDE_PROVIDER_ID)!
+    expect(claude.package).toBe("aisdk:@ai-sdk/anthropic")
+    expect(claude.settings.baseURL).toBe(`${gateway.url}/anthropic_passthrough/v1`)
+    expect(claude.integrationID).toBe(INTEGRATION_ID)
+
+    expect(GO_PROVIDER_ID.startsWith("opencode")).toBe(true)
+    const go = host.providers.get(GO_PROVIDER_ID)!
+    expect(go.package).toBe("aisdk:@ai-sdk/openai-compatible")
+    expect(go.settings.baseURL).toBe(`${gateway.url}/v1`)
+
+    const sonnet = host.models.get(CLAUDE_PROVIDER_ID)!.get("claude-sonnet-4-6")!
+    expect(sonnet.modelID).toBe("claude-sonnet-4-6")
+    expect(sonnet.name).toBe("Claude Sonnet 4.6")
+    expect(sonnet.limit).toEqual({ context: 1_000_000, output: 64_000 })
+    const kimi = host.models.get(GO_PROVIDER_ID)!.get("kimi-k2")!
+    expect(kimi.modelID).toBe("opencode-go/kimi-k2")
+    expect(kimi.name).toBe("Kimi K2")
+
+    // Other Upstreams are not the Client Plugin's business.
+    expect([...host.providers.keys()].sort()).toEqual([CLAUDE_PROVIDER_ID, GO_PROVIDER_ID].sort())
+
+    const discovery = gateway.seen.find((r) => r.path === "/v1/models")!
+    expect(discovery.headers.get("authorization")).toBe(`Bearer ${VIRTUAL_KEY}`)
+  })
+
+  test("sends the Virtual Key in each SDK's native header", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({
+      options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 },
+      key: VIRTUAL_KEY,
+    })
+    await start(host)
+
+    // Build each SDK from exactly what the plugin registered, as OpenCode does.
+    const claude = host.providers.get(CLAUDE_PROVIDER_ID)!.settings
+    const anthropic = createAnthropic({ baseURL: claude.baseURL as string, apiKey: claude.apiKey as string })
+    await anthropic("claude-sonnet-4-6").doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] } as any)
+
+    const go = host.providers.get(GO_PROVIDER_ID)!.settings
+    const openai = createOpenAICompatible({ name: "go", baseURL: go.baseURL as string, apiKey: go.apiKey as string })
+    await openai("opencode-go/kimi-k2").doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] } as any)
+
+    const messages = gateway.seen.find((r) => r.path === "/anthropic_passthrough/v1/messages")!
+    expect(messages.headers.get("x-api-key")).toBe(VIRTUAL_KEY)
+    const chat = gateway.seen.find((r) => r.path === "/v1/chat/completions")!
+    expect(chat.headers.get("authorization")).toBe(`Bearer ${VIRTUAL_KEY}`)
+    expect((chat.body as any).model).toBe("opencode-go/kimi-k2")
+  })
+
+  test("never writes the Virtual Key to plugin storage", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 }, key: VIRTUAL_KEY })
+    await start(host)
+    expect(JSON.stringify([...host.storage.values()])).not.toContain(VIRTUAL_KEY)
+  })
+
+  test("adds x-opencode-session to requests for its own providers only", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 }, key: VIRTUAL_KEY })
+    await start(host)
+
+    expect(await host.modelRequest({ sessionID: "ses_1", providerID: CLAUDE_PROVIDER_ID })).toEqual({
+      "x-opencode-session": "ses_1",
+    })
+    expect(
+      await host.modelRequest({ sessionID: "ses_2", providerID: GO_PROVIDER_ID, headers: { "X-OpenCode-Session": "ses_2" } }),
+    ).toEqual({ "X-OpenCode-Session": "ses_2" })
+    expect(await host.modelRequest({ sessionID: "ses_3", providerID: "anthropic" })).toEqual({})
+  })
+
+  test("serves the cached catalog with metadata intact while the Gateway is down, then revalidates", async () => {
+    const gateway = stubGateway(MODELS)
+    const metadata = stubMetadata()
+    cleanups.push(gateway.down, metadata.stop)
+    const options = { gatewayURL: gateway.url, modelMetadataURL: metadata.url, refreshMs: 0, discoveryTimeoutMs: 500 }
+
+    // First run populates the cache.
+    const storage = new Map<string, unknown>()
+    await start(fakeHost({ options, key: VIRTUAL_KEY, storage }))
+
+    // OpenCode restarts with the Gateway (and models.dev) down.
+    gateway.down()
+    metadata.state.failing = true
+    const host = fakeHost({ options: { ...options, refreshMs: 50 }, key: VIRTUAL_KEY, storage })
+    await start(host)
+    await Bun.sleep(150)
+
+    const sonnet = host.models.get(CLAUDE_PROVIDER_ID)!.get("claude-sonnet-4-6")!
+    expect(sonnet.name).toBe("Claude Sonnet 4.6")
+    expect(sonnet.limit).toEqual({ context: 1_000_000, output: 64_000 })
+    expect(host.providers.get(CLAUDE_PROVIDER_ID)!.settings.apiKey).toBe(VIRTUAL_KEY)
+
+    // The Gateway comes back with a new model; models.dev is still down, so
+    // known models keep their metadata instead of reverting to defaults.
+    gateway.state.models = [...MODELS, "anthropic/claude-opus-5"]
+    gateway.up()
+    await eventually(() => expect(host.models.get(CLAUDE_PROVIDER_ID)!.has("claude-opus-5")).toBe(true))
+    expect(host.models.get(CLAUDE_PROVIDER_ID)!.get("claude-sonnet-4-6")!.limit).toEqual({
+      context: 1_000_000,
+      output: 64_000,
+    })
+    expect(host.models.get(GO_PROVIDER_ID)!.get("kimi-k2")!.name).toBe("Kimi K2")
+  })
+
+  test("ignores a cached catalog from a different Gateway URL", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const storage = new Map<string, unknown>()
+    await start(fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 }, key: VIRTUAL_KEY, storage }))
+    gateway.down()
+    const host = fakeHost({
+      options: { gatewayURL: "http://127.0.0.1:1", modelMetadataURL: false, refreshMs: 0, coldWaitMs: 200 },
+      key: VIRTUAL_KEY,
+      storage,
+    })
+    await start(host)
+    expect(host.providers.size).toBe(0)
+  })
+
+  test("drops malformed cache entries instead of crashing", async () => {
+    const gateway = stubGateway(MODELS)
+    gateway.down()
+    const storage = new Map<string, unknown>([
+      ["catalog", { providers: [{ providerID: GO_PROVIDER_ID, providerName: "x", package: "p", baseURL: `${gateway.url}/v1`, models: [{ id: "a", upstreamID: "a" }] }] }],
+    ])
+    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0, coldWaitMs: 100 }, key: VIRTUAL_KEY, storage })
+    await start(host)
+    expect(host.providers.size).toBe(0)
+  })
+
+  test("waits for the first discovery on a cold start", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 }, key: VIRTUAL_KEY })
+    await start(host)
+    expect(host.models.get(GO_PROVIDER_ID)?.has("kimi-k2")).toBe(true)
+  })
+
+  test("registers the integration and survives a missing key and unreachable Gateway", async () => {
+    const gateway = stubGateway(MODELS)
+    gateway.down()
+    const host = fakeHost({
+      options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0, coldWaitMs: 200 },
+    })
+    await start(host)
+    expect(host.integrations[INTEGRATION_ID].name).toBe("Bifrost Gateway")
+    expect(host.providers.size).toBe(0)
+  })
+
+  test("picks up a Virtual Key entered after startup on the next revalidation", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 50 } })
+    await start(host)
+    expect(host.providers.get(GO_PROVIDER_ID)!.settings.apiKey).toBeUndefined()
+
+    host.auth.key = VIRTUAL_KEY
+    await eventually(() => expect(host.providers.get(GO_PROVIDER_ID)!.settings.apiKey).toBe(VIRTUAL_KEY))
+  })
+})
