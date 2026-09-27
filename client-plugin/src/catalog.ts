@@ -3,7 +3,7 @@
  * into the two providers the Client Plugin registers.
  */
 
-import { goReasoningVariants, parseReasoningEfforts } from "./variants.js"
+import { goReasoningVariants } from "./variants.js"
 
 /** Bifrost provider name that Meridian occupies, reached over Anthropic passthrough. */
 export const CLAUDE_UPSTREAM = "anthropic"
@@ -136,10 +136,7 @@ export function buildProviders(
       claude.push(describeModel(id, id, metadata[CLAUDE_UPSTREAM]?.[id]))
     } else if (upstream === GO_UPSTREAM) {
       const goMetadata = metadata[GO_UPSTREAM]?.[id]
-      go.push({
-        ...describeModel(id, upstreamID, goMetadata),
-        variants: goReasoningVariants(id, goMetadata?.reasoningEfforts),
-      })
+      go.push(describeModel(id, upstreamID, goMetadata, goReasoningVariants(id, goMetadata?.reasoningEfforts)))
     }
   }
 
@@ -167,7 +164,12 @@ export function buildProviders(
   return providers
 }
 
-function describeModel(id: string, upstreamID: string, metadata: ModelMetadata | undefined): DiscoveredModel {
+function describeModel(
+  id: string,
+  upstreamID: string,
+  metadata: ModelMetadata | undefined,
+  variants: ModelVariant[] = [],
+): DiscoveredModel {
   return {
     id,
     upstreamID,
@@ -176,7 +178,7 @@ function describeModel(id: string, upstreamID: string, metadata: ModelMetadata |
     input: metadata?.modalities?.input ?? ["text"],
     output: metadata?.modalities?.output ?? ["text"],
     limit: metadata?.limit ?? FALLBACK_LIMIT,
-    variants: [],
+    variants,
     enriched: metadata !== undefined,
   }
 }
@@ -279,6 +281,20 @@ function parseModelMetadata(model: Record<string, unknown>): ModelMetadata {
     ...(input && output ? { modalities: { input, output } } : {}),
     ...(reasoningEfforts ? { reasoningEfforts } : {}),
   }
+}
+
+/**
+ * Reads effort levels from a models.dev `reasoning_options` array. Returns
+ * `undefined` when the field is absent (unknown), and `[]` when models.dev
+ * describes the model's reasoning but offers no effort levels (toggle- or
+ * budget-only), so the Go fallback table only fills genuine gaps.
+ */
+function parseReasoningEfforts(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return
+  const levels = value.flatMap((option) =>
+    isRecord(option) && option.type === "effort" ? (stringArray(option.values) ?? []) : [],
+  )
+  return [...new Set(levels)]
 }
 
 function stringArray(value: unknown) {

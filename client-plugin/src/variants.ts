@@ -37,27 +37,6 @@ export const GO_REASONING_FALLBACK: Readonly<Record<string, readonly string[]>> 
 }
 
 /**
- * Reads effort levels from a models.dev `reasoning_options` array. Returns
- * `undefined` when the field is absent (unknown), and `[]` when models.dev
- * describes the model's reasoning but offers no effort levels (toggle- or
- * budget-only), so the fallback table only fills genuine gaps.
- */
-export function parseReasoningEfforts(value: unknown): string[] | undefined {
-  if (!Array.isArray(value)) return
-  const levels = value.flatMap((option) =>
-    typeof option === "object" &&
-    option !== null &&
-    (option as Record<string, unknown>).type === "effort" &&
-    Array.isArray((option as Record<string, unknown>).values)
-      ? ((option as Record<string, unknown>).values as unknown[]).filter(
-          (level): level is string => typeof level === "string" && level.trim() !== "",
-        )
-      : [],
-  )
-  return [...new Set(levels)]
-}
-
-/**
  * Variants for one Go model. models.dev's levels win when it describes the
  * model; otherwise the static table applies; otherwise there are none.
  */

@@ -71,7 +71,7 @@ describe("Go reasoning variants", () => {
     expect(glm.variants[0]).toEqual({ id: "low", body: { reasoning_effort: "low" } })
   })
 
-  test("models.dev describing no effort levels means no variants, even over the fallback", async () => {
+  test("a model models.dev describes without effort levels gets no variants", async () => {
     const variants = variantsOf(await discover("/api.json"))
     expect(variants["qwen3.7-max"]).toEqual([]) // toggle and budget only
     expect(variants["kimi-k2.6"]).toEqual([]) // empty reasoning_options
