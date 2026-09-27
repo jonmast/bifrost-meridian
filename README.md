@@ -8,6 +8,7 @@ Gateway image: Bifrost (the `bifrost/` submodule, pinned at a stable `transports
 - `plugins/`: one Go module holding every Plugin. Each `plugins/<name>/` is a thin `main` package, built into `/app/plugins/<name>.so`. Its logic lives in `plugins/internal/<name>/`. `plugins/internal/testutil` has fake `core/schemas` builders for tests.
 - `go.work`: joins `bifrost/transports` and `plugins`.
 - `Dockerfile`: Bifrost's transports Dockerfile, linked dynamically so it can load Plugins.
+- `client-plugin/`: the OpenCode Client Plugin (TS/Bun). See `client-plugin/README.md` to install and configure it.
 
 ## Adding a Plugin
 
@@ -22,6 +23,7 @@ These run in CI via `.github/workflows/shared-checks.yml`:
 scripts/check-drift.sh      # the workspace must not change any version transports resolves on its own
 docker build --build-arg BIFROST_VERSION=2.2.3 -t bifrost-meridian:dev .
 scripts/smoke-test.sh bifrost-meridian:dev
+(cd client-plugin && bun install --frozen-lockfile && bun run typecheck && bun test ./src)
 ```
 
 If the drift check fails, pin the Plugins module's dependencies to the versions in `bifrost/transports/go.mod`.

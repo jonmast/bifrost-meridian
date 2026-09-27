@@ -1,0 +1,215 @@
+import { Plugin } from "@opencode/plugin"
+import {
+  buildProviders,
+  CLAUDE_PROVIDER_ID,
+  fetchGatewayModels,
+  fetchMetadata,
+  GO_PROVIDER_ID,
+  normalizeGatewayURL,
+  parseCachedCatalog,
+  preserveMetadata,
+  preserveVariants,
+  type DiscoveredProvider,
+  type MetadataCatalog,
+} from "./catalog.js"
+
+export const DEFAULT_GATEWAY_URL = "https://bifrost.homelab.jonmast.com"
+export const DEFAULT_QUOTA_URL = "https://quota.homelab.jonmast.com"
+const DEFAULT_METADATA_URL = "https://models.dev/api.json"
+const DEFAULT_DISCOVERY_TIMEOUT_MS = 10_000
+const DEFAULT_REFRESH_MS = 300_000
+/** How long a start with no cached catalog waits for the first discovery. */
+const DEFAULT_COLD_WAIT_MS = 3_000
+
+/** The integration `opencode auth login` stores the Virtual Key under. */
+export const INTEGRATION_ID = "bifrost"
+const CATALOG_CACHE_KEY = "catalog"
+const LOG_PREFIX = "[opencode-bifrost]"
+
+export type ClientPluginOptions = {
+  gatewayURL: string
+  /** Used by the Quota command (a later ticket). */
+  quotaURL: string
+  /** models.dev-compatible metadata URL, or `false` to skip enrichment. */
+  modelMetadataURL: string | false
+  discoveryTimeoutMs: number
+  /** Background revalidation interval; `0` disables polling. */
+  refreshMs: number
+  coldWaitMs: number
+}
+
+export function readOptions(input?: Record<string, unknown>): ClientPluginOptions {
+  const num = (value: unknown, fallback: number) =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback
+  return {
+    gatewayURL: normalizeGatewayURL(stringOption(input?.gatewayURL) ?? DEFAULT_GATEWAY_URL),
+    quotaURL: normalizeGatewayURL(stringOption(input?.quotaURL) ?? DEFAULT_QUOTA_URL),
+    modelMetadataURL:
+      input?.modelMetadataURL === false ? false : (stringOption(input?.modelMetadataURL) ?? DEFAULT_METADATA_URL),
+    discoveryTimeoutMs: num(input?.discoveryTimeoutMs, DEFAULT_DISCOVERY_TIMEOUT_MS) || DEFAULT_DISCOVERY_TIMEOUT_MS,
+    refreshMs: num(input?.refreshMs, DEFAULT_REFRESH_MS),
+    coldWaitMs: num(input?.coldWaitMs, DEFAULT_COLD_WAIT_MS),
+  }
+}
+
+const OWNED_PROVIDERS = new Set<string>([CLAUDE_PROVIDER_ID, GO_PROVIDER_ID])
+
+export default Plugin.define({
+  id: "opencode-bifrost",
+  setup: async (ctx) => {
+    const options = readOptions(ctx.options)
+
+    // Registered first so `opencode auth login` works even when discovery
+    // fails for want of a key.
+    await ctx.integration.transform((draft) => {
+      draft.update(INTEGRATION_ID, (integration) => {
+        integration.name = "Bifrost Gateway"
+      })
+      draft.method.update({
+        integrationID: INTEGRATION_ID,
+        method: { type: "key", label: "Virtual Key" },
+      })
+    })
+
+    let apiKey = await readVirtualKey(ctx)
+    let providers = parseCachedCatalog(await ctx.storage.get(CATALOG_CACHE_KEY))
+
+    await ctx.provider.transform((draft) => {
+      for (const provider of providers) {
+        draft.update(provider.providerID, (p) => {
+          p.name = provider.providerName
+          p.package = provider.package
+          p.integrationID = INTEGRATION_ID as unknown as typeof p.integrationID
+          // `apiKey` is sent natively by each SDK: `x-api-key` by Anthropic,
+          // `Authorization: Bearer` by OpenAI-compatible.
+          p.settings = { ...p.settings, baseURL: provider.baseURL, ...(apiKey ? { apiKey } : {}) }
+        })
+        for (const model of provider.models) {
+          draft.models.update(provider.providerID, model.id, (m) => {
+            m.modelID = model.upstreamID as unknown as typeof m.modelID
+            m.name = model.name
+            m.capabilities.tools = model.tools
+            m.capabilities.input = [...model.input] as typeof m.capabilities.input
+            m.capabilities.output = [...model.output] as typeof m.capabilities.output
+            m.limit.context = model.limit.context
+            m.limit.output = model.limit.output
+            if (model.variants.length > 0) {
+              m.variants = model.variants.map((v) => ({ id: v.id, body: { ...v.body } })) as unknown as typeof m.variants
+            }
+          })
+        }
+      }
+    })
+
+    // Meridian resumes sessions and opencode.ai routes stickily on the session
+    // ID, which changes per request, so only a per-request hook can supply it.
+    await ctx.session.hook("model.request", (request) => {
+      if (!OWNED_PROVIDERS.has(request.model.providerID)) return
+      if (!hasHeader(request.headers, "x-opencode-session")) {
+        request.headers["x-opencode-session"] = request.sessionID
+      }
+    })
+
+    const report = diagnostics()
+    let inFlight = false
+    const revalidate = async () => {
+      if (inFlight) return
+      inFlight = true
+      try {
+        const key = await readVirtualKey(ctx)
+        const fresh = await discover(options, key).catch((error: unknown) => {
+          report.failed(error instanceof Error ? error.message : String(error))
+          return undefined
+        })
+        if (!fresh) return
+        if (fresh.length === 0) return report.failed("the Gateway listed no Claude or Go models")
+        report.recovered()
+
+        const merged = preserveVariants(preserveMetadata(fresh, providers), providers)
+        const changed = key !== apiKey || JSON.stringify(merged) !== JSON.stringify(providers)
+        providers = merged
+        apiKey = key
+        await ctx.storage.set(CATALOG_CACHE_KEY, JSON.parse(JSON.stringify({ providers }))).catch(() => {})
+        if (changed) await ctx.provider.reload()
+      } finally {
+        inFlight = false
+      }
+    }
+
+    // A warm cache is already registered, so revalidation runs in the
+    // background. A cold one has nothing to serve, so setup waits (capped) for
+    // the first discovery; otherwise a one-shot `opencode run -m` would resolve
+    // its model against an empty catalog.
+    const first = revalidate().catch(() => {})
+    if (providers.length === 0) {
+      const cap = deadline(options.coldWaitMs)
+      await Promise.race([first, cap.promise])
+      cap.cancel()
+    }
+
+    if (options.refreshMs === 0) return
+    const timer = setInterval(() => void revalidate().catch(() => {}), options.refreshMs)
+    return () => clearInterval(timer)
+  },
+})
+
+async function discover(options: ClientPluginOptions, apiKey: string | undefined): Promise<DiscoveredProvider[]> {
+  const [modelIDs, metadata] = await Promise.all([
+    fetchGatewayModels({ gatewayURL: options.gatewayURL, apiKey, timeoutMs: options.discoveryTimeoutMs }),
+    options.modelMetadataURL === false
+      ? Promise.resolve<MetadataCatalog>({})
+      : fetchMetadata({ url: options.modelMetadataURL, timeoutMs: options.discoveryTimeoutMs }).catch(
+          (): MetadataCatalog => ({}),
+        ),
+  ])
+  return buildProviders(options.gatewayURL, modelIDs, metadata)
+}
+
+async function readVirtualKey(ctx: Pick<Plugin.Context, "integration">): Promise<string | undefined> {
+  try {
+    const connection = await ctx.integration.connection.active(INTEGRATION_ID)
+    if (!connection) return
+    const credential = await ctx.integration.connection.resolve(connection)
+    return credential?.type === "key" ? stringOption(credential.key) : undefined
+  } catch {
+    return
+  }
+}
+
+/** Logs discovery health on transitions only, so an outage is one line, not one per poll. */
+function diagnostics() {
+  let failing = false
+  return {
+    failed: (detail: string) => {
+      if (failing) return
+      failing = true
+      console.warn(`${LOG_PREFIX} model discovery failed, serving the cached catalog: ${detail}`)
+    },
+    recovered: () => {
+      if (!failing) return
+      failing = false
+      console.warn(`${LOG_PREFIX} model discovery recovered`)
+    },
+  }
+}
+
+function deadline(ms: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  return {
+    promise: new Promise<void>((resolve) => {
+      if (ms === 0) return resolve()
+      timer = setTimeout(resolve, ms)
+    }),
+    cancel: () => clearTimeout(timer),
+  }
+}
+
+function hasHeader(headers: Record<string, string>, name: string) {
+  return Object.keys(headers).some((key) => key.toLowerCase() === name)
+}
+
+function stringOption(value: unknown) {
+  return typeof value === "string" && value.trim() !== "" ? value : undefined
+}
+
+export { CLAUDE_PROVIDER_ID, GO_PROVIDER_ID } from "./catalog.js"

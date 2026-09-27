@@ -1,0 +1,78 @@
+# OpenCode Client Plugin
+
+An OpenCode 2.x Client Plugin for the Gateway. It replaces `@jonmast/opencode-cliproxyapi`. It:
+
+- registers two providers:
+  - `bifrost-claude`: Claude through Meridian, on `<gateway>/anthropic_passthrough`, with unprefixed model IDs (`claude-sonnet-4-6`).
+  - `opencode-bifrost-go`: OpenCode Go, on `<gateway>/v1`, with models sent as `opencode-go/<model>`. The ID starts with `opencode` so that OpenCode sends its `x-opencode-*` headers (bifrost#6815).
+- discovers models live from `<gateway>/v1/models`, and fills in names and limits from models.dev.
+- caches the catalog in plugin storage and revalidates it in the background (every 5 minutes). When the Gateway or models.dev is down, OpenCode starts with the cached catalog, and known models keep their metadata and variants.
+- authenticates with a **Virtual Key** held by OpenCode (`opencode auth login`). The Anthropic SDK sends it as `x-api-key` and the OpenAI-compatible SDK as `Authorization: Bearer`. The key is never written to the catalog cache.
+- adds `x-opencode-session` to every request to both providers, so Meridian can resume sessions and opencode.ai can route stickily.
+
+## Install
+
+Until it's published (see #42), load it from a checkout:
+
+```sh
+cd client-plugin
+bun install
+bun run build
+```
+
+Then add it to `~/.config/opencode/opencode.json`. The path must be the package directory, not a file:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "/path/to/bifrost-meridian/client-plugin",
+      "options": {
+        // Both are optional; these are the defaults.
+        "gatewayURL": "https://bifrost.homelab.jonmast.com",
+        "quotaURL": "https://quota.homelab.jonmast.com",
+      },
+    },
+  ],
+}
+```
+
+Remove `@jonmast/opencode-cliproxyapi` from `plugins` at the same time, and change any `cliproxyapi-*` model references in agent config to `bifrost-claude/<model>` or `opencode-bifrost-go/<model>`.
+
+## Store the Virtual Key
+
+Create a Virtual Key for the client in the Gateway dashboard, then:
+
+```sh
+opencode auth login bifrost
+```
+
+and paste the key. OpenCode stores it in its own credential store. The providers appear once a key is stored. A key entered while OpenCode is running is picked up on the next revalidation, or at restart.
+
+## Options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `gatewayURL` | `https://bifrost.homelab.jonmast.com` | Gateway base URL |
+| `quotaURL` | `https://quota.homelab.jonmast.com` | Quota Service base URL (used by the Quota command, #41) |
+| `modelMetadataURL` | `https://models.dev/api.json` | models.dev-compatible metadata; `false` skips it |
+| `refreshMs` | `300000` | Background revalidation interval; `0` turns polling off |
+| `coldWaitMs` | `3000` | How long a start with no cache waits for the first discovery |
+| `discoveryTimeoutMs` | `10000` | Timeout for each discovery request |
+
+Discovery failures are logged to stderr once when they start and once when they recover.
+
+## Without the Client Plugin
+
+The Gateway also works with stock OpenCode providers and hand-written model lists: an `@ai-sdk/anthropic` provider with `baseURL` `<gateway>/anthropic_passthrough/v1`, and an `@ai-sdk/openai-compatible` provider with an ID starting with `opencode` and `baseURL` `<gateway>/v1`, both keyed with the Virtual Key. You lose live discovery and the session header on Claude requests.
+
+## Develop
+
+```sh
+bun install
+bun run typecheck
+bun test ./src
+```
+
+The tests start the plugin against a stub Gateway and a stub models.dev over HTTP, and send real SDK requests built from the providers it registers.
