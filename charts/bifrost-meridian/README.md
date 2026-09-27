@@ -10,10 +10,10 @@ Umbrella chart for the stack. Today it deploys the Gateway: the upstream [`bifro
 - Log bodies go to MinIO (`object_storage` type `s3`, `force_path_style: true`). Content logging is on. `client.log_retention_days: 30`. Bifrost's cleaner may not delete bucket objects, so the bucket also needs a lifecycle rule.
 - `source_of_truth: "config.json"`. Built-in admin auth is off.
 - Virtual Keys: `client.enforce_auth_on_inference: true`, so every inference request needs a key (`x-api-key`, `Authorization: Bearer` or `x-bf-vk`). No `governance.virtual_keys` section is rendered; keys are created in the dashboard and live only in the DB, so they survive restarts. Keep `bifrost.bifrost.governance.virtualKeys` empty, or config.json would prune them. See [the first-keys runbook](../../docs/runbooks/first-virtual-keys.md).
-- Two Traefik Ingresses on `routes.host` (upstream `ingress` stays off), TLS in `bifrost-tls` from cluster issuer `cf-jonmast`:
+- Two Traefik Ingresses on `routes.host` (upstream `ingress` stays off), sharing TLS secret `bifrost-tls` (requested from cluster issuer `cf-jonmast` by `bifrost-ui` only, so cert-manager keeps one Certificate):
   - `bifrost-inference`: every inference prefix in `routes.inferencePrefixes` (integrations `/v1/`, `/openai/`, `/anthropic/`, … and passthroughs `/anthropic_passthrough/`, …), with no auth middleware; the Gateway enforces Virtual Keys.
   - `bifrost-ui`: `/`, behind the `routes.middleware` forward-auth. This covers the dashboard, `/api/*` (which returns Virtual Key values in plaintext), `/ws`, `/metrics` and MCP.
-  - Traefik ranks longer rules first, so the prefixes win over `/`, and a prefix added by a later Bifrost upgrade falls behind auth until added to the list.
+  - Traefik ranks longer rules first, so the prefixes win over `/`, and a prefix added by a later Bifrost upgrade falls behind auth until added to the list. Bare prefixes without the trailing slash (`/v1`) also fall behind auth; clients always call a sub-path.
 - A `postgres-init` init container (`ghcr.io/onedr0p/postgres-init:16`) creates the Gateway's role and database.
 - Image `ghcr.io/jonmast/bifrost-with-plugins:dev`, stamped at release.
 - No Plugins enabled (`bifrost.bifrost.plugins.custom: []`). The image ships the hello-world canary, which stays off.

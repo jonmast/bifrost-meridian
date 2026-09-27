@@ -379,13 +379,9 @@ func (g *Gateway) startGateway(ctx context.Context, nw *testcontainers.DockerNet
 		t.Fatalf("start Gateway (%s): %v", Image(), err)
 	}
 	g.container = c
-	g.refreshURL(ctx)
-}
-
-func (g *Gateway) refreshURL(ctx context.Context) {
-	endpoint, err := g.container.PortEndpoint(ctx, gatewayPort, "http")
+	endpoint, err := c.PortEndpoint(ctx, gatewayPort, "http")
 	if err != nil {
-		g.t.Fatal(err)
+		t.Fatal(err)
 	}
 	g.URL = endpoint
 }

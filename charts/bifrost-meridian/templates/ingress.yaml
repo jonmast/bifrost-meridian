@@ -19,19 +19,21 @@ metadata:
     app.kubernetes.io/name: bifrost
     app.kubernetes.io/instance: {{ $.Release.Name }}
     app.kubernetes.io/component: {{ $ingress }}
+  {{- if eq $ingress "ui" }}
   annotations:
+    # Only one Ingress requests the shared certificate, so cert-manager
+    # manages a single Certificate for bifrost-tls.
     cert-manager.io/cluster-issuer: {{ $r.clusterIssuer | quote }}
-    {{- if eq $ingress "ui" }}
     traefik.ingress.kubernetes.io/router.middlewares: {{ $middleware | quote }}
     {{- end }}
 spec:
   {{- with $r.className }}
-  ingressClassName: {{ . }}
+  ingressClassName: {{ . | quote }}
   {{- end }}
   tls:
     - hosts:
         - {{ $r.host | quote }}
-      secretName: {{ $r.tlsSecret }}
+      secretName: {{ $r.tlsSecret | quote }}
   rules:
     - host: {{ $r.host | quote }}
       http:

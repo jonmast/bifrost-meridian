@@ -36,6 +36,7 @@ func TestVirtualKeyEnforcement(t *testing.T) {
 	deliveries := map[string]func(*http.Request, string){
 		"x-api-key": func(r *http.Request, vk string) { r.Header.Set("x-api-key", vk) },
 		"bearer":    func(r *http.Request, vk string) { r.Header.Set("Authorization", "Bearer "+vk) },
+		"x-bf-vk":   func(r *http.Request, vk string) { r.Header.Set("x-bf-vk", vk) },
 	}
 	send := func(t *testing.T, rt route, deliver func(*http.Request, string), vk string) (*http.Response, []byte) {
 		t.Helper()
@@ -65,9 +66,13 @@ func TestVirtualKeyEnforcement(t *testing.T) {
 
 	t.Run("unknown key is rejected", func(t *testing.T) {
 		for _, rt := range routes {
+			before := upstreamCalls()
 			resp, body := send(t, rt, deliveries["bearer"], "sk-bf-not-a-real-key")
 			if resp.StatusCode < 400 || resp.StatusCode >= 500 {
 				t.Errorf("%s with an unknown Virtual Key: status %s, want 4xx: %s", rt.name, resp.Status, body)
+			}
+			if n := upstreamCalls() - before; n != 0 {
+				t.Errorf("%s with an unknown Virtual Key reached the stub Upstreams %d times", rt.name, n)
 			}
 		}
 	})
@@ -98,7 +103,7 @@ func TestVirtualKeyEnforcement(t *testing.T) {
 				}
 				for h, vs := range r.Header {
 					for _, v := range vs {
-						if strings.Contains(v, vk) || strings.Contains(v, "sk-bf-") {
+						if strings.Contains(v, "sk-bf-") {
 							t.Errorf("stub %s saw the Virtual Key in header %s on %s", name, h, r.Path)
 						}
 					}
@@ -114,7 +119,7 @@ func TestVirtualKeyEnforcement(t *testing.T) {
 	})
 
 	t.Run("key survives a Gateway restart", func(t *testing.T) {
-		gw.Restart()
+		gw.Restart(t)
 		succeeds(t)
 	})
 }

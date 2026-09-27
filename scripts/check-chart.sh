@@ -116,6 +116,7 @@ vks=$(echo "$config" | yq -p json '.governance.virtual_keys')
 [ "$vks" = "null" ] || fail "config.json renders governance.virtual_keys"
 
 # LAN routes: every inference prefix with no middleware, and / behind forward-auth.
+# The prefix list is repeated on purpose, so an edit to the default is deliberate.
 ingress() { yq ea -N "select(.kind == \"Ingress\" and .metadata.name == \"$1\") | $2" "$out"; }
 inference_prefixes="/v1/ /openai/ /anthropic/ /genai/ /litellm/ /langchain/ /pydanticai/ /bedrock/ /cohere/ /typesafe/ /cursor/ /anthropic_passthrough/ /openai_passthrough/ /azure_passthrough/ /genai_passthrough/ /runware_passthrough/ /chatgpt_passthrough/"
 got=$(ingress bifrost-inference '.spec.rules[].http.paths[].path' | tr '\n' ' ')
@@ -126,16 +127,20 @@ got=$(ingress bifrost-ui '.spec.rules[].http.paths[].path')
 [ "$got" = "/" ] || fail "bifrost-ui paths are '$got', want '/'"
 got=$(ingress bifrost-ui '.metadata.annotations["traefik.ingress.kubernetes.io/router.middlewares"]')
 [ "$got" = "bifrost-tinyauth@kubernetescrd" ] || fail "bifrost-ui middleware is '$got', want the site value"
+got=$(ingress bifrost-ui '.metadata.annotations["cert-manager.io/cluster-issuer"]')
+[ "$got" = "cf-jonmast" ] || fail "bifrost-ui cluster-issuer is '$got', want cf-jonmast"
+got=$(ingress bifrost-inference '.metadata.annotations["cert-manager.io/cluster-issuer"]')
+[ "$got" = "null" ] || fail "bifrost-inference also requests the certificate (issuer '$got'); only bifrost-ui should"
 svc=$(yq ea -N 'select(.kind == "Service" and .metadata.labels["app.kubernetes.io/name"] == "bifrost") | .metadata.name' "$out" | head -1)
 for name in bifrost-inference bifrost-ui; do
-	for pair in '.spec.rules[].host:bifrost.homelab.jonmast.com' '.spec.tls[].secretName:bifrost-tls' \
-		'.metadata.annotations["cert-manager.io/cluster-issuer"]:cf-jonmast' \
-		".spec.rules[].http.paths[].backend.service.name | select(. != \"$svc\"):"; do
+	for pair in '.spec.rules[].host:bifrost.homelab.jonmast.com' '.spec.tls[].secretName:bifrost-tls'; do
 		path=${pair%%:*}
 		want=${pair#*:}
 		got=$(ingress "$name" "$path")
 		[ "$got" = "$want" ] || fail "$name $path is '$got', want '$want'"
 	done
+	other=$(ingress "$name" ".spec.rules[].http.paths[].backend.service.name | select(. != \"$svc\")")
+	[ -z "$other" ] || fail "$name routes to '$other', want the Gateway Service '$svc'"
 done
 
 plugins=$(echo "$config" | yq -p json '.plugins // [] | .[] | select(.enabled) | .path // ""')
