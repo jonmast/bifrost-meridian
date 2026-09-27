@@ -1,0 +1,32 @@
+# Quota Service
+
+Polls Claude **Quota** from Meridian (`GET /v1/usage/quota`), stores one sample per window (`5h`, `7d`) in Postgres, and serves it. A separate Go module, outside the Plugin `go.work`; run Go commands here with `GOWORK=off`.
+
+```sh
+quota-service serve
+```
+
+## Config (env)
+
+| Var | Default | |
+|---|---|---|
+| `DATABASE_URL` | required | Postgres DSN. Migrations run at startup; pool max 3. |
+| `MERIDIAN_URL` | `http://meridian:3456` | |
+| `MERIDIAN_API_KEY` | empty | Sent as `x-api-key`. |
+| `POLL_INTERVAL` | `5m` | Go duration. |
+| `LISTEN_ADDR` | `:8080` | |
+| `TZ` | `America/New_York` (image) | |
+
+## API
+
+- `GET /v1/quota`: latest sample per Upstream and window. `utilization` is a percentage (0–100); `stale` is true once `fetched_at` is older than 3× the poll interval; `last_error` is the Upstream's most recent poll failure, or `null` after a success.
+
+  ```json
+  {"upstreams": {"claude": {"last_error": null, "windows": {
+    "5h": {"utilization": 42, "resets_at": "…", "fetched_at": "…", "stale": false}}}}}
+  ```
+- `GET /healthz`: 200 when the process is up and the database is reachable, else 503.
+
+## Tests
+
+`go test ./...` runs the service in-process against a Postgres testcontainer and a stub Meridian, driving only HTTP. With Podman: `DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock TESTCONTAINERS_RYUK_DISABLED=true`.
