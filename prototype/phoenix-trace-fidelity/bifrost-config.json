@@ -1,0 +1,28 @@
+{
+  "client": { "drop_excess_requests": false },
+  "providers": {
+    "anthropic": {
+      "keys": [{ "name": "meridian", "value": "x", "models": ["*"], "weight": 1.0 }],
+      "network_config": {
+        "base_url": "http://meridian:3456",
+        "default_request_timeout_in_seconds": 600,
+        "allow_private_network": true
+      }
+    }
+  },
+  "plugins": [
+    {
+      "name": "otel",
+      "enabled": true,
+      "config": {
+        "profiles": [{
+          "service_name": "bifrost",
+          "collector_url": "http://phoenix:6006/v1/traces",
+          "protocol": "http",
+          "trace_type": "genai_extension",
+          "headers": { "x-project-name": "bifrost-proto" }
+        }]
+      }
+    }
+  ]
+}
