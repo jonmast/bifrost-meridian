@@ -14,22 +14,24 @@ image=${1:?usage: $0 <repository:tag> [values.yaml...]}
 shift
 repo=${image%:*}
 tag=${image##*:}
-chart=charts/bifrost-meridian
+root=$(cd "$(dirname "$0")/.." && pwd)
+chart="$root/charts/bifrost-meridian"
+secret_names="bifrost-secrets bifrost-postgres-credentials postgres-superuser"
 
-extra=""
 for f in "$@"; do
-	extra="$extra -f $f"
+	set -- "$@" -f "$f"
+	shift
 done
+set -- -f "$chart/ci/site-values.yaml" "$@"
 
 helm dependency build "$chart"
-# shellcheck disable=SC2086
-helm lint "$chart" -f "$chart/ci/site-values.yaml" $extra
+helm lint "$chart" "$@"
 
-out=$(mktemp --suffix=.yaml)
-trap 'rm -f "$out"' EXIT
-# shellcheck disable=SC2086
-helm template bifrost-meridian "$chart" -n bifrost \
-	-f "$chart/ci/site-values.yaml" $extra \
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+# kubeconform only reads files with a YAML extension.
+out="$tmp/render.yaml"
+helm template bifrost-meridian "$chart" -n bifrost "$@" \
 	--set bifrost.image.repository="$repo" \
 	--set bifrost.image.tag="$tag" >"$out"
 
@@ -44,25 +46,27 @@ fail() {
 secrets=$(yq ea -N 'select(.kind == "Secret") | .metadata.name' "$out")
 [ -z "$secrets" ] || fail "chart renders Secret objects: $secrets"
 
-[ -z "$(yq ea -N 'select(.kind == "PersistentVolumeClaim" or .kind == "StatefulSet") | .metadata.name' "$out")" ] ||
-	fail "chart renders a PVC or StatefulSet"
+volumes=$(yq ea -N 'select(.kind == "PersistentVolumeClaim" or .kind == "StatefulSet") | .metadata.name' "$out")
+[ -z "$volumes" ] || fail "chart renders a PVC or StatefulSet: $volumes"
 
 deploy='select(.kind == "Deployment" and .metadata.labels["app.kubernetes.io/name"] == "bifrost")'
-got=$(yq ea -N "$deploy | .spec.template.spec.containers[] | select(.name == \"bifrost\") | .image" "$out")
-[ "$got" = "$image" ] || fail "Gateway image is '$got', want '$image'"
+gateway_image=$(yq ea -N "$deploy | .spec.template.spec.containers[] | select(.name == \"bifrost\") | .image" "$out")
+[ "$gateway_image" = "$image" ] || fail "Gateway image is '$gateway_image', want '$image'"
 
-refs=$(yq ea -N '.. | select(has("secretKeyRef")) | .secretKeyRef.name' "$out" | sort -u)
+refs=$(yq ea -N '.. | select(tag == "!!map" and has("secretKeyRef")) | .secretKeyRef.name' "$out" | sort -u)
 for r in $refs; do
-	case $r in
-	bifrost-secrets | bifrost-postgres-credentials | postgres-superuser) ;;
+	case " $secret_names " in
+	*" $r "*) ;;
 	*) fail "unexpected Secret reference '$r'" ;;
 	esac
 done
-for want in bifrost-secrets bifrost-postgres-credentials postgres-superuser; do
+for want in $secret_names; do
 	echo "$refs" | grep -qx "$want" || fail "no reference to Secret '$want'"
 done
 
-config=$(yq ea -N 'select(.kind == "ConfigMap" and .metadata.labels["app.kubernetes.io/name"] == "bifrost" and has("data") and (.data | has("config.json"))) | .data["config.json"]' "$out")
+configmap='select(.kind == "ConfigMap" and .metadata.labels["app.kubernetes.io/name"] == "bifrost" and .data["config.json"] != null)'
+config=$(yq ea -N "$configmap | .data[\"config.json\"]" "$out")
+[ -n "$config" ] || fail "no Gateway config.json rendered"
 
 initenv="$deploy | .spec.template.spec.initContainers[] | select(.name == \"postgres-init\") | .env[]"
 for pair in INIT_POSTGRES_HOST:host INIT_POSTGRES_USER:user INIT_POSTGRES_DBNAME:db_name; do

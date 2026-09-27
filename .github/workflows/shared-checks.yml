@@ -69,5 +69,5 @@ jobs:
           curl -fsSL https://get.helm.sh/helm-v3.18.4-linux-amd64.tar.gz | tar -xz -C /tmp linux-amd64/helm
           curl -fsSL https://github.com/yannh/kubeconform/releases/download/v0.7.0/kubeconform-linux-amd64.tar.gz | tar -xz -C /tmp kubeconform
           export PATH="/tmp/linux-amd64:/tmp:$PATH"
-          yq --version | grep -q mikefarah
+          yq --version | grep -q mikefarah || { echo "check-chart.sh needs mikefarah yq v4"; exit 1; }
           scripts/check-chart.sh bifrost-meridian:ci charts/bifrost-meridian/ci/plugins-values.yaml
