@@ -1,6 +1,6 @@
 name: Shared checks
 
-# Reusable checks run by ci.yml (and later by the release workflow).
+# Reusable checks run by ci.yml and release.yml.
 # Publishes nothing.
 on:
   workflow_call:
@@ -19,18 +19,9 @@ jobs:
       - name: Read Bifrost version
         id: bifrost
         run: |
-          # The shallow submodule checkout has no tags; ask the remote which
-          # stable transports tag points at the pinned commit.
-          sha=$(git -C bifrost rev-parse HEAD)
-          tag=$(git -C bifrost ls-remote --tags origin 'transports/v*' \
-            | awk -v sha="$sha" '$1 == sha && $2 ~ /\^\{\}$/ { sub("refs/tags/", "", $2); sub(/\^\{\}$/, "", $2); print $2 }' \
-            | grep -E '^transports/v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
-          if [ -z "$tag" ]; then
-            echo "bifrost submodule ($sha) is not at a stable transports/vX.Y.Z tag"
-            exit 1
-          fi
-          echo "Bifrost submodule at $tag"
-          echo "version=${tag#transports/v}" >> "$GITHUB_OUTPUT"
+          version=$(scripts/bifrost-version.sh)
+          echo "Bifrost submodule at transports/v$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@v5
         with:
