@@ -74,6 +74,10 @@ func ImportCPA(ctx context.Context, args []string, stdout io.Writer) error {
 			fmt.Fprintf(stdout, "%s: skipped, %d records (under %d); stays uniform\n", provider, u.records, projectionMinRecords)
 			continue
 		}
+		if !u.hasTokens() {
+			fmt.Fprintf(stdout, "%s: skipped, no token counts; stays uniform\n", provider)
+			continue
+		}
 		seed := normalizeSeed(u)
 		if err := st.replaceSeed(ctx, upstream, seed, importedAt); err != nil {
 			return fmt.Errorf("write %s seed: %w", upstream, err)
@@ -130,18 +134,24 @@ func readCPAUsage(ctx context.Context, path string) (map[string]*cpaUsage, error
 		if err := rows.Scan(&provider, &dayType, &hour, &tokens); err != nil {
 			return nil, err
 		}
-		d := -1
-		for i, name := range dayTypeNames {
-			if dayType == name {
-				d = i
-			}
-		}
-		if d < 0 || hour < 0 || hour > 23 {
+		d, ok := dayTypeIndex(dayType)
+		if !ok || hour < 0 || hour > 23 {
 			continue
 		}
 		get(provider).tokens[d][hour] += tokens
 	}
 	return usage, rows.Err()
+}
+
+func (u *cpaUsage) hasTokens() bool {
+	for d := range u.tokens {
+		for _, t := range u.tokens[d] {
+			if t > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // normalizeSeed scales each day type to sum to 1; a day type without tokens

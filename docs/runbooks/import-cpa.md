@@ -30,7 +30,7 @@ Run once from the workstation after the first Quota Service deploy, while CPA st
    podman run --rm --network host -v "$PWD:/data:Z" ghcr.io/jonmast/quota-service:X.Y.Z import-cpa --sqlite /data/cpa.db --dsn "$DSN"
    ```
 
-   It prints each imported shape (fraction of the day type's usage per hour). Providers with fewer than 20 CPA records are skipped and stay `uniform`; providers other than `claude` and `opencode-go` are ignored.
+   It applies the Quota Service's embedded migrations first (the same ones the service runs at startup), then prints each imported shape (fraction of the day type's usage per hour). Providers with fewer than 20 CPA records are skipped and stay `uniform`; providers other than `claude` and `opencode-go` are ignored. Native distinct days are counted per window, so an Upstream's windows fade out of the seed independently.
 
 4. **Check** `GET https://quota.homelab.jonmast.com/v1/quota`: projected windows show `"seeded": true`, with confidence at most `medium`.
 

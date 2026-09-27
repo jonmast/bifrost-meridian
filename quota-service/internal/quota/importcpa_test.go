@@ -95,6 +95,7 @@ func seedRows(t *testing.T, dsn string) map[string]int {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer rows.Close()
 	counts := map[string]int{}
 	for rows.Next() {
 		var upstream string
@@ -103,6 +104,9 @@ func seedRows(t *testing.T, dsn string) map[string]int {
 			t.Fatal(err)
 		}
 		counts[upstream] = n
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
 	}
 	return counts
 }

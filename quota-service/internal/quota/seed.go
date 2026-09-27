@@ -13,6 +13,16 @@ import (
 
 var dayTypeNames = [2]string{"weekday", "weekend"}
 
+// dayTypeIndex maps a stored day type name to its profile row.
+func dayTypeIndex(name string) (int, bool) {
+	for i, n := range dayTypeNames {
+		if n == name {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
 // seedProfile is one Upstream's imported shape, normalized to 1 per day type.
 type seedProfile struct {
 	weights    [2][24]float64
@@ -38,9 +48,9 @@ func (s *store) seeds(ctx context.Context) (map[string]*seedProfile, error) {
 			seed = &seedProfile{}
 			seeds[upstream] = seed
 		}
-		d := 0
-		if dayType == dayTypeNames[1] {
-			d = 1
+		d, ok := dayTypeIndex(dayType)
+		if !ok || hour < 0 || hour > 23 {
+			continue
 		}
 		seed.weights[d][hour] = weight
 		seed.sourceDays = sourceDays
