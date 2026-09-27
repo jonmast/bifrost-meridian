@@ -15,6 +15,10 @@ _Avoid_: Claude proxy, CC gateway
 **Upstream**:
 A provider the Gateway forwards requests to (Meridian, or a direct vendor API).
 
+**Virtual Key**:
+The credential a client presents to the Gateway, one per client. The Gateway mints and owns it; it is not an Upstream's key.
+_Avoid_: API key, token
+
 **Plugin**:
 Custom code loaded into the Gateway's request pipeline, built and versioned together with the Gateway binary it runs in.
 _Avoid_: extension, middleware

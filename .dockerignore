@@ -1,0 +1,8 @@
+*
+!go.work
+!go.work.sum
+!plugins/
+!bifrost/ui/
+!bifrost/transports/
+bifrost/ui/node_modules
+bifrost/ui/out
