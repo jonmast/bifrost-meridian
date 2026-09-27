@@ -18,60 +18,16 @@ import (
 	"github.com/jonmast/bifrost-meridian/quota-service/internal/quota"
 )
 
-// schedClock is a fake clock whose timers fire when Advance reaches them, so
-// tests control when scheduled polls and pruning happen.
-type schedClock struct {
-	mu      sync.Mutex
-	now     time.Time
-	waiters []schedWaiter
-}
-
-type schedWaiter struct {
-	at time.Time
-	ch chan time.Time
-}
-
-func (c *schedClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.now
-}
-
-func (c *schedClock) Timer(at time.Time) <-chan time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	ch := make(chan time.Time, 1)
-	if !c.now.Before(at) {
-		ch <- c.now
-		return ch
-	}
-	c.waiters = append(c.waiters, schedWaiter{at, ch})
-	return ch
-}
-
-func (c *schedClock) Advance(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.now = c.now.Add(d)
-	kept := c.waiters[:0]
-	for _, w := range c.waiters {
-		if c.now.Before(w.at) {
-			kept = append(kept, w)
-		} else {
-			w.ch <- c.now
-		}
-	}
-	c.waiters = kept
-}
-
-// countingMeridian is a Meridian stub that counts hits and can be switched
-// between failing and returning a given 5h/7d utilization (0..1).
+// countingMeridian is an Upstream stub that counts hits and can be switched
+// between failing and returning a given utilization (0..1). By default it
+// speaks Meridian's 5h/7d format; goFormat switches to opencode.ai's.
 type countingMeridian struct {
-	hits    atomic.Int64
-	delay   time.Duration
-	mu      sync.Mutex
-	failing bool
-	util    float64
+	hits     atomic.Int64
+	delay    time.Duration
+	goFormat bool
+	mu       sync.Mutex
+	failing  bool
+	util     float64
 }
 
 func (m *countingMeridian) set(failing bool, util float64) {
@@ -90,34 +46,47 @@ func (m *countingMeridian) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "down", http.StatusBadGateway)
 		return
 	}
+	if m.goFormat {
+		p := util * 100
+		fmt.Fprintf(w, `{"usage":{"rolling":{"percent":%g},"weekly":{"percent":%g},"monthly":{"percent":%g}}}`, p, p, p)
+		return
+	}
 	fmt.Fprintf(w, `{"buckets":[
 		{"type":"five_hour","utilization":%g,"resetsAt":null},
 		{"type":"seven_day","utilization":%g,"resetsAt":null}]}`, util, util)
 }
 
 type schedHarness struct {
-	api   *httptest.Server
-	clock *schedClock
-	stub  *countingMeridian
+	api    *httptest.Server
+	clock  *steppedClock
+	stub   *countingMeridian // Meridian
+	goStub *countingMeridian // opencode.ai
 }
 
 var t0 = time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
 
 // startScheduled runs the service with a clock-driven scheduler and waits for
-// its first scheduled poll to reach the stub.
+// the first scheduled poll of each Upstream, with a healthy opencode.ai stub.
 func startScheduled(t *testing.T, stub *countingMeridian) *schedHarness {
+	return startScheduledBoth(t, stub, &countingMeridian{goFormat: true, util: 0.5})
+}
+
+func startScheduledBoth(t *testing.T, stub, goStub *countingMeridian) *schedHarness {
 	t.Helper()
 	dsn, _ := newDatabase(t)
 	srv := httptest.NewServer(stub)
 	t.Cleanup(srv.Close)
+	goSrv := httptest.NewServer(goStub)
+	t.Cleanup(goSrv.Close)
 
-	clock := &schedClock{now: t0}
+	clock := &steppedClock{now: t0}
 	ctx, cancel := context.WithCancel(context.Background())
 	svc, err := quota.New(ctx, quota.Config{
-		DatabaseURL:  dsn,
-		MeridianURL:  srv.URL,
-		PollInterval: interval,
-	}, quota.Options{Clock: clock.Now, Timer: clock.Timer, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))})
+		DatabaseURL:   dsn,
+		MeridianURL:   srv.URL,
+		OpenCodeGoURL: goSrv.URL,
+		PollInterval:  interval,
+	}, quota.Options{Clock: clock.Now, After: clock.After, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))})
 	if err != nil {
 		cancel()
 		t.Fatal(err)
@@ -131,9 +100,15 @@ func startScheduled(t *testing.T, stub *countingMeridian) *schedHarness {
 		<-done
 		svc.Close()
 	})
-	h := &schedHarness{api: api, clock: clock, stub: stub}
-	(&harness{api: api}).eventually(t, func(u upstream) bool { return hasWindows(u) || u.LastError != nil })
+	h := &schedHarness{api: api, clock: clock, stub: stub, goStub: goStub}
+	(&harness{api: api}).eventuallyAll(t, func(ups map[string]upstream) bool {
+		c, g := ups["claude"], ups["opencode-go"]
+		return (hasWindows(c) || c.LastError != nil) && (len(g.Windows) == 3 || g.LastError != nil)
+	})
 	h.assertHits(t, 1)
+	if got := goStub.hits.Load(); got != 1 {
+		t.Fatalf("opencode.ai stub hits = %d, want 1", got)
+	}
 	return h
 }
 
@@ -255,6 +230,82 @@ func TestRefreshWithin30sIsNotFresh(t *testing.T) {
 	h.assertHits(t, 3)
 }
 
+func TestRefreshCoversBothUpstreams(t *testing.T) {
+	h := startScheduledBoth(t, &countingMeridian{util: 0.1}, &countingMeridian{goFormat: true, util: 0.2})
+	h.clock.Advance(time.Minute)
+	h.stub.set(false, 0.3)
+	h.goStub.set(false, 0.4)
+
+	// No filter: both Upstreams are polled once and both show the new reading.
+	body, _ := h.refresh(t, "")
+	if !body.Fresh {
+		t.Error("refresh all: fresh = false, want true")
+	}
+	if got := body.Upstreams["claude"].Windows["5h"].Utilization; got != 30 {
+		t.Errorf("claude 5h = %v, want 30", got)
+	}
+	if got := body.Upstreams["opencode-go"].Windows["weekly"].Utilization; got != 40 {
+		t.Errorf("opencode-go weekly = %v, want 40", got)
+	}
+	h.assertHits(t, 2)
+	if got := h.goStub.hits.Load(); got != 2 {
+		t.Fatalf("opencode.ai hits = %d, want 2", got)
+	}
+
+	// ?upstream= polls only that Upstream; the other's 30s window still holds,
+	// and the body still carries both.
+	h.clock.Advance(time.Minute)
+	h.goStub.set(false, 0.6)
+	body, _ = h.refresh(t, "?upstream=opencode-go")
+	if !body.Fresh {
+		t.Error("refresh opencode-go: fresh = false, want true")
+	}
+	if got := body.Upstreams["opencode-go"].Windows["weekly"].Utilization; got != 60 {
+		t.Errorf("opencode-go weekly = %v, want 60", got)
+	}
+	if _, ok := body.Upstreams["claude"].Windows["5h"]; !ok {
+		t.Error("refresh opencode-go: body lacks claude")
+	}
+	h.assertHits(t, 2)
+	if got := h.goStub.hits.Load(); got != 3 {
+		t.Fatalf("opencode.ai hits = %d, want 3", got)
+	}
+
+	// Within 30s of Go's refresh, a refresh of all polls only Claude and is not fresh.
+	h.clock.Advance(10 * time.Second)
+	if body, _ = h.refresh(t, ""); body.Fresh {
+		t.Error("refresh all within opencode-go's 30s: fresh = true, want false")
+	}
+	h.assertHits(t, 3)
+	if got := h.goStub.hits.Load(); got != 3 {
+		t.Fatalf("opencode.ai hits = %d, want 3", got)
+	}
+
+	// A failing Go backs off independently: a refresh bypasses it and on
+	// success Go's next scheduled poll is one interval later.
+	h.goStub.set(true, 0)
+	h.clock.Advance(interval) // scheduled polls for both; Go fails, backs off 10m
+	h.waitHits(t, 4)
+	waitFor(t, "go scheduled poll", func() bool { return h.goStub.hits.Load() == 4 })
+	h.settle()
+	h.goStub.set(false, 0.7)
+	h.clock.Advance(time.Minute)
+	if body, _ = h.refresh(t, "?upstream=opencode-go"); !body.Fresh || body.Upstreams["opencode-go"].LastError != nil {
+		t.Fatalf("go refresh during backoff: fresh=%v last_error=%v", body.Fresh, body.Upstreams["opencode-go"].LastError)
+	}
+	h.settle()
+	if got := h.goStub.hits.Load(); got != 5 {
+		t.Fatalf("opencode.ai hits = %d, want 5", got)
+	}
+	h.clock.Advance(interval - time.Second)
+	h.settle()
+	if got := h.goStub.hits.Load(); got != 5 {
+		t.Fatalf("opencode.ai hits before interval = %d, want 5", got)
+	}
+	h.clock.Advance(time.Second)
+	waitFor(t, "go scheduled poll after refresh", func() bool { return h.goStub.hits.Load() == 6 })
+}
+
 func TestRefreshUnknownUpstream(t *testing.T) {
 	h := startScheduled(t, &countingMeridian{util: 0.1})
 	resp, err := http.Post(h.api.URL+"/v1/quota/refresh?upstream=nope", "", nil)
@@ -342,21 +393,29 @@ func TestHistoryFilters(t *testing.T) {
 	h := startScheduled(t, &countingMeridian{util: 0.1}) // samples at t0
 	h.clock.Advance(time.Minute)
 	h.stub.set(false, 0.2)
-	h.refresh(t, "") // samples at t0+1m
+	h.refresh(t, "") // samples for both Upstreams at t0+1m
 
 	all := h.history(t, url.Values{})
-	if len(all) != 4 {
-		t.Fatalf("unfiltered history = %+v, want 4 samples", all)
+	if len(all) != 10 {
+		t.Fatalf("unfiltered history = %+v, want 10 samples (2 polls x (2 claude + 3 opencode-go))", all)
 	}
-	if !all[0].ObservedAt.Equal(t0) || !all[3].ObservedAt.Equal(t0.Add(time.Minute)) {
+	if !all[0].ObservedAt.Equal(t0) || !all[9].ObservedAt.Equal(t0.Add(time.Minute)) {
 		t.Errorf("history not oldest first: %+v", all)
 	}
 
-	if got := h.history(t, url.Values{"upstream": {"claude"}}); len(got) != 4 {
-		t.Errorf("upstream=claude: %d samples, want 4", len(got))
+	for up, want := range map[string]int{"claude": 4, "opencode-go": 6, "nope": 0} {
+		got := h.history(t, url.Values{"upstream": {up}})
+		if len(got) != want {
+			t.Errorf("upstream=%s: %d samples, want %d", up, len(got), want)
+		}
+		for _, smp := range got {
+			if smp.Upstream != up {
+				t.Errorf("upstream=%s returned %+v", up, smp)
+			}
+		}
 	}
-	if got := h.history(t, url.Values{"upstream": {"go"}}); len(got) != 0 {
-		t.Errorf("upstream=go: %+v, want none", got)
+	if got := h.history(t, url.Values{"upstream": {"opencode-go"}, "window": {"weekly"}}); len(got) != 2 {
+		t.Errorf("upstream=opencode-go window=weekly: %+v, want 2 samples", got)
 	}
 
 	got := h.history(t, url.Values{"window": {"5h"}})

@@ -86,7 +86,7 @@ func (s *Service) pruneDaily(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-s.timer(next):
+		case <-s.until(next):
 		}
 		now := s.now()
 		n, err := s.store.prune(ctx, now.Add(-retention))

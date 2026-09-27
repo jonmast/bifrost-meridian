@@ -16,9 +16,6 @@ const (
 // errSkipped is returned by poll when its skip check declines to poll.
 var errSkipped = errors.New("poll skipped")
 
-// Timer returns a channel that fires once the Clock reaches at.
-type Timer func(at time.Time) <-chan time.Time
-
 // fetchFunc polls one Upstream and returns one sample per window.
 type fetchFunc func(ctx context.Context, now time.Time) ([]Sample, error)
 
@@ -56,7 +53,7 @@ func (s *Service) schedule(ctx context.Context, u *upstream) {
 			return
 		case <-u.reschedule:
 			continue
-		case <-s.timer(due):
+		case <-s.until(due):
 		}
 		s.mu.Lock()
 		stillDue := !s.now().Before(u.nextDue)
@@ -108,20 +105,34 @@ func (s *Service) runPoll(ctx context.Context, u *upstream, c *pollCall, started
 		}
 		if scheduled {
 			u.failures++
-			u.nextDue = started.Add(backoff(s.cfg.PollInterval, u.failures))
+			u.nextDue = started.Add(backoff(s.cfg.interval(u.name), u.failures))
 		}
 		s.log.Error("quota poll failed", "upstream", u.name, "error", err, "next_poll", u.nextDue)
 		s.lastError[u.name] = err.Error()
 	} else {
 		u.failures = 0
-		u.nextDue = started.Add(s.cfg.PollInterval)
+		u.nextDue = started.Add(s.cfg.interval(u.name))
 		s.log.Info("quota polled", "upstream", u.name, "windows", len(samples))
 		delete(s.lastError, u.name)
 	}
-	select {
-	case u.reschedule <- struct{}{}:
-	default:
+	if !scheduled {
+		// Wake the scheduler so it waits for the new nextDue.
+		select {
+		case u.reschedule <- struct{}{}:
+		default:
+		}
 	}
+}
+
+// until returns a channel that fires once the Clock reaches at.
+func (s *Service) until(at time.Time) <-chan time.Time {
+	d := at.Sub(s.now())
+	if d <= 0 {
+		ch := make(chan time.Time, 1)
+		ch <- at
+		return ch
+	}
+	return s.after(d)
 }
 
 // backoff is the delay before the next scheduled poll after failures

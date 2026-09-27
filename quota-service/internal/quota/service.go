@@ -16,8 +16,10 @@ type Clock func() time.Time
 
 // Options are the Service's injectable dependencies. Zero values mean real ones.
 type Options struct {
-	Clock      Clock
-	Timer      Timer // fires relative to Clock; defaults to real time
+	Clock Clock
+	// After waits for a duration, like time.After. Injected with Clock so
+	// tests can drive poll intervals.
+	After      func(time.Duration) <-chan time.Time
 	HTTPClient *http.Client
 	Logger     *slog.Logger
 }
@@ -26,10 +28,9 @@ type Options struct {
 type Service struct {
 	cfg       Config
 	now       Clock
-	timer     Timer
 	log       *slog.Logger
 	store     *store
-	meridian  *meridianClient
+	after     func(time.Duration) <-chan time.Time
 	upstreams []*upstream
 
 	mu        sync.Mutex
@@ -40,6 +41,9 @@ type Service struct {
 func New(ctx context.Context, cfg Config, opts Options) (*Service, error) {
 	if opts.Clock == nil {
 		opts.Clock = time.Now
+	}
+	if opts.After == nil {
+		opts.After = time.After
 	}
 	if opts.HTTPClient == nil {
 		opts.HTTPClient = &http.Client{Timeout: 30 * time.Second}
@@ -55,28 +59,28 @@ func New(ctx context.Context, cfg Config, opts Options) (*Service, error) {
 		st.close()
 		return nil, err
 	}
-	if opts.Timer == nil {
-		clock := opts.Clock
-		opts.Timer = func(at time.Time) <-chan time.Time { return time.After(at.Sub(clock())) }
-	}
 	s := &Service{
 		cfg:       cfg,
 		now:       opts.Clock,
-		timer:     opts.Timer,
 		log:       opts.Logger,
 		store:     st,
-		meridian:  &meridianClient{baseURL: cfg.MeridianURL, apiKey: cfg.MeridianAPIKey, http: opts.HTTPClient},
+		after:     opts.After,
 		lastError: map[string]string{},
 	}
-	s.upstreams = []*upstream{newUpstream(UpstreamClaude, s.meridian.fetch)}
+	meridian := &meridianClient{baseURL: cfg.MeridianURL, apiKey: cfg.MeridianAPIKey, http: opts.HTTPClient}
+	openCodeGo := &openCodeGoClient{baseURL: cfg.OpenCodeGoURL, apiKey: cfg.OpenCodeGoAPIKey, http: opts.HTTPClient}
+	s.upstreams = []*upstream{
+		newUpstream(UpstreamClaude, meridian.fetch),
+		newUpstream(UpstreamOpenCodeGo, openCodeGo.fetch),
+	}
 	return s, nil
 }
 
 // Close releases the database pool.
 func (s *Service) Close() { s.store.close() }
 
-// Run polls each Upstream immediately, then every PollInterval (backing off
-// on failure), and prunes old samples daily, until ctx is done.
+// Run polls each Upstream immediately, then every its own interval (backing
+// off on failure), and prunes old samples daily, until ctx is done.
 func (s *Service) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, u := range s.upstreams {
@@ -129,11 +133,11 @@ func (s *Service) buildQuota(ctx context.Context) (quotaResponse, error) {
 		return quotaResponse{}, err
 	}
 	now := s.now()
-	staleAfter := 3 * s.cfg.PollInterval
 
-	resp := quotaResponse{Upstreams: map[string]upstreamView{
-		UpstreamClaude: {Windows: map[string]windowView{}},
-	}}
+	resp := quotaResponse{Upstreams: map[string]upstreamView{}}
+	for _, u := range s.upstreams {
+		resp.Upstreams[u.name] = upstreamView{Windows: map[string]windowView{}}
+	}
 	for _, smp := range samples {
 		up, ok := resp.Upstreams[smp.Upstream]
 		if !ok {
@@ -144,7 +148,7 @@ func (s *Service) buildQuota(ctx context.Context) (quotaResponse, error) {
 			Utilization: smp.Utilization,
 			ResetsAt:    smp.ResetsAt,
 			FetchedAt:   smp.ObservedAt,
-			Stale:       now.Sub(smp.ObservedAt) > staleAfter,
+			Stale:       now.Sub(smp.ObservedAt) > 3*s.cfg.interval(smp.Upstream),
 		}
 	}
 	s.mu.Lock()
