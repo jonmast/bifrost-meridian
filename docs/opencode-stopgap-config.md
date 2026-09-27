@@ -21,8 +21,9 @@ Replace `https://bifrost.homelab.jonmast.com` if your Gateway lives elsewhere.
       }
     },
     // OpenCode Go through the Gateway's native opencode-go provider.
-    // The provider ID MUST start with "opencode" (see below).
-    "opencode-go": {
+    // The provider ID MUST start with "opencode" (see below), but not be OpenCode's
+    // built-in "opencode-go", whose models and base URL would merge into this one.
+    "opencode-bifrost-go": {
       "npm": "@ai-sdk/openai-compatible",
       "name": "OpenCode Go (Gateway)",
       "options": {
@@ -47,7 +48,7 @@ Replace `https://bifrost.homelab.jonmast.com` if your Gateway lives elsewhere.
 Run `opencode auth login` twice, pasting your Virtual Key each time:
 
 1. Pick **Anthropic** and choose to enter an API key manually.
-2. Pick **Other** and enter the provider ID `opencode-go`.
+2. Pick **Other** and enter the provider ID `opencode-bifrost-go`.
 
 OpenCode then sends the key as `x-api-key` (Anthropic) and `Authorization: Bearer` (`/v1`). The Gateway accepts both as a Virtual Key and never forwards it.
 
@@ -55,6 +56,6 @@ OpenCode then sends the key as `x-api-key` (Anthropic) and `Authorization: Beare
 
 opencode.ai needs `x-opencode-session` on every Go request for sticky routing, prompt caching and usage accounting. Bifrost's `opencode-go` provider doesn't add it (bifrost#6815; fixes pending in bifrost#6818 and bifrost#7052). OpenCode sends its `x-opencode-session`, `x-opencode-request`, `x-opencode-client` and `x-opencode-project` headers only when the **provider ID starts with `opencode`** (its `opencode/<version>` User-Agent goes with every request). The chart's `client.header_filter_config.allowlist` then forwards them, and the User-Agent, to opencode.ai under their bare names.
 
-So with the provider ID `opencode-go` (or `opencode-anything`), the headers reach opencode.ai. With any other ID they are never sent. The stock `anthropic` provider doesn't send them either, which the Claude route tolerates.
+So with the provider ID `opencode-bifrost-go` (the Client Plugin's ID too), the headers reach opencode.ai. With any other ID they are never sent. The stock `anthropic` provider doesn't send them either, which the Claude route tolerates.
 
 Once bifrost#6818 or bifrost#7052 lands, the provider ID requirement and the `x-opencode-*` allowlist entries can be re-evaluated.

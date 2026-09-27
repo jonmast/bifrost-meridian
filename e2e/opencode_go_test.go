@@ -44,7 +44,12 @@ func TestChartDefaultsWireOpenCodeGo(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Every header an Upstream relies on (spec #22), not just Go's.
+	allow := []string{"user-agent", "x-meridian-agent", "anthropic-beta", "x-request-id", canaryHeader}
 	for h := range opencodeHeaders {
+		allow = append(allow, h)
+	}
+	for _, h := range allow {
 		if !slices.Contains(cfg.Client.HeaderFilterConfig.Allowlist, h) {
 			t.Errorf("allowlist %v lacks %s", cfg.Client.HeaderFilterConfig.Allowlist, h)
 		}
