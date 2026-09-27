@@ -1,0 +1,64 @@
+name: Shared checks
+
+# Reusable checks run by ci.yml (and later by the release workflow).
+# Publishes nothing.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Read Bifrost version
+        id: bifrost
+        run: |
+          # The shallow submodule checkout has no tags; ask the remote which
+          # stable transports tag points at the pinned commit.
+          sha=$(git -C bifrost rev-parse HEAD)
+          tag=$(git -C bifrost ls-remote --tags origin 'transports/v*' \
+            | awk -v sha="$sha" '$1 == sha && $2 ~ /\^\{\}$/ { sub("refs/tags/", "", $2); sub(/\^\{\}$/, "", $2); print $2 }' \
+            | grep -E '^transports/v[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
+          if [ -z "$tag" ]; then
+            echo "bifrost submodule ($sha) is not at a stable transports/vX.Y.Z tag"
+            exit 1
+          fi
+          echo "Bifrost submodule at $tag"
+          echo "version=${tag#transports/v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.work
+          cache-dependency-path: |
+            plugins/go.sum
+            bifrost/transports/go.sum
+
+      - name: Test Plugins module
+        working-directory: plugins
+        run: go test ./...
+
+      - name: Dependency drift check
+        run: scripts/check-drift.sh
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build Gateway image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: bifrost-meridian:ci
+          build-args: BIFROST_VERSION=${{ steps.bifrost.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test Plugins
+        run: scripts/smoke-test.sh bifrost-meridian:ci

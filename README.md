@@ -1,0 +1,27 @@
+# bifrost-meridian
+
+Gateway image: Bifrost (the `bifrost/` submodule, pinned at a stable `transports/vX.Y.Z` tag) with this repo's Plugins built in. See `CONTEXT.md` for terms.
+
+## Layout
+
+- `bifrost/`: upstream source, a submodule. Clone with `--recurse-submodules`.
+- `plugins/`: one Go module holding every Plugin. Each `plugins/<name>/` is a thin `main` package, built into `/app/plugins/<name>.so`. Its logic lives in `plugins/internal/<name>/`. `plugins/internal/testutil` has fake `core/schemas` builders for tests.
+- `go.work`: joins `bifrost/transports` and `plugins`.
+- `Dockerfile`: upstream's transports Dockerfile, linked dynamically so it can load Plugins.
+
+## Adding a Plugin
+
+Create `plugins/<name>/main.go` and `plugins/internal/<name>/`. CI builds it, loads it and fails if it isn't `active`.
+
+## Checks
+
+These run in CI via `.github/workflows/shared-checks.yml`:
+
+```sh
+(cd plugins && go test ./...)
+scripts/check-drift.sh      # the workspace must not change any version transports resolves on its own
+docker build --build-arg BIFROST_VERSION=2.2.3 -t bifrost-meridian:dev .
+scripts/smoke-test.sh bifrost-meridian:dev
+```
+
+If the drift check fails, pin the Plugins module's dependencies to the versions in `bifrost/transports/go.mod`.
