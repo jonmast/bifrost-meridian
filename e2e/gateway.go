@@ -69,6 +69,7 @@ type Gateway struct {
 
 	t         *testing.T
 	upstreams map[string]*Upstream
+	container testcontainers.Container
 }
 
 // templateData is what values templates can reference.
@@ -377,6 +378,7 @@ func (g *Gateway) startGateway(ctx context.Context, nw *testcontainers.DockerNet
 	if err != nil {
 		t.Fatalf("start Gateway (%s): %v", Image(), err)
 	}
+	g.container = c
 	endpoint, err := c.PortEndpoint(ctx, gatewayPort, "http")
 	if err != nil {
 		t.Fatal(err)
