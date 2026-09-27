@@ -85,7 +85,8 @@ bifrost:
             mode: include
             plugins: []
           export_overhead_spans: false
-    # PHOENIX_OTLP_AUTH holds the full header value, `Bearer <key>`.
+    # Phoenix isn't a provider: providerSecrets is just upstream's way to inject
+    # an env var from an existing Secret. PHOENIX_OTLP_AUTH holds `Bearer <key>`.
     providerSecrets:
       phoenix:
         existingSecret: bifrost-phoenix-key
