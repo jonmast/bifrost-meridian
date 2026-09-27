@@ -18,3 +18,15 @@ A provider the Gateway forwards requests to (Meridian, or a direct vendor API).
 **Plugin**:
 Custom code loaded into the Gateway's request pipeline, built and versioned together with the Gateway binary it runs in.
 _Avoid_: extension, middleware
+
+**Client Plugin**:
+Code loaded into a client (OpenCode), not the Gateway. Distinct from a **Plugin**.
+_Avoid_: calling it a "Plugin" unqualified
+
+**Quota**:
+An Upstream's own usage allowance for our subscription (e.g. Claude 5h/7d windows, OpenCode Go rolling/weekly/monthly), set by the vendor. Not the Gateway's self-imposed budgets or rate limits.
+_Avoid_: budget, rate limit (those are Gateway governance)
+
+**Quota Service**:
+The standalone service that polls each Upstream's **Quota**, keeps its history, and projects exhaustion.
+_Avoid_: quota plugin
