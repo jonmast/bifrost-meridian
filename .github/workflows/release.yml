@@ -90,6 +90,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # Only the exact X.Y.Z tag, as for the Gateway.
       - name: Build and push Quota Service image
         id: build
         uses: docker/build-push-action@v6
@@ -98,7 +99,6 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ${{ env.QUOTA_IMAGE }}:${{ needs.version.outputs.version }}
-          cache-from: type=gha,scope=quota-service
 
   chart:
     needs: [version, gateway-image, quota-image]
@@ -110,6 +110,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       BIFROST: ${{ needs.version.outputs.bifrost }}
       DIGEST: ${{ needs.gateway-image.outputs.digest }}
+      QUOTA_DIGEST: ${{ needs.quota-image.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
       - name: Install helm
@@ -119,8 +120,6 @@ jobs:
       - name: Stamp chart
         run: scripts/stamp-chart.sh charts/bifrost-meridian "$VERSION" "$BIFROST" "$DIGEST"
       - name: Stamp Quota Service image
-        env:
-          QUOTA_DIGEST: ${{ needs.quota-image.outputs.digest }}
         run: scripts/stamp-quota-image.sh charts/bifrost-meridian "$VERSION" "$QUOTA_DIGEST"
       - name: Package chart
         run: |
@@ -138,11 +137,10 @@ jobs:
             exit 1
           }
       - name: Check packaged chart renders the pinned Quota Service image
-        env:
-          QUOTA_DIGEST: ${{ needs.quota-image.outputs.digest }}
         run: |
           want="$QUOTA_IMAGE:$VERSION@$QUOTA_DIGEST"
-          grep -qF "image: $want" /tmp/render.yaml || {
+          # Reuses /tmp/render.yaml from the previous step.
+          grep -qE "image: \"?$want\"?\$" /tmp/render.yaml || {
             echo "packaged chart does not render $want"
             exit 1
           }

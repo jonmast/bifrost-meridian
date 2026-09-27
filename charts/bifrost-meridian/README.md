@@ -31,7 +31,7 @@ Umbrella chart for the stack. It deploys the Gateway and the Quota Service. The 
 | `bifrost.storage.logsStore.objectStorage.region` / `.prefix` | default `us-east-1` / `bifrost` |
 | `bifrost.bifrost.plugins.otel.config.collector_url` | Phoenix OTLP/HTTP traces URL including `/v1/traces`, e.g. `http://phoenix-svc.phoenix.svc.cluster.local:6006/v1/traces`. Bifrost doesn't append the path. |
 | `bifrost.image.repository` / `.tag` | Gateway image, normally left as released |
-| `quota-service.controllers.quota-service.containers.app.env.PGHOST` | Postgres host for the Quota Service (same CNPG Service) |
+| `quota-service.controllers.quota-service.containers.app.env.PGHOST` | Required: Postgres host for the Quota Service (same CNPG Service). Empty makes pgx fall back to a Unix socket. |
 | `quota-service.ingress.app.hosts[0].host` / `.tls[0]` | Quota Service host and TLS Secret (default `quota.homelab.jonmast.com` / `quota-tls`). Overriding a list replaces it, so set both host lists. |
 | `quota-service.controllers.quota-service.containers.app.image.tag` | Quota Service image, normally left as released |
 | `bifrost.bifrost.plugins.custom` | Plugins to enable: `{name: <dir>, enabled: true, path: /app/plugins/<dir>.so, config: {}}`. Each `path` must exist in the image; CI checks this. |
