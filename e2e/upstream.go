@@ -5,8 +5,8 @@ package e2e
 import (
 	"bytes"
 	"fmt"
-	"net"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"

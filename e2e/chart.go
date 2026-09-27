@@ -32,9 +32,9 @@ type secretRef struct {
 }
 
 type k8sObject struct {
-	Kind     string            `yaml:"kind"`
+	Kind     string                `yaml:"kind"`
 	Metadata struct{ Name string } `yaml:"metadata"`
-	Data     map[string]string `yaml:"data"`
+	Data     map[string]string     `yaml:"data"`
 	Spec     struct {
 		Template struct {
 			Spec struct {
@@ -73,7 +73,7 @@ func renderChart(chartDir string, valuesFiles []string) (*rendered, error) {
 	}
 
 	var r rendered
-	var deployments int
+	var gatewayContainers int
 	dec := yaml.NewDecoder(bytes.NewReader(out))
 	for {
 		var obj k8sObject
@@ -96,7 +96,7 @@ func renderChart(chartDir string, valuesFiles []string) (*rendered, error) {
 				if c.Name != "bifrost" {
 					continue
 				}
-				deployments++
+				gatewayContainers++
 				for _, e := range c.Env {
 					v := envVar{Name: e.Name, Value: e.Value}
 					if e.ValueFrom != nil {
@@ -114,8 +114,8 @@ func renderChart(chartDir string, valuesFiles []string) (*rendered, error) {
 	if r.ConfigJSON == nil {
 		return nil, errors.New("no rendered ConfigMap holds config.json")
 	}
-	if deployments != 1 {
-		return nil, fmt.Errorf("want exactly one rendered Gateway container named bifrost, got %d", deployments)
+	if gatewayContainers != 1 {
+		return nil, fmt.Errorf("want exactly one rendered Gateway container named bifrost, got %d", gatewayContainers)
 	}
 	return &r, nil
 }

@@ -23,9 +23,9 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/moby/moby/api/types/container"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/moby/moby/api/types/container"
 	"github.com/testcontainers/testcontainers-go"
 	tcexec "github.com/testcontainers/testcontainers-go/exec"
 	tcminio "github.com/testcontainers/testcontainers-go/modules/minio"
@@ -46,6 +46,9 @@ const (
 	minioAccessKeyEnv = "BIFROST_OBJECT_STORAGE_ACCESS_KEY_ID"
 	minioSecretKeyEnv = "BIFROST_OBJECT_STORAGE_SECRET_ACCESS_KEY"
 )
+
+// httpClient bounds every call to the Gateway so a hung Gateway fails the test.
+var httpClient = &http.Client{Timeout: 2 * time.Minute}
 
 // Options configures a Gateway under test.
 type Options struct {
@@ -331,9 +334,9 @@ func (g *Gateway) startGateway(ctx context.Context, nw *testcontainers.DockerNet
 	}
 	req := testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
-			Image:           Image(),
-			Env:             env,
-			ExposedPorts:    []string{gatewayPort},
+			Image:        Image(),
+			Env:          env,
+			ExposedPorts: []string{gatewayPort},
 			// Mounted read-only like the chart's ConfigMap subPath. A copied
 			// file would be hidden by the image's /app/data volume.
 			HostConfigModifier: func(hc *container.HostConfig) {
@@ -376,7 +379,7 @@ func (g *Gateway) CreateVirtualKey(name string) string {
 	t := g.t
 	t.Helper()
 	body, _ := json.Marshal(map[string]any{"name": name, "allow_all_providers": true})
-	resp, err := http.Post(g.URL+"/api/governance/virtual-keys", "application/json", bytes.NewReader(body))
+	resp, err := httpClient.Post(g.URL+"/api/governance/virtual-keys", "application/json", bytes.NewReader(body))
 	if err != nil {
 		t.Fatalf("create Virtual Key: %v", err)
 	}
@@ -404,7 +407,7 @@ func (g *Gateway) Do(req *http.Request) (*http.Response, []byte) {
 	base, _ := url.Parse(g.URL)
 	req.URL = base.ResolveReference(req.URL)
 	req.Host = ""
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		t.Fatalf("%s %s: %v", req.Method, req.URL, err)
 	}
