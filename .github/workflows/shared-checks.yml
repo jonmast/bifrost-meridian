@@ -62,3 +62,22 @@ jobs:
 
       - name: Smoke test Plugins
         run: scripts/smoke-test.sh bifrost-meridian:ci
+
+      # The Quota Service is its own module, outside go.work.
+      - name: Test Quota Service
+        working-directory: quota-service
+        env:
+          GOWORK: "off"
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Build Quota Service image
+        uses: docker/build-push-action@v6
+        with:
+          context: quota-service
+          platforms: linux/amd64
+          push: false
+          tags: ghcr.io/jonmast/quota-service:ci
+          cache-from: type=gha,scope=quota-service
+          cache-to: type=gha,mode=max,scope=quota-service
