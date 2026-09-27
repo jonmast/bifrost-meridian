@@ -126,3 +126,25 @@ func TestProjectionConfidenceGradesByDistinctDays(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectionUnderTwentySamplesIsLowConfidence(t *testing.T) {
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	h := start(t, dsnOnly(newDatabase(t)), meridianReturning(0.1, 0.3, now.Add(time.Hour), now.Add(84*time.Hour)))
+	h.eventually(t, hasWindows)
+	// Seed 8 samples spread over 8 days: 9 samples, 9 distinct days.
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, h.dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	for d := 1; d <= 8; d++ {
+		if _, err := conn.Exec(ctx, `INSERT INTO samples (upstream, "window", observed_at, utilization) VALUES ('claude', '7d', $1, $2)`,
+			now.AddDate(0, 0, -d), float64(10-d)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := h.projections(t)["7d"]; str(got.Confidence) != "low" {
+		t.Fatalf("confidence = %s, want low under 20 samples", str(got.Confidence))
+	}
+}

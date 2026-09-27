@@ -140,9 +140,10 @@ func TestColdStartForcesUniformBasis(t *testing.T) {
 			if projection.Basis != tc.wantBasis {
 				t.Fatalf("basis = %q, want %q", projection.Basis, tc.wantBasis)
 			}
-			// The floor downgrades the basis, not the confidence grade.
-			if projection.Confidence != "high" {
-				t.Fatalf("confidence = %q, want high", projection.Confidence)
+			// Below the floor confidence is low whatever the day count.
+			wantConfidence := map[string]string{"profile": "high", "uniform": "low"}[tc.wantBasis]
+			if projection.Confidence != wantConfidence {
+				t.Fatalf("confidence = %q, want %q", projection.Confidence, wantConfidence)
 			}
 			if tc.wantBasis == "uniform" {
 				if projection.ExpectedFraction != projection.ElapsedFraction || projection.ProjectedUsedPercent != projection.NaiveProjectedPercent {
@@ -340,5 +341,22 @@ func TestProfileTreatsResetsAtChangeAsReset(t *testing.T) {
 	}
 	if got := profile.rates[0][12]; got != 2 {
 		t.Errorf("rate[12] = %v, want 2", got)
+	}
+}
+
+func TestResetUsageAttributedAfterResetInstant(t *testing.T) {
+	reset := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	next := reset.Add(5 * time.Hour)
+	// A three-hour gap spans the reset at 12:00; the 6% read at 13:00 was
+	// all used after it.
+	samples := []Sample{
+		{ObservedAt: time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC), Utilization: 50, ResetsAt: &reset},
+		{ObservedAt: time.Date(2026, 9, 1, 13, 0, 0, 0, time.UTC), Utilization: 6, ResetsAt: &next},
+	}
+	profile := buildUsageProfile(samples, time.UTC)
+	for hour, want := range map[int]float64{10: 0, 11: 0, 12: 6} {
+		if got := profile.rates[0][hour]; got != want {
+			t.Errorf("rate[%d] = %v, want %v", hour, got, want)
+		}
 	}
 }

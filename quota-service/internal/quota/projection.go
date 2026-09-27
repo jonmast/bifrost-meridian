@@ -36,7 +36,8 @@ const (
 	confidenceMediumDays = 7
 	confidenceHighDays   = 21
 
-	// profileHistory is how far back samples feed the profile (the retention).
+	// profileHistory is how far back samples feed the profile (the 35-day
+	// sample retention).
 	profileHistory = 35 * 24 * time.Hour
 )
 
@@ -126,14 +127,18 @@ func buildUsageProfile(samples []Sample, loc *time.Location) *usageProfile {
 			continue
 		}
 		prev := sorted[i-1]
-		delta := smp.Utilization - prev.Utilization
+		from, delta := prev.ObservedAt, smp.Utilization-prev.Utilization
 		if delta < 0 || !sameReset(prev.ResetsAt, smp.ResetsAt) {
+			// Usage since the reset, attributed to the time after it when known.
 			delta = smp.Utilization
+			if r := prev.ResetsAt; r != nil && r.After(from) && r.Before(smp.ObservedAt) {
+				from = *r
+			}
 		}
 		if delta <= 0 {
 			continue
 		}
-		spreadOver(&sums, prev.ObservedAt, smp.ObservedAt, delta, loc)
+		spreadOver(&sums, from, smp.ObservedAt, delta, loc)
 	}
 	profile.distinctDays = len(days)
 
@@ -284,14 +289,13 @@ func computeWindowProjection(window string, used float64, resetsAt *time.Time, p
 	confidence := confidenceLow
 	rates := &uniformRates
 	expectedFraction := elapsedFraction
-	if profile != nil {
+	// Below the record floor the basis is uniform and confidence stays low.
+	if profile != nil && profile.eligible() {
 		confidence = profile.confidence()
-		if profile.eligible() {
-			if total := integrateRates(&profile.rates, start, resetAt, loc); total > 0 {
-				basis = basisProfile
-				rates = &profile.rates
-				expectedFraction = integrateRates(&profile.rates, start, clamped, loc) / total
-			}
+		if total := integrateRates(&profile.rates, start, resetAt, loc); total > 0 {
+			basis = basisProfile
+			rates = &profile.rates
+			expectedFraction = integrateRates(&profile.rates, start, clamped, loc) / total
 		}
 	}
 

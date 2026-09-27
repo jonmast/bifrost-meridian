@@ -160,9 +160,7 @@ func (s *Service) handleQuota(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.attachProjections(r.Context(), &resp, now); err != nil {
-		s.log.Error("project quota", "error", err)
-		http.Error(w, "database unavailable", http.StatusServiceUnavailable)
-		return
+		s.log.Error("project quota; serving without projections", "error", err)
 	}
 	s.mu.Lock()
 	for name, up := range resp.Upstreams {
