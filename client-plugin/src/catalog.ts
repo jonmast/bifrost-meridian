@@ -3,6 +3,8 @@
  * into the two providers the Client Plugin registers.
  */
 
+import { goReasoningVariants } from "./variants.js"
+
 /** Bifrost provider name that Meridian occupies, reached over Anthropic passthrough. */
 export const CLAUDE_UPSTREAM = "anthropic"
 /** Bifrost's native OpenCode Go provider, reached over the OpenAI-compatible route. */
@@ -25,6 +27,8 @@ export type ModelMetadata = {
   toolCall?: boolean
   limit?: { context: number; output: number }
   modalities?: { input: string[]; output: string[] }
+  /** Reasoning effort levels; `undefined` when models.dev does not say. */
+  reasoningEfforts?: string[]
 }
 
 /** models.dev metadata, keyed by models.dev provider ID then model ID. */
@@ -131,7 +135,8 @@ export function buildProviders(
       // Passthrough forwards the body untouched, so Meridian needs the bare ID.
       claude.push(describeModel(id, id, metadata[CLAUDE_UPSTREAM]?.[id]))
     } else if (upstream === GO_UPSTREAM) {
-      go.push(describeModel(id, upstreamID, metadata[GO_UPSTREAM]?.[id]))
+      const goMetadata = metadata[GO_UPSTREAM]?.[id]
+      go.push(describeModel(id, upstreamID, goMetadata, goReasoningVariants(id, goMetadata?.reasoningEfforts)))
     }
   }
 
@@ -159,7 +164,12 @@ export function buildProviders(
   return providers
 }
 
-function describeModel(id: string, upstreamID: string, metadata: ModelMetadata | undefined): DiscoveredModel {
+function describeModel(
+  id: string,
+  upstreamID: string,
+  metadata: ModelMetadata | undefined,
+  variants: ModelVariant[] = [],
+): DiscoveredModel {
   return {
     id,
     upstreamID,
@@ -168,7 +178,7 @@ function describeModel(id: string, upstreamID: string, metadata: ModelMetadata |
     input: metadata?.modalities?.input ?? ["text"],
     output: metadata?.modalities?.output ?? ["text"],
     limit: metadata?.limit ?? FALLBACK_LIMIT,
-    variants: [],
+    variants,
     enriched: metadata !== undefined,
   }
 }
@@ -261,6 +271,7 @@ function parseModelMetadata(model: Record<string, unknown>): ModelMetadata {
   const modalities = isRecord(model.modalities) ? model.modalities : undefined
   const input = stringArray(modalities?.input)
   const output = stringArray(modalities?.output)
+  const reasoningEfforts = parseReasoningEfforts(model.reasoning_options)
   return {
     ...(typeof model.name === "string" && model.name.trim() !== "" ? { name: model.name } : {}),
     ...(typeof model.tool_call === "boolean" ? { toolCall: model.tool_call } : {}),
@@ -268,7 +279,22 @@ function parseModelMetadata(model: Record<string, unknown>): ModelMetadata {
       ? { limit: { context: limit.context, output: limit.output } }
       : {}),
     ...(input && output ? { modalities: { input, output } } : {}),
+    ...(reasoningEfforts ? { reasoningEfforts } : {}),
   }
+}
+
+/**
+ * Reads effort levels from a models.dev `reasoning_options` array. Returns
+ * `undefined` when the field is absent (unknown), and `[]` when models.dev
+ * describes the model's reasoning but offers no effort levels (toggle- or
+ * budget-only), so the Go fallback table only fills genuine gaps.
+ */
+function parseReasoningEfforts(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return
+  const levels = value.flatMap((option) =>
+    isRecord(option) && option.type === "effort" ? (stringArray(option.values) ?? []) : [],
+  )
+  return [...new Set(levels)]
 }
 
 function stringArray(value: unknown) {

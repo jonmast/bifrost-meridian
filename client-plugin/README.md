@@ -6,6 +6,7 @@ An OpenCode 2.x Client Plugin for the Gateway. It replaces `@jonmast/opencode-cl
   - `bifrost-claude`: Claude through Meridian, on `<gateway>/anthropic_passthrough/v1`, with unprefixed model IDs (`claude-sonnet-4-6`).
   - `opencode-bifrost-go`: OpenCode Go, on `<gateway>/v1`, with models sent as `opencode-go/<model>`. The ID starts with `opencode` so that OpenCode sends its `x-opencode-*` headers (bifrost#6815).
 - discovers models live from `<gateway>/v1/models`, and fills in names and limits from models.dev.
+- gives Go models reasoning-effort variants (sent as `reasoning_effort`) from models.dev's `reasoning_options`, falling back to a static table in `src/variants.ts` when models.dev is unreachable or doesn't know the model. The Gateway's `/v1/models` carries no reasoning data for `opencode-go/*`, so it isn't a source.
 - caches the catalog in plugin storage and revalidates it in the background (every 5 minutes). When the Gateway or models.dev is down, OpenCode starts with the cached catalog, and known models keep their metadata and variants.
 - authenticates with a **Virtual Key** held by OpenCode (`opencode auth login`). The Anthropic SDK sends it as `x-api-key` and the OpenAI-compatible SDK as `Authorization: Bearer`. The key is never written to the catalog cache.
 - adds `x-opencode-session` to every request to both providers, so Meridian can resume sessions and opencode.ai can route stickily.
