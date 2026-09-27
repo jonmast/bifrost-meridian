@@ -113,8 +113,50 @@ jobs:
           echo "$GH_TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
           helm push "/tmp/chart/bifrost-meridian-$VERSION.tgz" "$CHART_REGISTRY"
 
+  client-plugin:
+    needs: [shared-checks, version]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    outputs:
+      package: ${{ steps.publish.outputs.package }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.13
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://npm.pkg.github.com
+          scope: "@jonmast"
+      - name: Stamp Client Plugin
+        run: scripts/stamp-client-plugin.sh client-plugin "$VERSION"
+      - name: Build Client Plugin
+        working-directory: client-plugin
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - name: Publish Client Plugin
+        id: publish
+        working-directory: client-plugin
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          name=$(jq -r .name package.json)
+          # Re-runs skip a version that is already published.
+          if npm view "$name@$VERSION" version >/dev/null 2>&1; then
+            echo "$name@$VERSION already published"
+          else
+            npm publish
+          fi
+          echo "package=$name@$VERSION" >> "$GITHUB_OUTPUT"
+
   github-release:
-    needs: [version, gateway-image, chart]
+    needs: [version, gateway-image, chart, client-plugin]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -125,6 +167,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       BIFROST: ${{ needs.version.outputs.bifrost }}
       DIGEST: ${{ needs.gateway-image.outputs.digest }}
+      CLIENT_PLUGIN: ${{ needs.client-plugin.outputs.package }}
     steps:
       - name: Create or update GitHub Release
         run: |
@@ -135,6 +178,7 @@ jobs:
           | --- | --- |
           | Gateway image | \`$GATEWAY_IMAGE:$VERSION@$DIGEST\` |
           | Chart | \`$CHART_REGISTRY/bifrost-meridian\` version \`$VERSION\` |
+          | Client Plugin | \`$CLIENT_PLUGIN\` on GitHub Packages npm |
 
           Image digest: \`$DIGEST\`
           EOF
