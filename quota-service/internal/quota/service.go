@@ -19,6 +19,8 @@ type Options struct {
 	Clock      Clock
 	HTTPClient *http.Client
 	Logger     *slog.Logger
+	// Location sets the day type and hour for projection profiles; nil means time.Local (TZ).
+	Location *time.Location
 }
 
 // Service is the Quota Service: poller plus HTTP API over one store.
@@ -28,6 +30,7 @@ type Service struct {
 	log      *slog.Logger
 	store    *store
 	meridian *meridianClient
+	loc      *time.Location
 
 	mu        sync.Mutex
 	lastError map[string]string
@@ -44,6 +47,9 @@ func New(ctx context.Context, cfg Config, opts Options) (*Service, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
+	if opts.Location == nil {
+		opts.Location = time.Local
+	}
 	st, err := openStore(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return nil, err
@@ -59,6 +65,7 @@ func New(ctx context.Context, cfg Config, opts Options) (*Service, error) {
 		store:     st,
 		meridian:  &meridianClient{baseURL: cfg.MeridianURL, apiKey: cfg.MeridianAPIKey, http: opts.HTTPClient},
 		lastError: map[string]string{},
+		loc:       opts.Location,
 	}, nil
 }
 
@@ -111,6 +118,10 @@ type windowView struct {
 	ResetsAt    *time.Time `json:"resets_at"`
 	FetchedAt   time.Time  `json:"fetched_at"`
 	Stale       bool       `json:"stale"`
+
+	ProjectedExhaustion *time.Time `json:"projected_exhaustion"`
+	Verdict             *string    `json:"verdict"`
+	Confidence          *string    `json:"confidence"`
 }
 
 type upstreamView struct {
@@ -147,6 +158,11 @@ func (s *Service) handleQuota(w http.ResponseWriter, r *http.Request) {
 			FetchedAt:   smp.ObservedAt,
 			Stale:       now.Sub(smp.ObservedAt) > staleAfter,
 		}
+	}
+	if err := s.attachProjections(r.Context(), &resp, now); err != nil {
+		s.log.Error("project quota", "error", err)
+		http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+		return
 	}
 	s.mu.Lock()
 	for name, up := range resp.Upstreams {
