@@ -1,6 +1,6 @@
 name: Shared checks
 
-# Reusable checks run by ci.yml (and later by the release workflow).
+# Reusable checks run by ci.yml and release.yml.
 # Publishes nothing.
 on:
   workflow_call:
