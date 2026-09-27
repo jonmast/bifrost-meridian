@@ -9,6 +9,11 @@ Umbrella chart for the stack. Today it deploys the Gateway: the upstream [`bifro
 - Config store and log store on external Postgres, so it renders a Deployment with no PVC. Each pool is capped at 10 open / 2 idle connections.
 - Log bodies go to MinIO (`object_storage` type `s3`, `force_path_style: true`). Content logging is on. `client.log_retention_days: 30`. Bifrost's cleaner may not delete bucket objects, so the bucket also needs a lifecycle rule.
 - `source_of_truth: "config.json"`. Built-in admin auth is off.
+- Virtual Keys: `client.enforce_auth_on_inference: true`, so every inference request needs a key (`x-api-key`, `Authorization: Bearer` or `x-bf-vk`). No `governance.virtual_keys` section is rendered; keys are created in the dashboard and live only in the DB, so they survive restarts. Keep `bifrost.bifrost.governance.virtualKeys` empty, or config.json would prune them. See [the first-keys runbook](../../docs/runbooks/first-virtual-keys.md).
+- Two Traefik Ingresses on `routes.host` (upstream `ingress` stays off), sharing TLS secret `bifrost-tls` (requested from cluster issuer `cf-jonmast` by `bifrost-ui` only, so cert-manager keeps one Certificate):
+  - `bifrost-inference`: every inference prefix in `routes.inferencePrefixes` (integrations `/v1/`, `/openai/`, `/anthropic/`, … and passthroughs `/anthropic_passthrough/`, …), with no auth middleware; the Gateway enforces Virtual Keys.
+  - `bifrost-ui`: `/`, behind the `routes.middleware` forward-auth. This covers the dashboard, `/api/*` (which returns Virtual Key values in plaintext), `/ws`, `/metrics` and MCP.
+  - Traefik ranks longer rules first, so the prefixes win over `/`, and a prefix added by a later Bifrost upgrade falls behind auth until added to the list. Bare prefixes without the trailing slash (`/v1`) also fall behind auth; clients always call a sub-path.
 - A `postgres-init` init container (`ghcr.io/onedr0p/postgres-init:16`) creates the Gateway's role and database.
 - Image `ghcr.io/jonmast/bifrost-with-plugins:dev`, stamped at release.
 - No Plugins enabled (`bifrost.bifrost.plugins.custom: []`). The image ships the hello-world canary, which stays off.
@@ -31,6 +36,9 @@ Umbrella chart for the stack. Today it deploys the Gateway: the upstream [`bifro
 | `bifrost.storage.logsStore.objectStorage.bucket` | Bucket for log bodies |
 | `bifrost.storage.logsStore.objectStorage.region` / `.prefix` | default `us-east-1` / `bifrost` |
 | `bifrost.bifrost.plugins.otel.config.collector_url` | Phoenix OTLP/HTTP traces URL including `/v1/traces`, e.g. `http://phoenix-svc.phoenix.svc.cluster.local:6006/v1/traces`. Bifrost doesn't append the path. |
+| `routes.middleware` | **Required.** Traefik forward-auth Middleware for `bifrost-ui`, as `<namespace>-<name>@kubernetescrd`, e.g. `bifrost-tinyauth@kubernetescrd` |
+| `routes.host` / `.tlsSecret` / `.clusterIssuer` / `.className` | default `bifrost.homelab.jonmast.com` / `bifrost-tls` / `cf-jonmast` / `traefik` |
+| `routes.inferencePrefixes` | Paths served without SSO. Overriding replaces the whole list. |
 | `bifrost.image.repository` / `.tag` | Gateway image, normally left as released |
 | `bifrost.bifrost.plugins.custom` | Plugins to enable: `{name: <dir>, enabled: true, path: /app/plugins/<dir>.so, config: {}}`. Each `path` must exist in the image; CI checks this. |
 
@@ -54,4 +62,4 @@ The chart creates no Secrets. `k8s-conf` provides these in the release namespace
 scripts/check-chart.sh <image> [values.yaml...]
 ```
 
-Builds dependencies, lints, renders with `ci/site-values.yaml`, validates with kubeconform and asserts that the Gateway runs `<image>`, every enabled Plugin exists in it, no Secret is rendered and every Secret reference uses a name above, and the `otel` plugin config and its auth Secret are as described. CI runs it against the locally built image with `ci/plugins-values.yaml`, which enables the canary. Needs helm, kubeconform, docker and mikefarah `yq` v4.
+Builds dependencies, lints, renders with `ci/site-values.yaml`, validates with kubeconform and asserts that the Gateway runs `<image>`, every enabled Plugin exists in it, no Secret is rendered and every Secret reference uses a name above, the `otel` plugin config and its auth Secret are as described, Virtual Keys are enforced with none rendered, and both Ingresses route as described. CI runs it against the locally built image with `ci/plugins-values.yaml`, which enables the canary. Needs helm, kubeconform, docker and mikefarah `yq` v4.

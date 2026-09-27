@@ -26,3 +26,5 @@ bifrost:
         pricingUrl: {{ .DatasheetURL }}/datasheet
         modelParametersUrl: {{ .DatasheetURL }}/datasheet/model-parameters
         mcpLibraryUrl: {{ .DatasheetURL }}/mcp-library
+routes:
+  middleware: e2e-forward-auth@kubernetescrd

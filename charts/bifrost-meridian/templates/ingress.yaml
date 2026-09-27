@@ -1,0 +1,51 @@
+{{- /*
+Two Traefik Ingresses on one host. Traefik ranks longer rules first, so the
+inference prefixes win over `/`, and any path not listed (including a prefix
+added by a later Bifrost upgrade) falls behind the forward-auth middleware.
+*/ -}}
+{{- $r := .Values.routes -}}
+{{- if $r.enabled }}
+{{- $middleware := required "routes.middleware is required: the forward-auth Middleware reference, e.g. bifrost-tinyauth@kubernetescrd" $r.middleware }}
+{{- $b := .Values.bifrost }}
+{{- $name := default "bifrost" $b.nameOverride }}
+{{- $service := $b.fullnameOverride | default (ternary .Release.Name (printf "%s-%s" .Release.Name $name) (contains $name .Release.Name)) | trunc 63 | trimSuffix "-" }}
+{{- range $ingress := list "inference" "ui" }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bifrost-{{ $ingress }}
+  labels:
+    app.kubernetes.io/name: bifrost
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+    app.kubernetes.io/component: {{ $ingress }}
+  {{- if eq $ingress "ui" }}
+  annotations:
+    # Only one Ingress requests the shared certificate, so cert-manager
+    # manages a single Certificate for bifrost-tls.
+    cert-manager.io/cluster-issuer: {{ $r.clusterIssuer | quote }}
+    traefik.ingress.kubernetes.io/router.middlewares: {{ $middleware | quote }}
+    {{- end }}
+spec:
+  {{- with $r.className }}
+  ingressClassName: {{ . | quote }}
+  {{- end }}
+  tls:
+    - hosts:
+        - {{ $r.host | quote }}
+      secretName: {{ $r.tlsSecret | quote }}
+  rules:
+    - host: {{ $r.host | quote }}
+      http:
+        paths:
+          {{- range (eq $ingress "ui" | ternary (list "/") $r.inferencePrefixes) }}
+          - path: {{ . }}
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $service }}
+                port:
+                  number: {{ $b.service.port }}
+          {{- end }}
+{{- end }}
+{{- end }}
