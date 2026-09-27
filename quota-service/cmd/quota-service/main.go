@@ -1,6 +1,7 @@
 // Command quota-service is the Quota Service CLI.
 //
-//	quota-service serve   poll Quota and serve the HTTP API
+//	quota-service serve                                poll Quota and serve the HTTP API
+//	quota-service import-cpa --sqlite <f> --dsn <pg>   seed projection profiles from CPA
 package main
 
 import (
@@ -21,7 +22,8 @@ import (
 const usage = `usage: quota-service <command>
 
 commands:
-  serve   poll Quota and serve the HTTP API
+  serve        poll Quota and serve the HTTP API
+  import-cpa   --sqlite <file> --dsn <postgres>: seed profiles from CPA usage
 `
 
 func main() {
@@ -34,6 +36,8 @@ func main() {
 	switch os.Args[1] {
 	case "serve":
 		err = serve()
+	case "import-cpa":
+		err = quota.ImportCPA(context.Background(), os.Args[2:], os.Stdout)
 	case "-h", "--help", "help":
 		fmt.Print(usage)
 		return
