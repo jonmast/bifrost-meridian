@@ -101,3 +101,12 @@ jobs:
           tags: ghcr.io/jonmast/quota-service:ci
           cache-from: type=gha,scope=quota-service
           cache-to: type=gha,mode=max,scope=quota-service
+
+      - name: E2E tests
+        working-directory: e2e
+        env:
+          E2E_IMAGE: bifrost-meridian:ci
+        run: |
+          export PATH="/tmp/linux-amd64:$PATH"  # helm from the chart check step
+          helm dependency build ../charts/bifrost-meridian
+          go test -tags e2e -count=1 -v ./...

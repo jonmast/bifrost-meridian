@@ -6,6 +6,7 @@ Gateway image: Bifrost (the `bifrost/` submodule, pinned at a stable `transports
 
 - `bifrost/`: Bifrost source, a submodule. Clone with `--recurse-submodules`.
 - `plugins/`: one Go module holding every Plugin. Each `plugins/<name>/` is a thin `main` package, built into `/app/plugins/<name>.so`. Its logic lives in `plugins/internal/<name>/`. `plugins/internal/testutil` has fake `core/schemas` builders for tests.
+- `e2e/`: the e2e harness, a separate Go module outside the workspace (see below).
 - `go.work`: joins `bifrost/transports` and `plugins`.
 - `charts/bifrost-meridian/`: the umbrella chart. See its README for values and required Secrets.
 - `quota-service/`: the Quota Service, a separate Go module deliberately outside `go.work`, with its own `Dockerfile` (`ghcr.io/jonmast/quota-service`). See `quota-service/README.md`.
@@ -29,6 +30,17 @@ scripts/check-chart.sh bifrost-meridian:dev charts/bifrost-meridian/ci/plugins-v
 (cd client-plugin && bun install --frozen-lockfile && bun run typecheck && bun test ./src)
 (cd quota-service && GOWORK=off go test ./...)   # needs Docker for a Postgres testcontainer
 docker build -t quota-service:dev quota-service
+helm dependency build charts/bifrost-meridian
+(cd e2e && go test -tags e2e ./...)
 ```
 
 If the drift check fails, pin the Plugins module's dependencies to the versions in `bifrost/transports/go.mod`.
+
+## E2E tests
+
+`e2e/` boots the built Gateway image with the `config.json` that `helm template` renders from the chart defaults. Only site endpoints are overridden (`e2e/testdata/site-values.yaml.tmpl`). Throwaway Postgres and MinIO containers stand in for CNPG and MinIO; in-process stub Upstreams stand in for the real Upstreams. Required Secret references get random values, as if `k8s-conf` had created them. Nothing reaches the network beyond pulling container images.
+
+- `E2E_IMAGE` picks the image (default `bifrost-meridian:dev`), `E2E_CHART` the chart directory (default `../charts/bifrost-meridian`, relative to `e2e/`).
+- Needs Docker or Podman. For rootless Podman: `DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock TESTCONTAINERS_RYUK_DISABLED=true`.
+
+To add a test, call `e2e.Start` with the stub Upstreams it needs and any test-only values templates. Templates reach a stub with `{{ upstream "<name>" }}`. Assert on `Upstream(name).Requests()`, and use `CreateVirtualKey` plus `NewRequest`/`Do` for authenticated requests.

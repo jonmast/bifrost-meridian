@@ -1,0 +1,16 @@
+# Site endpoints only: everything else comes from the chart defaults.
+bifrost:
+  postgresql:
+    external:
+      host: {{ .PostgresHost }}
+      port: {{ .PostgresPort }}
+  storage:
+    logsStore:
+      objectStorage:
+        endpoint: {{ .MinIOEndpoint }}
+        bucket: bifrost-logs
+  bifrost:
+    plugins:
+      otel:
+        config:
+          collector_url: {{ .TraceCollectorURL }}

@@ -1,0 +1,5 @@
+// Keeps the e2e module out of the root workspace, so its test dependencies
+// never touch the Gateway's version graph.
+go 1.27.1
+
+use .
