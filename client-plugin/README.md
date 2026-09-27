@@ -9,6 +9,7 @@ An OpenCode 2.x Client Plugin for the Gateway. It replaces `@jonmast/opencode-cl
 - caches the catalog in plugin storage and revalidates it in the background (every 5 minutes). When the Gateway or models.dev is down, OpenCode starts with the cached catalog, and known models keep their metadata and variants.
 - authenticates with a **Virtual Key** held by OpenCode (`opencode auth login`). The Anthropic SDK sends it as `x-api-key` and the OpenAI-compatible SDK as `Authorization: Bearer`. The key is never written to the catalog cache.
 - adds `x-opencode-session` to every request to both providers, so Meridian can resume sessions and opencode.ai can route stickily.
+- shows **Quota** in the TUI (the package's `tui` entry): `/quota` (also in the command palette) calls `POST <quota>/v1/quota/refresh`, then shows `GET /v1/quota` for every Upstream and window, with utilization, reset time, verdict, confidence, projected exhaustion, and the stale, seeded, last-error and not-fresh states. A toast appears when a window's verdict changes. Quota calls never run on the request path, and a Quota Service outage is shown as an error toast.
 
 ## Install
 
@@ -55,7 +56,9 @@ and paste the key. OpenCode stores it in its own credential store. The providers
 | Option | Default | Meaning |
 |---|---|---|
 | `gatewayURL` | `https://bifrost.homelab.jonmast.com` | Gateway base URL |
-| `quotaURL` | `https://quota.homelab.jonmast.com` | Quota Service base URL (used by the Quota command, #41) |
+| `quotaURL` | `https://quota.homelab.jonmast.com` | Quota Service base URL |
+| `quotaPollMs` | `60000` | How often the TUI checks verdicts for the change toast; `0` turns it off |
+| `quotaTimeoutMs` | `10000` | Timeout for each Quota Service request (`0` means the default) |
 | `modelMetadataURL` | `https://models.dev/api.json` | models.dev-compatible metadata; `false` skips it |
 | `refreshMs` | `300000` | Background revalidation interval; `0` turns polling off |
 | `coldWaitMs` | `3000` | How long a start with no cache waits for the first discovery |

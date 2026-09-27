@@ -15,11 +15,15 @@
     "./server": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./tui": {
+      "types": "./dist/tui.d.ts",
+      "import": "./dist/tui.js"
     }
   },
-  "files": ["index.js", "dist", "README.md"],
+  "files": ["index.js", "tui.js", "dist", "README.md"],
   "scripts": {
-    "build": "bun build ./src/index.ts --outdir ./dist --target bun --format esm --external @opencode/plugin && tsc --emitDeclarationOnly",
+    "build": "bun build ./src/index.ts ./src/tui.ts --outdir ./dist --target bun --format esm --external '@opencode/plugin' --external '@opencode/plugin/*' && tsc --emitDeclarationOnly",
     "typecheck": "tsc --noEmit",
     "test": "bun test ./src"
   },
