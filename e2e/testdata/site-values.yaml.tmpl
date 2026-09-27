@@ -1,0 +1,10 @@
+# Site endpoints only: everything else comes from the chart defaults.
+bifrost:
+  postgresql:
+    external:
+      host: {{ .PostgresHost }}
+      port: {{ .PostgresPort }}
+  storage:
+    logsStore:
+      objectStorage:
+        endpoint: {{ .MinIOEndpoint }}

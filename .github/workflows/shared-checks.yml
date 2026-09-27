@@ -62,3 +62,11 @@ jobs:
 
       - name: Smoke test Plugins
         run: scripts/smoke-test.sh bifrost-meridian:ci
+
+      - name: E2E tests
+        working-directory: e2e
+        env:
+          E2E_IMAGE: bifrost-meridian:ci
+        run: |
+          helm dependency build ../charts/bifrost-meridian
+          go test -tags e2e -count=1 -v ./...

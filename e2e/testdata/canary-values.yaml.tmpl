@@ -1,0 +1,19 @@
+# Test-only: enable the hello-world canary Plugin and route an openai
+# Upstream to the "openai" stub.
+bifrost:
+  bifrost:
+    providers:
+      openai:
+        keys:
+          - name: stub
+            value: stub-provider-key
+            models: ["*"]
+            weight: 1
+        network_config:
+          base_url: {{ upstream "openai" }}
+          allow_private_network: true
+    plugins:
+      custom:
+        - name: hello-world
+          enabled: true
+          path: /app/plugins/hello-world.so

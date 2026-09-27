@@ -1,0 +1,436 @@
+//go:build e2e
+
+// Package e2e boots the built Gateway image with the config.json rendered by
+// `helm template` from the chart defaults, overriding only site endpoints.
+// Throwaway Postgres and MinIO containers stand in for CNPG and MinIO, and
+// in-process stub Upstreams stand in for the real Upstreams.
+package e2e
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"text/template"
+	"time"
+
+	"github.com/moby/moby/api/types/container"
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/testcontainers/testcontainers-go"
+	tcexec "github.com/testcontainers/testcontainers-go/exec"
+	tcminio "github.com/testcontainers/testcontainers-go/modules/minio"
+	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
+	"github.com/testcontainers/testcontainers-go/network"
+	"github.com/testcontainers/testcontainers-go/wait"
+)
+
+const (
+	postgresAlias = "postgres"
+	minioAlias    = "minio"
+	gatewayPort   = "8080/tcp"
+	// hostAlias is how the Gateway container reaches stub Upstreams on the host.
+	hostAlias = "e2e-host"
+
+	// Env vars the upstream chart fills from the MinIO Secret. They are
+	// optional refs in the chart, so the harness supplies them explicitly.
+	minioAccessKeyEnv = "BIFROST_OBJECT_STORAGE_ACCESS_KEY_ID"
+	minioSecretKeyEnv = "BIFROST_OBJECT_STORAGE_SECRET_ACCESS_KEY"
+)
+
+// Options configures a Gateway under test.
+type Options struct {
+	// Upstreams names the stub Upstreams to start. Values templates reach
+	// them with {{ upstream "<name>" }}.
+	Upstreams []string
+	// Values are extra values templates, relative to the e2e directory,
+	// applied after testdata/site-values.yaml.tmpl.
+	Values []string
+}
+
+// Gateway is a running Gateway container plus its dependencies.
+type Gateway struct {
+	// URL is the Gateway's base URL, reachable from the test process.
+	URL string
+
+	t         *testing.T
+	upstreams map[string]*Upstream
+}
+
+// templateData is what values templates can reference.
+type templateData struct {
+	PostgresHost  string
+	PostgresPort  int
+	MinIOEndpoint string
+}
+
+// Image is the Gateway image under test (E2E_IMAGE, default bifrost-meridian:dev).
+func Image() string {
+	if v := os.Getenv("E2E_IMAGE"); v != "" {
+		return v
+	}
+	return "bifrost-meridian:dev"
+}
+
+// ChartDir is the umbrella chart (E2E_CHART, default ../charts/bifrost-meridian).
+func ChartDir() string {
+	if v := os.Getenv("E2E_CHART"); v != "" {
+		return v
+	}
+	return filepath.Join("..", "charts", "bifrost-meridian")
+}
+
+// Start boots a Gateway and everything it needs. Everything is torn down
+// when the test ends.
+func Start(t *testing.T, opts Options) *Gateway {
+	t.Helper()
+	ctx := context.Background()
+	g := &Gateway{t: t, upstreams: map[string]*Upstream{}}
+
+	for _, name := range opts.Upstreams {
+		u := newUpstream(name)
+		t.Cleanup(u.close)
+		g.upstreams[name] = u
+	}
+
+	r := g.render(opts.Values, templateData{
+		PostgresHost:  postgresAlias,
+		PostgresPort:  5432,
+		MinIOEndpoint: "http://" + minioAlias + ":9000",
+	})
+
+	env, err := resolveEnv(r.Env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg gatewayConfig
+	if err := json.Unmarshal(r.ConfigJSON, &cfg); err != nil {
+		t.Fatalf("parse rendered config.json: %v", err)
+	}
+
+	nw, err := network.New(ctx)
+	if err != nil {
+		t.Fatalf("create network: %v", err)
+	}
+	t.Cleanup(func() { _ = nw.Remove(ctx) })
+
+	g.startPostgres(ctx, nw, cfg, env)
+	g.startMinIO(ctx, nw, cfg, env)
+	hostIP := g.startHostTunnel(ctx, nw)
+	g.startGateway(ctx, nw, r.ConfigJSON, env, hostIP)
+	return g
+}
+
+// Upstream returns the stub Upstream started under name.
+func (g *Gateway) Upstream(name string) *Upstream {
+	u, ok := g.upstreams[name]
+	if !ok {
+		g.t.Fatalf("no stub Upstream %q; add it to Options.Upstreams", name)
+	}
+	return u
+}
+
+func (g *Gateway) render(extra []string, data templateData) *rendered {
+	t := g.t
+	dir := t.TempDir()
+	funcs := template.FuncMap{"upstream": func(name string) (string, error) {
+		u, ok := g.upstreams[name]
+		if !ok {
+			return "", fmt.Errorf("no stub Upstream %q", name)
+		}
+		return u.URL, nil
+	}}
+	var files []string
+	for i, src := range append([]string{"testdata/site-values.yaml.tmpl"}, extra...) {
+		tmpl, err := template.New(filepath.Base(src)).Funcs(funcs).ParseFiles(src)
+		if err != nil {
+			t.Fatalf("parse values template: %v", err)
+		}
+		var buf bytes.Buffer
+		if err := tmpl.Execute(&buf, data); err != nil {
+			t.Fatalf("render values template %s: %v", src, err)
+		}
+		out := filepath.Join(dir, fmt.Sprintf("%02d-values.yaml", i))
+		if err := os.WriteFile(out, buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, out)
+	}
+	r, err := renderChart(ChartDir(), files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// resolveEnv plays the kubelet: literal env values pass through, and each
+// required Secret reference gets a fresh random value. Optional references
+// stay unset, except the MinIO credentials the harness provides.
+func resolveEnv(vars []envVar) (map[string]string, error) {
+	env := map[string]string{}
+	for _, v := range vars {
+		switch {
+		case v.SecretRef == nil:
+			env[v.Name] = v.Value
+		case !v.SecretRef.Optional || v.Name == minioAccessKeyEnv || v.Name == minioSecretKeyEnv:
+			env[v.Name] = randomSecret()
+		}
+	}
+	for _, name := range []string{minioAccessKeyEnv, minioSecretKeyEnv} {
+		if env[name] == "" {
+			return nil, fmt.Errorf("rendered Gateway env has no %s; is object storage wired to a Secret?", name)
+		}
+	}
+	return env, nil
+}
+
+func randomSecret() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+type gatewayConfig struct {
+	ConfigStore struct {
+		Config postgresConfig `json:"config"`
+	} `json:"config_store"`
+	LogsStore struct {
+		Config        postgresConfig `json:"config"`
+		ObjectStorage struct {
+			Bucket string `json:"bucket"`
+		} `json:"object_storage"`
+	} `json:"logs_store"`
+}
+
+type postgresConfig struct {
+	User     string `json:"user"`
+	Password string `json:"password"`
+	DBName   string `json:"db_name"`
+}
+
+// deref resolves a config value that may be an env.* reference.
+func deref(v string, env map[string]string) string {
+	if name, ok := strings.CutPrefix(v, "env."); ok {
+		return env[name]
+	}
+	return v
+}
+
+func (g *Gateway) startPostgres(ctx context.Context, nw *testcontainers.DockerNetwork, cfg gatewayConfig, env map[string]string) {
+	t := g.t
+	cs, ls := cfg.ConfigStore.Config, cfg.LogsStore.Config
+	if cs.User == "" || cs.DBName == "" {
+		t.Fatal("rendered config.json has no Postgres config store")
+	}
+	if ls.User != cs.User || ls.DBName != cs.DBName || ls.Password != cs.Password {
+		t.Fatal("harness expects the config and logs stores to share one Postgres database")
+	}
+	pg, err := tcpostgres.Run(ctx, "postgres:16-alpine",
+		tcpostgres.WithUsername(cs.User),
+		tcpostgres.WithPassword(deref(cs.Password, env)),
+		tcpostgres.WithDatabase(cs.DBName),
+		tcpostgres.BasicWaitStrategies(),
+		network.WithNetwork([]string{postgresAlias}, nw),
+	)
+	testcontainers.CleanupContainer(t, pg)
+	if err != nil {
+		t.Fatalf("start postgres: %v", err)
+	}
+}
+
+func (g *Gateway) startMinIO(ctx context.Context, nw *testcontainers.DockerNetwork, cfg gatewayConfig, env map[string]string) {
+	t := g.t
+	bucket := cfg.LogsStore.ObjectStorage.Bucket
+	if bucket == "" {
+		t.Fatal("rendered config.json has no object storage bucket")
+	}
+	user, pass := env[minioAccessKeyEnv], env[minioSecretKeyEnv]
+	mc, err := tcminio.Run(ctx, "cgr.dev/chainguard/minio:latest",
+		tcminio.WithUsername(user),
+		tcminio.WithPassword(pass),
+		network.WithNetwork([]string{minioAlias}, nw),
+	)
+	testcontainers.CleanupContainer(t, mc)
+	if err != nil {
+		t.Fatalf("start minio: %v", err)
+	}
+	endpoint, err := mc.ConnectionString(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := minio.New(endpoint, &minio.Options{Creds: credentials.NewStaticV4(user, pass, "")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.MakeBucket(ctx, bucket, minio.MakeBucketOptions{}); err != nil {
+		t.Fatalf("create bucket %s: %v", bucket, err)
+	}
+}
+
+// startHostTunnel makes the stub Upstreams reachable from nw and returns the
+// address to reach them at. The Gateway lists models from its Upstreams at
+// boot, so the tunnel must be up before the Gateway starts; testcontainers
+// only opens it once the requesting container is ready, hence a placeholder
+// container. host-gateway is no substitute: under rootless podman it is a
+// link-local address, which the Gateway refuses to dial.
+func (g *Gateway) startHostTunnel(ctx context.Context, nw *testcontainers.DockerNetwork) string {
+	t := g.t
+	var ports []int
+	for _, u := range g.upstreams {
+		ports = append(ports, u.port())
+	}
+	if len(ports) == 0 {
+		return "127.0.0.1"
+	}
+	req := testcontainers.GenericContainerRequest{
+		ContainerRequest: testcontainers.ContainerRequest{
+			Image:           Image(),
+			Entrypoint:      []string{"sleep", "infinity"},
+			HostAccessPorts: ports,
+		},
+		Started: true,
+	}
+	if err := network.WithNetwork(nil, nw).Customize(&req); err != nil {
+		t.Fatal(err)
+	}
+	c, err := testcontainers.GenericContainer(ctx, req)
+	testcontainers.CleanupContainer(t, c)
+	if err != nil {
+		t.Fatalf("start host tunnel: %v", err)
+	}
+	_, out, err := c.Exec(ctx, []string{"getent", "hosts", testcontainers.HostInternal}, tcexec.Multiplexed())
+	if err != nil {
+		t.Fatalf("resolve host tunnel: %v", err)
+	}
+	b, _ := io.ReadAll(out)
+	fields := strings.Fields(string(b))
+	if len(fields) == 0 {
+		t.Fatalf("resolve host tunnel: no address for %s", testcontainers.HostInternal)
+	}
+	return fields[0]
+}
+
+func (g *Gateway) startGateway(ctx context.Context, nw *testcontainers.DockerNetwork, config []byte, env map[string]string, hostIP string) {
+	t := g.t
+	appDir := env["APP_DIR"]
+	if appDir == "" {
+		t.Fatal("rendered Gateway env has no APP_DIR")
+	}
+	cfgFile := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgFile, config, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	req := testcontainers.GenericContainerRequest{
+		ContainerRequest: testcontainers.ContainerRequest{
+			Image:           Image(),
+			Env:             env,
+			ExposedPorts:    []string{gatewayPort},
+			// Mounted read-only like the chart's ConfigMap subPath. A copied
+			// file would be hidden by the image's /app/data volume.
+			HostConfigModifier: func(hc *container.HostConfig) {
+				hc.Binds = append(hc.Binds, cfgFile+":"+appDir+"/config.json:ro")
+				hc.ExtraHosts = append(hc.ExtraHosts, hostAlias+":"+hostIP)
+			},
+			WaitingFor: wait.ForHTTP("/health").WithPort(gatewayPort).WithStartupTimeout(2 * time.Minute),
+		},
+		Started: true,
+	}
+	if err := network.WithNetwork(nil, nw).Customize(&req); err != nil {
+		t.Fatal(err)
+	}
+	c, err := testcontainers.GenericContainer(ctx, req)
+	testcontainers.CleanupContainer(t, c)
+	if c != nil {
+		t.Cleanup(func() {
+			if t.Failed() {
+				logs, err := c.Logs(context.Background())
+				if err == nil {
+					b, _ := io.ReadAll(logs)
+					t.Logf("Gateway logs:\n%s", b)
+				}
+			}
+		})
+	}
+	if err != nil {
+		t.Fatalf("start Gateway (%s): %v", Image(), err)
+	}
+	endpoint, err := c.PortEndpoint(ctx, gatewayPort, "http")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.URL = endpoint
+}
+
+// CreateVirtualKey creates a Virtual Key through the management API, as the
+// operator would in the dashboard, and returns its value.
+func (g *Gateway) CreateVirtualKey(name string) string {
+	t := g.t
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"name": name, "allow_all_providers": true})
+	resp, err := http.Post(g.URL+"/api/governance/virtual-keys", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("create Virtual Key: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("create Virtual Key: %s: %s", resp.Status, raw)
+	}
+	var out struct {
+		VirtualKey struct {
+			Value string `json:"value"`
+		} `json:"virtual_key"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil || out.VirtualKey.Value == "" {
+		t.Fatalf("create Virtual Key: unexpected response %s", raw)
+	}
+	return out.VirtualKey.Value
+}
+
+// Do sends req to the Gateway (req.URL is a path such as /v1/chat/completions)
+// and returns the response with its body read.
+func (g *Gateway) Do(req *http.Request) (*http.Response, []byte) {
+	t := g.t
+	t.Helper()
+	base, _ := url.Parse(g.URL)
+	req.URL = base.ResolveReference(req.URL)
+	req.Host = ""
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", req.Method, req.URL, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp, body
+}
+
+// NewRequest builds a JSON request for Do. A non-empty virtualKey is sent as
+// `Authorization: Bearer`, the OpenAI-style delivery.
+func NewRequest(t *testing.T, method, path, virtualKey string, body any) *http.Request {
+	t.Helper()
+	b, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(method, path, bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if virtualKey != "" {
+		req.Header.Set("Authorization", "Bearer "+virtualKey)
+	}
+	return req
+}
