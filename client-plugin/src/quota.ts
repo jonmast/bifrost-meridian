@@ -3,28 +3,30 @@
  * verdict changes between readings. Nothing here is on the request path.
  */
 
+/** One window of `GET /v1/quota` (quota-service `windowView`). */
 export type QuotaWindow = {
-  utilization?: number
-  resets_at?: string | null
-  fetched_at?: string | null
-  stale?: boolean
-  projected_exhaustion?: string | null
-  verdict?: string | null
-  confidence?: string | null
+  utilization: number
+  resets_at: string | null
+  fetched_at: string
+  stale: boolean
+  projected_exhaustion: string | null
+  verdict: string | null
+  confidence: string | null
+  /** Not served yet; arrives with the CPA seed import (#37). */
   seeded?: boolean
 }
 
 export type QuotaUpstream = {
-  last_error?: string | null
-  fresh?: boolean
-  seeded?: boolean
-  windows?: Record<string, QuotaWindow>
+  last_error: string | null
+  windows: Record<string, QuotaWindow>
 }
 
+/** `GET /v1/quota`; `POST /v1/quota/refresh` returns the same body plus `fresh`. */
 export type QuotaBody = {
-  fresh?: boolean
   upstreams: Record<string, QuotaUpstream>
 }
+
+export type RefreshBody = QuotaBody & { fresh: boolean }
 
 export type QuotaReading = {
   body: QuotaBody
@@ -49,8 +51,8 @@ export async function getQuota(input: { quotaURL: string; timeoutMs: number }): 
  */
 export async function refreshQuota(input: { quotaURL: string; timeoutMs: number }): Promise<QuotaReading> {
   try {
-    const body = parseBody(await call(`${input.quotaURL}/v1/quota/refresh`, "POST", input.timeoutMs))
-    return { body, fresh: isFresh(body) }
+    const body = parseBody(await call(`${input.quotaURL}/v1/quota/refresh`, "POST", input.timeoutMs)) as RefreshBody
+    return { body: { upstreams: body.upstreams }, fresh: body.fresh !== false }
   } catch (error) {
     return { body: await getQuota(input), fresh: false, refreshError: errorMessage(error) }
   }
@@ -66,12 +68,6 @@ function parseBody(value: unknown): QuotaBody {
   const upstreams = (value as { upstreams?: unknown } | null)?.upstreams
   if (!upstreams || typeof upstreams !== "object") throw new Error("the Quota Service returned no upstreams")
   return value as QuotaBody
-}
-
-/** `fresh` may be reported for the whole body or per Upstream; any `false` means not fresh. */
-function isFresh(body: QuotaBody) {
-  if (body.fresh === false) return false
-  return !Object.values(body.upstreams).some((upstream) => upstream?.fresh === false)
 }
 
 export function verdictsOf(body: QuotaBody): Verdicts {
@@ -104,13 +100,13 @@ function splitKey(key: string) {
 export function renderQuota(reading: QuotaReading, now = new Date()): string {
   const lines: string[] = []
   if (reading.refreshError) lines.push(`Refresh failed (${reading.refreshError}); showing the latest data.`)
-  else if (!reading.fresh) lines.push("Not fresh: the Quota Service throttled the refresh; showing its latest data.")
+  else if (!reading.fresh) lines.push("Not fresh: the refresh was throttled or a poll failed; showing the latest data.")
 
   const upstreams = Object.entries(reading.body.upstreams).sort(([a], [b]) => a.localeCompare(b))
   if (upstreams.length === 0) lines.push("No Upstreams reported.")
   for (const [name, upstream] of upstreams) {
     if (lines.length > 0) lines.push("")
-    lines.push(name + (upstream?.seeded ? " [seeded]" : ""))
+    lines.push(name)
     if (upstream?.last_error) lines.push(`  last error: ${upstream.last_error}`)
     const windows = Object.entries(upstream?.windows ?? {})
     if (windows.length === 0) lines.push("  no readings yet")

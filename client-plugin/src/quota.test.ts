@@ -22,11 +22,10 @@ function body(verdicts: { claude5h?: string; goWeekly?: string } = {}, extra: Pa
             projected_exhaustion: "2026-09-27T14:00:00Z",
             verdict: verdicts.claude5h ?? "on_track",
             confidence: "high",
-            seeded: false,
           },
         },
       },
-      go: {
+      "opencode-go": {
         last_error: "opencode.ai: HTTP 502",
         windows: {
           weekly: {
@@ -37,7 +36,6 @@ function body(verdicts: { claude5h?: string; goWeekly?: string } = {}, extra: Pa
             projected_exhaustion: null,
             verdict: verdicts.goWeekly ?? "on_track",
             confidence: "medium",
-            seeded: true,
           },
         },
       },
@@ -124,12 +122,12 @@ describe("Quota command", () => {
     const shown = tui.alerts[0]!.message
     expect(shown).toContain("claude")
     expect(shown).toContain("5h: 42.5%")
-    expect(shown).toContain("go")
+    expect(shown).toContain("opencode-go")
     expect(shown).toContain("weekly: 10%")
     expect(shown).not.toContain("Not fresh")
   })
 
-  test("shows stale, last error, seeded and not-fresh states", async () => {
+  test("shows stale, last error and not-fresh states", async () => {
     const quota = stubQuota()
     quota.state.fresh = false
     cleanups.push(quota.stop)
@@ -141,7 +139,7 @@ describe("Quota command", () => {
     const shown = tui.alerts[0]!.message
     expect(shown).toContain("Not fresh")
     expect(shown).toContain("last error: opencode.ai: HTTP 502")
-    expect(shown).toMatch(/weekly: .*\[stale, seeded\]/)
+    expect(shown).toMatch(/weekly: .*\[stale\]$/m)
     expect(shown).toMatch(/5h: .*on_track \(high confidence\)/)
   })
 
@@ -212,7 +210,7 @@ describe("verdict-change toast", () => {
 
     quota.state.body = body({ goWeekly: "will_exhaust" })
     await tui.run()
-    expect(tui.toasts.map((t) => t.message)).toEqual(["go weekly: on_track → will_exhaust"])
+    expect(tui.toasts.map((t) => t.message)).toEqual(["opencode-go weekly: on_track → will_exhaust"])
   })
 })
 
@@ -269,8 +267,15 @@ describe("renderQuota", () => {
     expect(text).toContain("exhausts in 1h 30m (2026-09-27T14:00:00Z)")
   })
 
+  test("flags seeded windows once the Quota Service reports them", () => {
+    const b = body()
+    b.upstreams.claude!.windows["5h"]!.seeded = true
+    expect(renderQuota({ body: b, fresh: true }, NOW)).toMatch(/5h: .*\[seeded\]/)
+  })
+
   test("says when an Upstream has no readings yet", () => {
     const text = renderQuota({ body: { upstreams: { claude: { last_error: "boom", windows: {} } } }, fresh: true }, NOW)
+    expect(text).not.toContain("seeded")
     expect(text).toBe("claude\n  last error: boom\n  no readings yet")
   })
 })
