@@ -6,9 +6,9 @@
     // bifrost/ is owned by scripts/bump-bifrost.sh.
     enabled: false,
   },
-  'helm-values': {
-    managerFilePatterns: ['/(^|/)charts/[^/]+/values\\.ya?ml$/'],
-  },
+  // main has no branch protection (private repo, free plan), so GitHub's native
+  // auto-merge would not wait for ci.yml. Renovate merges itself once checks are green.
+  platformAutomerge: false,
   packageRules: [
     {
       description: 'Upstream bifrost chart is owned by scripts/bump-bifrost.sh',
