@@ -55,18 +55,8 @@ func (s *Service) handleRefresh(w http.ResponseWriter, r *http.Request) {
 // (joined) or u was polled within refreshMinGap (skipped). It reports whether
 // a poll succeeded on this call's behalf.
 func (s *Service) refresh(ctx context.Context, u *upstream) bool {
-	s.mu.Lock()
-	if c := u.inflight; c != nil {
-		s.mu.Unlock()
-		<-c.done
-		return c.err == nil
-	}
-	if !u.lastPollAt.IsZero() && s.now().Sub(u.lastPollAt) < refreshMinGap {
-		s.mu.Unlock()
-		return false
-	}
-	c := s.startPoll(u)
-	s.mu.Unlock()
-	s.runPoll(ctx, u, c)
-	return c.err == nil
+	err := s.poll(ctx, u, false, func() bool {
+		return !u.lastPollAt.IsZero() && s.now().Sub(u.lastPollAt) < refreshMinGap
+	})
+	return err == nil
 }

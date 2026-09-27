@@ -2,6 +2,7 @@ package quota
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -11,6 +12,9 @@ const (
 	// refreshMinGap is the minimum time between polls started by a refresh.
 	refreshMinGap = 30 * time.Second
 )
+
+// errSkipped is returned by poll when its skip check declines to poll.
+var errSkipped = errors.New("poll skipped")
 
 // Timer returns a channel that fires once the Clock reaches at.
 type Timer func(at time.Time) <-chan time.Time
@@ -58,35 +62,36 @@ func (s *Service) schedule(ctx context.Context, u *upstream) {
 		stillDue := !s.now().Before(u.nextDue)
 		s.mu.Unlock()
 		if stillDue {
-			s.poll(ctx, u)
+			_ = s.poll(ctx, u, true, nil)
 		}
 	}
 }
 
 // poll polls u, joining any poll already in flight, and returns its error.
-func (s *Service) poll(ctx context.Context, u *upstream) error {
+// If skip reports true (checked under s.mu), no poll starts and poll returns
+// errSkipped. A poll with scheduled false (a refresh) doesn't count towards
+// backoff when it fails.
+func (s *Service) poll(ctx context.Context, u *upstream, scheduled bool, skip func() bool) error {
 	s.mu.Lock()
 	if c := u.inflight; c != nil {
 		s.mu.Unlock()
 		<-c.done
 		return c.err
 	}
-	c := s.startPoll(u)
+	if skip != nil && skip() {
+		s.mu.Unlock()
+		return errSkipped
+	}
+	c := &pollCall{done: make(chan struct{})}
+	u.inflight = c
+	started := s.now()
+	u.lastPollAt = started
 	s.mu.Unlock()
-	s.runPoll(ctx, u, c)
+	s.runPoll(ctx, u, c, started, scheduled)
 	return c.err
 }
 
-// startPoll registers a new in-flight poll for u. Caller holds s.mu.
-func (s *Service) startPoll(u *upstream) *pollCall {
-	c := &pollCall{done: make(chan struct{})}
-	u.inflight = c
-	u.lastPollAt = s.now()
-	return c
-}
-
-func (s *Service) runPoll(ctx context.Context, u *upstream, c *pollCall) {
-	started := u.lastPollAt // written under s.mu by startPoll; stable while inflight
+func (s *Service) runPoll(ctx context.Context, u *upstream, c *pollCall, started time.Time, scheduled bool) {
 	samples, err := u.fetch(ctx, started)
 	if err == nil {
 		err = s.store.insert(ctx, samples)
@@ -101,8 +106,10 @@ func (s *Service) runPoll(ctx context.Context, u *upstream, c *pollCall) {
 		if ctx.Err() != nil {
 			return
 		}
-		u.failures++
-		u.nextDue = started.Add(backoff(s.cfg.PollInterval, u.failures))
+		if scheduled {
+			u.failures++
+			u.nextDue = started.Add(backoff(s.cfg.PollInterval, u.failures))
+		}
 		s.log.Error("quota poll failed", "upstream", u.name, "error", err, "next_poll", u.nextDue)
 		s.lastError[u.name] = err.Error()
 	} else {

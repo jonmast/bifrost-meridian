@@ -402,3 +402,18 @@ func TestDailyPruneDropsSamplesOlderThan35Days(t *testing.T) {
 		t.Fatalf("after 36 days: %+v, want samples from t0+2d and t0+36d only", got)
 	}
 }
+
+func TestFailedRefreshDoesNotExtendBackoff(t *testing.T) {
+	h := startScheduled(t, &countingMeridian{failing: true}) // next scheduled poll at t0+10m
+
+	h.clock.Advance(time.Minute)
+	if body, _ := h.refresh(t, ""); body.Fresh || body.Upstreams["claude"].LastError == nil {
+		t.Fatalf("failed refresh: fresh=%v last_error=%v", body.Fresh, body.Upstreams["claude"].LastError)
+	}
+	h.assertHits(t, 2)
+
+	h.clock.Advance(9*time.Minute - time.Second)
+	h.assertHits(t, 2)
+	h.clock.Advance(time.Second)
+	h.waitHits(t, 3)
+}

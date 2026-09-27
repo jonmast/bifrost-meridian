@@ -29,7 +29,7 @@ Each Upstream is polled at startup, then every `POLL_INTERVAL`. After a failed p
   {"upstreams": {"claude": {"last_error": null, "windows": {
     "5h": {"utilization": 42, "resets_at": "…", "fetched_at": "…", "stale": false}}}}}
   ```
-- `POST /v1/quota/refresh[?upstream=]`: polls all Upstreams (or the named one; unknown → 404) now and returns the `GET /v1/quota` body plus `fresh`. Concurrent calls share one in-flight poll. An Upstream polled less than 30 s ago isn't polled again; the latest data comes back with `fresh: false`. `fresh` is true only if every targeted Upstream was just polled successfully. A refresh bypasses backoff and resets the Upstream's schedule.
+- `POST /v1/quota/refresh[?upstream=]`: polls all Upstreams (or the named one; unknown → 404) now and returns the `GET /v1/quota` body plus `fresh`. Concurrent calls share one in-flight poll. An Upstream polled less than 30 s ago isn't polled again; the latest data comes back with `fresh: false`. `fresh` is true only if every targeted Upstream was just polled successfully. A refresh bypasses backoff; a successful one resets the Upstream's schedule to one interval later, a failed one leaves it unchanged.
 - `GET /v1/quota/history?upstream=&window=&since=`: raw samples, oldest first, as `{"samples": [{"upstream", "window", "observed_at", "utilization", "resets_at"}]}`. Every filter is optional; `since` is RFC 3339 (inclusive).
 - `GET /healthz`: 200 when the process is up and the database is reachable, else 503.
 
