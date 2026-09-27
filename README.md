@@ -44,3 +44,7 @@ If the drift check fails, pin the Plugins module's dependencies to the versions 
 - Needs Docker or Podman. For rootless Podman: `DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock TESTCONTAINERS_RYUK_DISABLED=true`.
 
 To add a test, call `e2e.Start` with the stub Upstreams it needs and any test-only values templates. Templates reach a stub with `{{ upstream "<name>" }}`. Assert on `Upstream(name).Requests()`, and use `CreateVirtualKey` plus `NewRequest`/`Do` for authenticated requests.
+
+## Releasing
+
+Push a `vX.Y.Z` tag. `.github/workflows/release.yml` publishes the Gateway image and chart at exactly that version. See `docs/runbooks/release.md`.
