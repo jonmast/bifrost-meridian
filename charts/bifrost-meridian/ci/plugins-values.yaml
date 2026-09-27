@@ -1,0 +1,9 @@
+# CI only: enable the canary Plugin so the "enabled Plugin exists in the image" check has something to check.
+bifrost:
+  bifrost:
+    plugins:
+      custom:
+        - name: hello-world
+          enabled: true
+          path: /app/plugins/hello-world.so
+          config: {}
