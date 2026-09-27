@@ -16,18 +16,25 @@ type Clock func() time.Time
 
 // Options are the Service's injectable dependencies. Zero values mean real ones.
 type Options struct {
-	Clock      Clock
+	Clock Clock
+	// After waits for a duration, like time.After. Injected with Clock so
+	// tests can drive poll intervals.
+	After      func(time.Duration) <-chan time.Time
 	HTTPClient *http.Client
 	Logger     *slog.Logger
+	// Location sets the day type and hour for projection profiles; nil means time.Local (TZ).
+	Location *time.Location
 }
 
 // Service is the Quota Service: poller plus HTTP API over one store.
 type Service struct {
-	cfg      Config
-	now      Clock
-	log      *slog.Logger
-	store    *store
-	meridian *meridianClient
+	cfg       Config
+	now       Clock
+	log       *slog.Logger
+	store     *store
+	after     func(time.Duration) <-chan time.Time
+	upstreams []*upstream
+	loc       *time.Location
 
 	mu        sync.Mutex
 	lastError map[string]string
@@ -38,11 +45,17 @@ func New(ctx context.Context, cfg Config, opts Options) (*Service, error) {
 	if opts.Clock == nil {
 		opts.Clock = time.Now
 	}
+	if opts.After == nil {
+		opts.After = time.After
+	}
 	if opts.HTTPClient == nil {
 		opts.HTTPClient = &http.Client{Timeout: 30 * time.Second}
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
+	}
+	if opts.Location == nil {
+		opts.Location = time.Local
 	}
 	st, err := openStore(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -52,56 +65,44 @@ func New(ctx context.Context, cfg Config, opts Options) (*Service, error) {
 		st.close()
 		return nil, err
 	}
-	return &Service{
+	s := &Service{
 		cfg:       cfg,
 		now:       opts.Clock,
 		log:       opts.Logger,
 		store:     st,
-		meridian:  &meridianClient{baseURL: cfg.MeridianURL, apiKey: cfg.MeridianAPIKey, http: opts.HTTPClient},
+		after:     opts.After,
 		lastError: map[string]string{},
-	}, nil
+		loc:       opts.Location,
+	}
+	meridian := &meridianClient{baseURL: cfg.MeridianURL, apiKey: cfg.MeridianAPIKey, http: opts.HTTPClient}
+	openCodeGo := &openCodeGoClient{baseURL: cfg.OpenCodeGoURL, apiKey: cfg.OpenCodeGoAPIKey, http: opts.HTTPClient}
+	s.upstreams = []*upstream{
+		newUpstream(UpstreamClaude, meridian.fetch),
+		newUpstream(UpstreamOpenCodeGo, openCodeGo.fetch),
+	}
+	return s, nil
 }
 
 // Close releases the database pool.
 func (s *Service) Close() { s.store.close() }
 
-// Run polls immediately, then every PollInterval, until ctx is done.
+// Run polls each Upstream immediately, then every its own interval (backing
+// off on failure), and prunes old samples daily, until ctx is done.
 func (s *Service) Run(ctx context.Context) {
-	ticker := time.NewTicker(s.cfg.PollInterval)
-	defer ticker.Stop()
-	for {
-		s.pollClaude(ctx)
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
+	var wg sync.WaitGroup
+	for _, u := range s.upstreams {
+		wg.Go(func() { s.schedule(ctx, u) })
 	}
-}
-
-func (s *Service) pollClaude(ctx context.Context) {
-	samples, err := s.meridian.fetch(ctx, s.now())
-	if err == nil {
-		err = s.store.insert(ctx, samples)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err != nil {
-		if ctx.Err() != nil {
-			return
-		}
-		s.log.Error("quota poll failed", "upstream", UpstreamClaude, "error", err)
-		s.lastError[UpstreamClaude] = err.Error()
-		return
-	}
-	s.log.Info("quota polled", "upstream", UpstreamClaude, "windows", len(samples))
-	delete(s.lastError, UpstreamClaude)
+	wg.Go(func() { s.pruneDaily(ctx) })
+	wg.Wait()
 }
 
 // Handler serves the HTTP API.
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/quota", s.handleQuota)
+	mux.HandleFunc("POST /v1/quota/refresh", s.handleRefresh)
+	mux.HandleFunc("GET /v1/quota/history", s.handleHistory)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	return mux
 }
@@ -111,6 +112,10 @@ type windowView struct {
 	ResetsAt    *time.Time `json:"resets_at"`
 	FetchedAt   time.Time  `json:"fetched_at"`
 	Stale       bool       `json:"stale"`
+
+	ProjectedExhaustion *time.Time `json:"projected_exhaustion"`
+	Verdict             *string    `json:"verdict"`
+	Confidence          *string    `json:"confidence"`
 }
 
 type upstreamView struct {
@@ -123,18 +128,27 @@ type quotaResponse struct {
 }
 
 func (s *Service) handleQuota(w http.ResponseWriter, r *http.Request) {
-	samples, err := s.store.latest(r.Context())
+	resp, err := s.buildQuota(r.Context())
 	if err != nil {
 		s.log.Error("read samples", "error", err)
 		http.Error(w, "database unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	now := s.now()
-	staleAfter := 3 * s.cfg.PollInterval
+	writeJSON(w, http.StatusOK, resp)
+}
 
-	resp := quotaResponse{Upstreams: map[string]upstreamView{
-		UpstreamClaude: {Windows: map[string]windowView{}},
-	}}
+// buildQuota assembles the GET /v1/quota body.
+func (s *Service) buildQuota(ctx context.Context) (quotaResponse, error) {
+	samples, err := s.store.latest(ctx)
+	if err != nil {
+		return quotaResponse{}, err
+	}
+	now := s.now()
+
+	resp := quotaResponse{Upstreams: map[string]upstreamView{}}
+	for _, u := range s.upstreams {
+		resp.Upstreams[u.name] = upstreamView{Windows: map[string]windowView{}}
+	}
 	for _, smp := range samples {
 		up, ok := resp.Upstreams[smp.Upstream]
 		if !ok {
@@ -145,8 +159,11 @@ func (s *Service) handleQuota(w http.ResponseWriter, r *http.Request) {
 			Utilization: smp.Utilization,
 			ResetsAt:    smp.ResetsAt,
 			FetchedAt:   smp.ObservedAt,
-			Stale:       now.Sub(smp.ObservedAt) > staleAfter,
+			Stale:       now.Sub(smp.ObservedAt) > 3*s.cfg.interval(smp.Upstream),
 		}
+	}
+	if err := s.attachProjections(ctx, &resp, now); err != nil {
+		s.log.Error("project quota; serving without projections", "error", err)
 	}
 	s.mu.Lock()
 	for name, up := range resp.Upstreams {
@@ -156,8 +173,7 @@ func (s *Service) handleQuota(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.mu.Unlock()
-
-	writeJSON(w, http.StatusOK, resp)
+	return resp, nil
 }
 
 func (s *Service) handleHealthz(w http.ResponseWriter, r *http.Request) {
