@@ -272,14 +272,14 @@ func TestPerUpstreamIntervals(t *testing.T) {
 		})
 
 	// Each step: advance one minute, then wait for the expected hit counts
-	// and for both pollers to be waiting on the clock again.
+	// and for both pollers (plus the daily prune) to be waiting on the clock again.
 	want := [][2]int32{{1, 1}, {2, 1}, {3, 1}, {4, 2}, {5, 2}, {6, 2}, {7, 3}}
 	for i, w := range want {
 		if i > 0 {
 			clock.Advance(time.Minute)
 		}
 		waitFor(t, fmt.Sprintf("step %d hits %v", i, w), func() bool {
-			return claudeHits.Load() == w[0] && goHits.Load() == w[1] && clock.pending() == 2
+			return claudeHits.Load() == w[0] && goHits.Load() == w[1] && clock.pending() == 3
 		})
 	}
 	time.Sleep(50 * time.Millisecond)
