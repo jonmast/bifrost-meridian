@@ -21,6 +21,7 @@ const STORE_META_KEY = "\u0000meridian-session-store"
 const LOCK_OWNER = "bifrost-meridian-retention-sweep"
 
 export function sweep({ home, sessionDir, now = Date.now(), days = 30, log = console.log }) {
+  if (!(days > 0)) throw new Error(`retention days must be positive, got ${days}`)
   const cutoff = now - days * DAY_MS
   let files = 0
   for (const root of transcriptRoots(home)) files += pruneTree(root, cutoff, true)
@@ -89,7 +90,7 @@ function pruneSessionMap(path, cutoff) {
     const meta = doc[STORE_META_KEY]
     const pinned = new Set()
     for (const group of [meta?.priorityAssignments, meta?.priorityRollbackMappings]) {
-      for (const ref of Object.values(group ?? {})) pinned.add(ref.mappingKey)
+      for (const ref of Object.values(group ?? {})) pinned.add(ref?.mappingKey)
     }
     let removed = 0
     for (const [key, session] of Object.entries(doc)) {
@@ -97,7 +98,8 @@ function pruneSessionMap(path, cutoff) {
       const lastUsed = session?.lastUsedAt ?? session?.createdAt
       if (typeof lastUsed !== "number" || lastUsed >= cutoff) continue
       delete doc[key]
-      // Fence the deleted key's absence generation, as Meridian's own eviction does.
+      // Fence the deleted key's absence generation, as Meridian 1.77.1's
+      // evictSharedSession does (src/proxy/sessionStore.ts advanceKeySlot).
       if (meta?.slots) {
         const slot = createHash("sha256").update(key).digest("hex").slice(0, 4)
         meta.slots[slot] = (meta.slots[slot] ?? 0) + 1
@@ -140,20 +142,32 @@ function writeAtomic(path, contents) {
   const tmp = `${path}.tmp-${process.pid}-${randomUUID()}`
   const fd = openSync(tmp, "wx", 0o600)
   try {
-    writeFileSync(fd, contents, "utf8")
-    fsyncSync(fd)
-  } finally {
-    closeSync(fd)
+    try {
+      writeFileSync(fd, contents, "utf8")
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
+    renameSync(tmp, path)
+  } catch (error) {
+    try { unlinkSync(tmp) } catch {}
+    throw error
   }
-  renameSync(tmp, path)
+}
+
+// A bad value must not become NaN: a NaN cutoff would delete every session-map entry.
+function positive(name, fallback) {
+  const value = Number(process.env[name] || fallback)
+  if (!Number.isFinite(value) || value <= 0) throw new Error(`${name} must be a positive number, got ${process.env[name]}`)
+  return value
 }
 
 function main() {
   const home = process.env.HOME
   if (!home) throw new Error("HOME is not set")
   const sessionDir = process.env.MERIDIAN_SESSION_DIR || join(home, ".cache", "meridian")
-  const days = Number(process.env.MERIDIAN_RETENTION_DAYS || 30)
-  const intervalMs = Number(process.env.MERIDIAN_RETENTION_INTERVAL_HOURS || 24) * 60 * 60 * 1000
+  const days = positive("MERIDIAN_RETENTION_DAYS", 30)
+  const intervalMs = positive("MERIDIAN_RETENTION_INTERVAL_HOURS", 24) * 60 * 60 * 1000
   releaseOwnStaleLock(sessionDir)
   const run = () => {
     try {

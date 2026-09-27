@@ -43,14 +43,14 @@ func TestClaudePassthroughReachesMeridianWithBareHeaders(t *testing.T) {
 	})
 	req.Header.Set("x-api-key", vk)
 	req.Header.Set("anthropic-version", "2023-06-01")
-	bare := map[string]string{
+	forwarded := map[string]string{
 		"x-opencode-session": "ses_e2e_passthrough",
 		"x-meridian-agent":   "opencode",
 		"user-agent":         "opencode/1.2.3 e2e",
 		"anthropic-beta":     "interleaved-thinking-2025-05-14",
 		"x-request-id":       "req-e2e-27",
 	}
-	for k, v := range bare {
+	for k, v := range forwarded {
 		req.Header.Set(k, v)
 	}
 
@@ -69,7 +69,7 @@ func TestClaudePassthroughReachesMeridianWithBareHeaders(t *testing.T) {
 		t.Fatalf("stub Meridian got %d /v1/messages requests, want 1", len(msgs))
 	}
 	got := msgs[0]
-	for k, want := range bare {
+	for k, want := range forwarded {
 		if v := got.Header.Get(k); v != want {
 			t.Errorf("stub Meridian saw %s = %q, want %q", k, v, want)
 		}

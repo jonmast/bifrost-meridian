@@ -184,7 +184,7 @@ func TestChartRendersMeridian(t *testing.T) {
 	if keyRef == nil || keyRef.Name != "meridian-api-key" {
 		t.Errorf("Gateway MERIDIAN_API_KEY comes from %+v, want Secret meridian-api-key", keyRef)
 	}
-	for _, h := range []string{"user-agent", "x-meridian-agent", "anthropic-beta", "x-request-id", canaryHeader} {
+	for _, h := range []string{"user-agent", "x-meridian-agent", "anthropic-beta", "x-request-id", canaryHeader, "x-opencode-session", "x-opencode-request", "x-opencode-client", "x-opencode-project"} {
 		if !slices.Contains(cfg.Client.HeaderFilterConfig.Allowlist, h) {
 			t.Errorf("header allowlist %v lacks %s", cfg.Client.HeaderFilterConfig.Allowlist, h)
 		}

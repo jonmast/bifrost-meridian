@@ -68,6 +68,10 @@ bifrost:
           - anthropic-beta
           - x-request-id
           - x-bifrost-meridian-canary
+          - x-opencode-session
+          - x-opencode-request
+          - x-opencode-client
+          - x-opencode-project
     plugins:
       # Enabled subset of the Plugins built into the image. Each entry:
       #   {name: <dir>, enabled: true, path: /app/plugins/<dir>.so, config: {}}
@@ -182,7 +186,7 @@ meridian:
       strategy: Recreate
       containers:
         app:
-          image:
+          image: &meridianImage
             repository: ghcr.io/rynfar/meridian
             tag: 1.77.1@sha256:0de78ce88161643b610a4fa7617dd026ceaba9a452f1cce08b7875808f7f706d
           env:
@@ -223,9 +227,7 @@ meridian:
         # In-pod retention sweep: deletes SDK transcripts and session-map
         # entries older than 30 days. Not a CronJob: the volume is RWO.
         retention:
-          image:
-            repository: ghcr.io/rynfar/meridian
-            tag: 1.77.1@sha256:0de78ce88161643b610a4fa7617dd026ceaba9a452f1cce08b7875808f7f706d
+          image: *meridianImage
           command: ["node", "/retention/meridian-retention.mjs", "--loop"]
           env:
             - name: HOME
