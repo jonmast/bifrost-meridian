@@ -12,6 +12,8 @@ Umbrella chart for the stack. Today it deploys the Gateway: the upstream [`bifro
 - A `postgres-init` init container (`ghcr.io/onedr0p/postgres-init:16`) creates the Gateway's role and database.
 - Image `ghcr.io/jonmast/bifrost-with-plugins:dev`, stamped at release.
 - No Plugins enabled (`bifrost.bifrost.plugins.custom: []`). The image ships the hello-world canary, which stays off.
+- An `opencode-go` provider (Bifrost's native OpenCode Go provider, default base URL `https://opencode.ai/zen/go`), keyed `env.OPENCODE_GO_API_KEY` from `bifrost-secrets` for all models. Clients use `<gateway>/v1` with models `opencode-go/<model>`.
+- `client.header_filter_config.allowlist` lists every header the Upstreams rely on: `x-opencode-session`, `x-opencode-request`, `x-opencode-client`, `x-opencode-project`, `user-agent`, `x-meridian-agent`, `anthropic-beta`, `x-request-id` and the canary's `x-bifrost-meridian-canary`. A set allowlist forwards listed headers under their bare names and drops everything else, so add any new header here. Go needs `x-opencode-session`, which OpenCode only sends when its provider ID starts with `opencode`; see [the stopgap OpenCode config](../../docs/opencode-stopgap-config.md).
 - Bifrost's built-in `otel` plugin traces every request to Phoenix over OTLP/HTTP: trace type `genai_extension`, header `x-project-name: bifrost`, `Authorization` from `env.PHOENIX_OTLP_AUTH`, traces grouped by session (`x-bf-session-id`). All `plugin.*` spans and overhead spans are dropped. No sampling or redaction. Passthrough spans carry session, latency, cost and request id, but no prompts, tools or tokens.
 
 ## Site values
@@ -39,6 +41,7 @@ The chart creates no Secrets. `k8s-conf` provides these in the release namespace
 | Secret | Keys | Used for | Override |
 |---|---|---|---|
 | `bifrost-secrets` | `encryption_key` | Gateway `encryption_key` (`env.BIFROST_ENCRYPTION_KEY`) | `bifrost.bifrost.encryptionKeySecret` |
+| | `opencode_go_api_key` | OpenCode Go API key (`env.OPENCODE_GO_API_KEY`) | `bifrost.bifrost.providerSecrets.opencode-go.{existingSecret,key}` |
 | | `minio_access_key_id`, `minio_secret_access_key` | MinIO credentials (`env.BIFROST_OBJECT_STORAGE_*`) | `bifrost.storage.logsStore.objectStorage.{existingSecret,accessKeyIdKey,secretAccessKeyKey}` |
 | `bifrost-postgres-credentials` | `password` | Gateway role password, for the Gateway (`env.BIFROST_POSTGRES_PASSWORD`) and postgres-init | `bifrost.postgresql.external.{existingSecret,passwordKey}` and the init container |
 | | `session-token`, `role-arn` | Optional upstream references; leave absent for MinIO | |

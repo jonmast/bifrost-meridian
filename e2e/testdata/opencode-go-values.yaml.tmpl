@@ -1,0 +1,19 @@
+# Test-only: point the chart's opencode-go provider at the "opencode-go" stub,
+# and an anthropic provider at the "anthropic" stub so passthrough headers can
+# be checked under the same allowlist. Keys and allowlist come from defaults.
+bifrost:
+  bifrost:
+    providers:
+      opencode-go:
+        network_config:
+          base_url: {{ upstream "opencode-go" }}
+          allow_private_network: true
+      anthropic:
+        keys:
+          - name: stub
+            value: stub-anthropic-key
+            models: ["*"]
+            weight: 1
+        network_config:
+          base_url: {{ upstream "anthropic" }}
+          allow_private_network: true
