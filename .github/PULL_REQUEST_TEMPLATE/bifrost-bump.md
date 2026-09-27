@@ -5,4 +5,4 @@ Merging releases nothing; releases stay manual tags (see `docs/runbooks/release.
 If CI fails because the chart has moved ahead of this release's config schema, fix it by hand on this branch.
 
 - [ ] CI (`ci.yml`) passed on this branch: drift check, smoke test, chart render and kubeconform, e2e
-- [ ] Did bifrost#6818/#7052 land? See the tracking issue (#32).
+- [ ] Did bifrost#6818/#7052 land? See the tracking issue (#66).

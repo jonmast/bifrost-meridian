@@ -57,4 +57,6 @@ Push a `vX.Y.Z` tag. `.github/workflows/release.yml` publishes the Gateway image
 
 `make bump-bifrost [TAG=transports/vX.Y.Z]` (default: newest stable tag) moves the `bifrost/` submodule, the Plugins module's `core`, the chart's `appVersion` and its upstream `bifrost` chart dependency (to the newest published version) in one change. Running it twice changes nothing. Needs go, helm and mikefarah yq v4.
 
+The script doesn't touch the root `Dockerfile`'s base images (node, golang, alpine), and Renovate ignores them. When bumping, re-sync them with upstream's `bifrost/transports/Dockerfile` by hand, keeping the digests pinned.
+
 `.github/workflows/bump-bifrost.yml` runs it weekly, keeps one rolling PR on `bot/bifrost-bump` and dispatches `ci.yml` there. If the chart has moved ahead of the release's config schema, CI fails and the PR is fixed by hand. Merging releases nothing.
