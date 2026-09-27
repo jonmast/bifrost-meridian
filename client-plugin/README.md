@@ -14,22 +14,28 @@ An OpenCode 2.x Client Plugin for the Gateway. It replaces `@jonmast/opencode-cl
 
 ## Install
 
-Until it's published (see #42), load it from a checkout:
+Each release `vX.Y.Z` publishes `@jonmast/opencode-bifrost@X.Y.Z` to GitHub Packages npm, so the Client Plugin version matches the Gateway release. GitHub Packages needs a token even for reading: create a classic personal access token with the `read:packages` scope, then point the `@jonmast` scope at GitHub Packages in `~/.npmrc` (and `~/.bunfig.toml` if you install with Bun):
 
-```sh
-cd client-plugin
-bun install
-bun run build
+```ini
+# ~/.npmrc
+@jonmast:registry=https://npm.pkg.github.com
+//npm.pkg.github.com/:_authToken=${GITHUB_PACKAGES_TOKEN}
 ```
 
-Then add it to `~/.config/opencode/opencode.json`. The path must be the package directory, not a file:
+```toml
+# ~/.bunfig.toml
+[install.scopes]
+"@jonmast" = { url = "https://npm.pkg.github.com", token = "$GITHUB_PACKAGES_TOKEN" }
+```
+
+Export `GITHUB_PACKAGES_TOKEN` in the environment OpenCode runs in. Then add the package to `~/.config/opencode/opencode.json`, pinned to the release you deploy:
 
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "/path/to/bifrost-meridian/client-plugin",
+      "package": "@jonmast/opencode-bifrost@1.4.0",
       "options": {
         // Both are optional; these are the defaults.
         "gatewayURL": "https://bifrost.homelab.jonmast.com",
@@ -38,6 +44,14 @@ Then add it to `~/.config/opencode/opencode.json`. The path must be the package 
     },
   ],
 }
+```
+
+To run from a checkout instead, build it and use the package directory (not a file) as `package`:
+
+```sh
+cd client-plugin
+bun install
+bun run build
 ```
 
 Remove `@jonmast/opencode-cliproxyapi` from `plugins` at the same time, and change any `cliproxyapi-*` model references in agent config to `bifrost-claude/<model>` or `opencode-bifrost-go/<model>`.
