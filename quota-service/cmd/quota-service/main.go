@@ -62,7 +62,9 @@ func serve() error {
 	defer svc.Close()
 
 	srv := &http.Server{Addr: cfg.ListenAddr, Handler: svc.Handler(), ReadHeaderTimeout: 10 * time.Second}
-	go svc.Run(ctx)
+	polling := make(chan struct{})
+	go func() { svc.Run(ctx); close(polling) }()
+	defer func() { <-polling }()
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

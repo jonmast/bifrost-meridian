@@ -47,11 +47,11 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// newDatabase creates an empty database for one test and returns its DSN.
-func newDatabase(t *testing.T) string {
+// newDatabase creates an empty database for one test and returns its DSN and name.
+func newDatabase(t *testing.T) (dsn, name string) {
 	t.Helper()
 	ctx := context.Background()
-	name := "t_" + strings.ToLower(strings.NewReplacer("/", "_", "-", "_").Replace(t.Name()))
+	name = "t_" + strings.ToLower(strings.NewReplacer("/", "_", "-", "_").Replace(t.Name()))
 	conn, err := pgx.Connect(ctx, adminDSN)
 	if err != nil {
 		t.Fatal(err)
@@ -61,8 +61,10 @@ func newDatabase(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { dropDatabase(t, name) })
-	return strings.Replace(adminDSN, "/quota?", "/"+name+"?", 1)
+	return strings.Replace(adminDSN, "/quota?", "/"+name+"?", 1), name
 }
+
+func dsnOnly(dsn, _ string) string { return dsn }
 
 func dropDatabase(t *testing.T, name string) {
 	t.Helper()
@@ -196,7 +198,7 @@ func hasWindows(u upstream) bool { return len(u.Windows) == 2 }
 func TestServesPolledQuota(t *testing.T) {
 	reset5h := time.Date(2026, 9, 1, 15, 0, 0, 0, time.UTC)
 	reset7d := time.Date(2026, 9, 5, 9, 0, 0, 0, time.UTC)
-	h := start(t, newDatabase(t), meridianReturning(0.42, 0.175, reset5h, reset7d))
+	h := start(t, dsnOnly(newDatabase(t)), meridianReturning(0.42, 0.175, reset5h, reset7d))
 
 	claude := h.eventually(t, hasWindows)
 	if claude.LastError != nil {
@@ -225,7 +227,7 @@ func TestServesPolledQuota(t *testing.T) {
 
 func TestStaleAfterThreeIntervals(t *testing.T) {
 	now := time.Now()
-	h := start(t, newDatabase(t), meridianReturning(0.1, 0.2, now, now))
+	h := start(t, dsnOnly(newDatabase(t)), meridianReturning(0.1, 0.2, now, now))
 	h.eventually(t, hasWindows)
 
 	h.clock.Advance(3 * interval)
@@ -244,7 +246,7 @@ func TestStaleAfterThreeIntervals(t *testing.T) {
 }
 
 func TestFailingMeridianRecordsLastErrorAndNoSample(t *testing.T) {
-	h := start(t, newDatabase(t), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := start(t, dsnOnly(newDatabase(t)), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "boom", http.StatusBadGateway)
 	}))
 
@@ -258,7 +260,7 @@ func TestFailingMeridianRecordsLastErrorAndNoSample(t *testing.T) {
 }
 
 func TestMigrationsIdempotentOnRestart(t *testing.T) {
-	dsn := newDatabase(t)
+	dsn, _ := newDatabase(t)
 	now := time.Now()
 	first := start(t, dsn, meridianReturning(0.3, 0.4, now, now))
 	first.eventually(t, hasWindows)
@@ -275,14 +277,14 @@ func TestMigrationsIdempotentOnRestart(t *testing.T) {
 }
 
 func TestHealthz(t *testing.T) {
-	dsn := newDatabase(t)
+	dsn, name := newDatabase(t)
 	h := start(t, dsn, meridianReturning(0.1, 0.1, time.Now(), time.Now()))
 
 	if code := get(t, h.api.URL+"/healthz"); code != http.StatusOK {
 		t.Fatalf("healthz with DB up = %d, want 200", code)
 	}
 
-	dropDatabase(t, "t_"+strings.ToLower(t.Name()))
+	dropDatabase(t, name)
 	if code := get(t, h.api.URL+"/healthz"); code != http.StatusServiceUnavailable {
 		t.Fatalf("healthz with DB gone = %d, want 503", code)
 	}

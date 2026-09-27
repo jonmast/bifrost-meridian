@@ -19,7 +19,7 @@ quota-service serve
 
 ## API
 
-- `GET /v1/quota`: latest sample per Upstream and window. `utilization` is a percentage (0–100); `stale` is true once `fetched_at` is older than 3× the poll interval; `last_error` is the Upstream's most recent poll failure, or `null` after a success.
+- `GET /v1/quota`: latest sample per Upstream and window. `utilization` is a percentage (0–100); `stale` is true once `fetched_at` is older than 3× the poll interval; `last_error` is the Upstream's most recent poll failure (in memory, so a restart clears it), or `null` after a success. A poll lacking either window is a failure.
 
   ```json
   {"upstreams": {"claude": {"last_error": null, "windows": {

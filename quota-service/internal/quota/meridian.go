@@ -71,8 +71,8 @@ func (m *meridianClient) fetch(ctx context.Context, now time.Time) ([]Sample, er
 		}
 		samples = append(samples, smp)
 	}
-	if len(samples) == 0 {
-		return nil, errors.New("meridian: no 5h/7d utilization in response")
+	if len(samples) != len(meridianWindows) {
+		return nil, errors.New("meridian: response lacks 5h and 7d utilization")
 	}
 	return samples, nil
 }

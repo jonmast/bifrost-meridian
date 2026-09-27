@@ -23,8 +23,5 @@ ENV TZ=America/New_York LISTEN_ADDR=:8080
 USER 65534:65534
 EXPOSE 8080
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-  CMD wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1
-
 ENTRYPOINT ["/usr/local/bin/quota-service"]
 CMD ["serve"]
