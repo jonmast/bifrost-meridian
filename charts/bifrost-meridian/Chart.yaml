@@ -10,3 +10,7 @@ dependencies:
   - name: bifrost
     version: 2.1.43
     repository: https://maximhq.github.io/bifrost/helm-charts
+  - name: app-template
+    alias: quota-service
+    version: 5.2.1
+    repository: https://bjw-s-labs.github.io/helm-charts
