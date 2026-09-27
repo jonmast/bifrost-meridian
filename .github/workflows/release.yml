@@ -1,0 +1,145 @@
+name: Release
+
+# Pushing tag vX.Y.Z (or `gh release create vX.Y.Z`) publishes every artifact
+# at exactly X.Y.Z (ADR 0002, docs/runbooks/release.md). Nothing is committed.
+# To ship another artifact at the same version (Quota Service image, Client
+# Plugin npm package), add a job that needs `version` and add it to the
+# `github-release` job's needs and notes.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GATEWAY_IMAGE: ghcr.io/jonmast/bifrost-with-plugins
+  CHART_REGISTRY: oci://ghcr.io/jonmast/charts
+
+jobs:
+  shared-checks:
+    uses: ./.github/workflows/shared-checks.yml
+
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      bifrost: ${{ steps.v.outputs.bifrost }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - id: v
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || {
+            echo "release tag must be vX.Y.Z, got $GITHUB_REF_NAME"
+            exit 1
+          }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "bifrost=$(scripts/bifrost-version.sh)" >> "$GITHUB_OUTPUT"
+
+  gateway-image:
+    needs: [shared-checks, version]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Only the exact X.Y.Z tag: no latest, X.Y or sha- tags.
+      - name: Build and push Gateway image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.GATEWAY_IMAGE }}:${{ needs.version.outputs.version }}
+          build-args: BIFROST_VERSION=${{ needs.version.outputs.bifrost }}
+          cache-from: type=gha
+
+  chart:
+    needs: [version, gateway-image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      BIFROST: ${{ needs.version.outputs.bifrost }}
+      DIGEST: ${{ needs.gateway-image.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install helm
+        run: |
+          curl -fsSL https://get.helm.sh/helm-v3.18.4-linux-amd64.tar.gz | tar -xz -C /tmp linux-amd64/helm
+          echo /tmp/linux-amd64 >> "$GITHUB_PATH"
+      - name: Stamp chart
+        run: scripts/stamp-chart.sh charts/bifrost-meridian "$VERSION" "$BIFROST" "$DIGEST"
+      - name: Package chart
+        run: |
+          helm repo add bifrost https://maximhq.github.io/bifrost/helm-charts
+          helm dependency build charts/bifrost-meridian
+          helm package charts/bifrost-meridian -d /tmp/chart
+      - name: Check packaged chart renders the pinned image
+        run: |
+          want="$GATEWAY_IMAGE:$VERSION@$DIGEST"
+          helm template bifrost-meridian "/tmp/chart/bifrost-meridian-$VERSION.tgz" \
+            -f charts/bifrost-meridian/ci/site-values.yaml > /tmp/render.yaml
+          grep -qF "image: \"$want\"" /tmp/render.yaml || {
+            echo "packaged chart does not render $want"
+            exit 1
+          }
+      - name: Push chart
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm push "/tmp/chart/bifrost-meridian-$VERSION.tgz" "$CHART_REGISTRY"
+
+  github-release:
+    needs: [version, gateway-image, chart]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.version.outputs.version }}
+      BIFROST: ${{ needs.version.outputs.bifrost }}
+      DIGEST: ${{ needs.gateway-image.outputs.digest }}
+    steps:
+      - name: Create or update GitHub Release
+        run: |
+          cat > /tmp/notes.md <<EOF
+          Bifrost version: \`$BIFROST\` (\`transports/v$BIFROST\`)
+
+          | Artifact | Reference |
+          | --- | --- |
+          | Gateway image | \`$GATEWAY_IMAGE:$VERSION@$DIGEST\` |
+          | Chart | \`$CHART_REGISTRY/bifrost-meridian\` version \`$VERSION\` |
+
+          Image digest: \`$DIGEST\`
+          EOF
+          # `gh release create vX.Y.Z` makes the release before this runs.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file /tmp/notes.md
+          else
+            gh release create "$TAG" --title "$TAG" --notes-file /tmp/notes.md --verify-tag
+          fi
