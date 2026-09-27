@@ -32,9 +32,7 @@ if [ "$current" != "$core" ]; then
 	(cd "$root/plugins" && go get "github.com/maximhq/bifrost/core@$core")
 fi
 
-helm repo add bifrost https://maximhq.github.io/bifrost/helm-charts --force-update >/dev/null
-helm repo update bifrost >/dev/null
-chart_version=$(helm show chart bifrost/bifrost | yq '.version')
+chart_version=$(helm show chart --repo https://maximhq.github.io/bifrost/helm-charts bifrost | yq '.version')
 [ -n "$chart_version" ] || { echo "could not find the newest bifrost chart version" >&2; exit 1; }
 A="${tag#transports/v}" C="$chart_version" yq -i '
 	.appVersion = strenv(A) | .appVersion style="double" |

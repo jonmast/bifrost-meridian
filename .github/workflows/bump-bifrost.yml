@@ -26,6 +26,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: main
+          fetch-depth: 0
           submodules: true
 
       - name: Test tag selection
@@ -48,18 +49,29 @@ jobs:
       - name: Bump
         env:
           TAG: ${{ steps.tag.outputs.tag }}
-        run: |
-          yq --version | grep -q mikefarah || { echo "bump-bifrost.sh needs mikefarah yq v4"; exit 1; }
-          make bump-bifrost
+        run: make bump-bifrost
 
       - name: Push rolling branch
         id: push
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -eu
           if git diff --quiet && git diff --cached --quiet; then
-            echo "Already at $TAG with the newest chart; nothing to do."
+            echo "main is already at $TAG with the newest chart; nothing to do."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            pr=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+            [ -z "$pr" ] || gh pr close "$pr" --delete-branch --comment "main already has this bump."
+            exit 0
+          fi
+          chart=$(yq '.dependencies[] | select(.name == "bifrost") | .version' charts/bifrost-meridian/Chart.yaml)
+          subject="Bump Bifrost to $TAG (bifrost chart $chart)"
+          # Leave the branch alone if it already carries this exact pair, so
+          # hand fixes pushed on top of it survive.
+          if git fetch --quiet origin "$BRANCH" 2>/dev/null &&
+            git log --format=%s origin/main..FETCH_HEAD | grep -Fxq "$subject"; then
+            echo "$BRANCH already has: $subject"
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -67,18 +79,18 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch -C "$BRANCH"
           git add -A
-          git commit -m "Bump Bifrost to $TAG"
+          git commit -m "$subject"
           git push --force origin "$BRANCH"
           echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "subject=$subject" >> "$GITHUB_OUTPUT"
 
       - name: Open or update PR
         if: steps.push.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.tag.outputs.tag }}
+          title: ${{ steps.push.outputs.subject }}
         run: |
           set -eu
-          title="Bump Bifrost to $TAG"
           body=.github/PULL_REQUEST_TEMPLATE/bifrost-bump.md
           pr=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')
           # Keep the existing body so ticked checklist items survive.

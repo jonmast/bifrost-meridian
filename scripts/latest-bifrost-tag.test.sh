@@ -1,5 +1,6 @@
 #!/bin/sh
 # Tests tag selection in latest-bifrost-tag.sh against canned ls-remote output.
+# Usage: scripts/latest-bifrost-tag.test.sh
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
