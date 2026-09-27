@@ -24,6 +24,8 @@ for f in "$@"; do
 done
 set -- -f "$chart/ci/site-values.yaml" "$@"
 
+# Helm 3 only builds dependencies from repos it knows about.
+helm repo add bifrost https://maximhq.github.io/bifrost/helm-charts --force-update >/dev/null
 helm dependency build "$chart"
 helm lint "$chart" "$@"
 
