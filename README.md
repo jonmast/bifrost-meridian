@@ -48,3 +48,9 @@ To add a test, call `e2e.Start` with the stub Upstreams it needs and any test-on
 ## Releasing
 
 Push a `vX.Y.Z` tag. `.github/workflows/release.yml` publishes the Gateway image and chart at exactly that version. See `docs/runbooks/release.md`.
+
+## Bumping Bifrost
+
+`make bump-bifrost [TAG=transports/vX.Y.Z]` (default: newest stable tag) moves the `bifrost/` submodule, the Plugins module's `core`, the chart's `appVersion` and its upstream `bifrost` chart dependency (to the newest published version) in one change. Running it twice changes nothing. Needs go, helm and mikefarah yq v4.
+
+`.github/workflows/bump-bifrost.yml` runs it weekly, keeps one rolling PR on `bot/bifrost-bump` and dispatches `ci.yml` there. If the chart has moved ahead of the release's config schema, CI fails and the PR is fixed by hand. Merging releases nothing.
