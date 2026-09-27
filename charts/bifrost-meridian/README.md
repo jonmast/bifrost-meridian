@@ -1,6 +1,6 @@
 # bifrost-meridian chart
 
-Umbrella chart for the stack. Today it deploys the Gateway: the upstream [`bifrost` chart](https://github.com/maximhq/bifrost/tree/main/helm-charts/bifrost), unforked and pinned in `Chart.yaml`, with the wiring from ADR 0001 as defaults. Everything under `bifrost:` in `values.yaml` goes to that chart.
+Umbrella chart for the stack. It deploys the Gateway and the Quota Service. The Gateway is the upstream [`bifrost` chart](https://github.com/maximhq/bifrost/tree/main/helm-charts/bifrost), unforked and pinned in `Chart.yaml`, with the wiring from ADR 0001 as defaults. Everything under `bifrost:` in `values.yaml` goes to that chart. The Quota Service is bjw-s [`app-template`](https://github.com/bjw-s-labs/helm-charts) aliased as `quota-service`; everything under `quota-service:` goes to it.
 
 `version` stays `0.0.0` on `main`; releases stamp it from the tag (ADR 0002).
 
@@ -13,6 +13,7 @@ Umbrella chart for the stack. Today it deploys the Gateway: the upstream [`bifro
 - Image `ghcr.io/jonmast/bifrost-with-plugins:dev`, stamped at release.
 - No Plugins enabled (`bifrost.bifrost.plugins.custom: []`). The image ships the hello-world canary, which stays off.
 - Bifrost's built-in `otel` plugin traces every request to Phoenix over OTLP/HTTP: trace type `genai_extension`, header `x-project-name: bifrost`, `Authorization` from `env.PHOENIX_OTLP_AUTH`, traces grouped by session (`x-bf-session-id`). All `plugin.*` spans and overhead spans are dropped. No sampling or redaction. Passthrough spans carry session, latency, cost and request id, but no prompts, tools or tokens.
+- Quota Service: 1 replica of `ghcr.io/jonmast/quota-service:dev` (stamped at release), `/healthz` for liveness and readiness, `TZ=America/New_York`. Its Ingress serves `quota.homelab.jonmast.com` with **no auth** (no middleware), `cert-manager.io/cluster-issuer: cf-jonmast` and TLS Secret `quota-tls`. It connects to Postgres database `quota` as the role in `quota-postgres-credentials`; `k8s-conf`'s postgres-init creates that database and role, not this chart.
 
 ## Site values
 
@@ -30,6 +31,9 @@ Umbrella chart for the stack. Today it deploys the Gateway: the upstream [`bifro
 | `bifrost.storage.logsStore.objectStorage.region` / `.prefix` | default `us-east-1` / `bifrost` |
 | `bifrost.bifrost.plugins.otel.config.collector_url` | Phoenix OTLP/HTTP traces URL including `/v1/traces`, e.g. `http://phoenix-svc.phoenix.svc.cluster.local:6006/v1/traces`. Bifrost doesn't append the path. |
 | `bifrost.image.repository` / `.tag` | Gateway image, normally left as released |
+| `quota-service.controllers.quota-service.containers.app.env.PGHOST` | Postgres host for the Quota Service (same CNPG Service) |
+| `quota-service.ingress.app.hosts[0].host` / `.tls[0]` | Quota Service host and TLS Secret (default `quota.homelab.jonmast.com` / `quota-tls`). Overriding a list replaces it, so set both host lists. |
+| `quota-service.controllers.quota-service.containers.app.image.tag` | Quota Service image, normally left as released |
 | `bifrost.bifrost.plugins.custom` | Plugins to enable: `{name: <dir>, enabled: true, path: /app/plugins/<dir>.so, config: {}}`. Each `path` must exist in the image; CI checks this. |
 
 ## Secrets
@@ -39,10 +43,13 @@ The chart creates no Secrets. `k8s-conf` provides these in the release namespace
 | Secret | Keys | Used for | Override |
 |---|---|---|---|
 | `bifrost-secrets` | `encryption_key` | Gateway `encryption_key` (`env.BIFROST_ENCRYPTION_KEY`) | `bifrost.bifrost.encryptionKeySecret` |
+| | `opencode_go_api_key` | OpenCode Go key for the Quota Service (`OPENCODE_GO_API_KEY`) | the Quota Service env |
 | | `minio_access_key_id`, `minio_secret_access_key` | MinIO credentials (`env.BIFROST_OBJECT_STORAGE_*`) | `bifrost.storage.logsStore.objectStorage.{existingSecret,accessKeyIdKey,secretAccessKeyKey}` |
 | `bifrost-postgres-credentials` | `password` | Gateway role password, for the Gateway (`env.BIFROST_POSTGRES_PASSWORD`) and postgres-init | `bifrost.postgresql.external.{existingSecret,passwordKey}` and the init container |
 | | `session-token`, `role-arn` | Optional upstream references; leave absent for MinIO | |
 | `bifrost-phoenix-key` | `authorization` | Phoenix OTLP auth header value, `Bearer <key>` (`env.PHOENIX_OTLP_AUTH`) | `bifrost.bifrost.providerSecrets.phoenix.{existingSecret,key}` |
+| `quota-postgres-credentials` | `username`, `password` | Quota Service role (`PGUSER`, `PGPASSWORD`); database `quota`, created with the role by `k8s-conf`'s postgres-init | the Quota Service env |
+| `meridian-api-key` | `api-key` | `MERIDIAN_API_KEY` for the Quota Service → Meridian hop; read directly, same namespace | the Quota Service env |
 | `postgres-superuser` | `username`, `password` | Postgres superuser for postgres-init, reflected from the CNPG namespace | the init container |
 
 ## Checks
@@ -51,4 +58,4 @@ The chart creates no Secrets. `k8s-conf` provides these in the release namespace
 scripts/check-chart.sh <image> [values.yaml...]
 ```
 
-Builds dependencies, lints, renders with `ci/site-values.yaml`, validates with kubeconform and asserts that the Gateway runs `<image>`, every enabled Plugin exists in it, no Secret is rendered and every Secret reference uses a name above, and the `otel` plugin config and its auth Secret are as described. CI runs it against the locally built image with `ci/plugins-values.yaml`, which enables the canary. Needs helm, kubeconform, docker and mikefarah `yq` v4.
+Builds dependencies, lints, renders with `ci/site-values.yaml`, validates with kubeconform and asserts that the Gateway runs `<image>`, every enabled Plugin exists in it, no Secret is rendered and every Secret reference uses a name above, the `otel` plugin config and its auth Secret are as described, and the Quota Service runs `$QUOTA_IMAGE` (if set), reads the Secrets above, probes `/healthz` and has a TLS Ingress at `quota.homelab.jonmast.com` without auth middleware. CI runs it against the locally built image with `ci/plugins-values.yaml`, which enables the canary. Needs helm, kubeconform, docker and mikefarah `yq` v4.

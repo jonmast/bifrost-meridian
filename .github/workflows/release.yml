@@ -18,6 +18,7 @@ concurrency:
 
 env:
   GATEWAY_IMAGE: ghcr.io/jonmast/bifrost-with-plugins
+  QUOTA_IMAGE: ghcr.io/jonmast/quota-service
   CHART_REGISTRY: oci://ghcr.io/jonmast/charts
 
 jobs:
@@ -73,8 +74,34 @@ jobs:
           build-args: BIFROST_VERSION=${{ needs.version.outputs.bifrost }}
           cache-from: type=gha
 
+  quota-image:
+    needs: [shared-checks, version]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push Quota Service image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: quota-service
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.QUOTA_IMAGE }}:${{ needs.version.outputs.version }}
+          cache-from: type=gha,scope=quota-service
+
   chart:
-    needs: [version, gateway-image]
+    needs: [version, gateway-image, quota-image]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -91,9 +118,14 @@ jobs:
           echo /tmp/linux-amd64 >> "$GITHUB_PATH"
       - name: Stamp chart
         run: scripts/stamp-chart.sh charts/bifrost-meridian "$VERSION" "$BIFROST" "$DIGEST"
+      - name: Stamp Quota Service image
+        env:
+          QUOTA_DIGEST: ${{ needs.quota-image.outputs.digest }}
+        run: scripts/stamp-quota-image.sh charts/bifrost-meridian "$VERSION" "$QUOTA_DIGEST"
       - name: Package chart
         run: |
           helm repo add bifrost https://maximhq.github.io/bifrost/helm-charts
+          helm repo add bjw-s https://bjw-s-labs.github.io/helm-charts
           helm dependency build charts/bifrost-meridian
           helm package charts/bifrost-meridian -d /tmp/chart
       - name: Check packaged chart renders the pinned image
@@ -102,6 +134,15 @@ jobs:
           helm template bifrost-meridian "/tmp/chart/bifrost-meridian-$VERSION.tgz" \
             -f charts/bifrost-meridian/ci/site-values.yaml > /tmp/render.yaml
           grep -qF "image: \"$want\"" /tmp/render.yaml || {
+            echo "packaged chart does not render $want"
+            exit 1
+          }
+      - name: Check packaged chart renders the pinned Quota Service image
+        env:
+          QUOTA_DIGEST: ${{ needs.quota-image.outputs.digest }}
+        run: |
+          want="$QUOTA_IMAGE:$VERSION@$QUOTA_DIGEST"
+          grep -qF "image: $want" /tmp/render.yaml || {
             echo "packaged chart does not render $want"
             exit 1
           }
@@ -114,7 +155,7 @@ jobs:
           helm push "/tmp/chart/bifrost-meridian-$VERSION.tgz" "$CHART_REGISTRY"
 
   github-release:
-    needs: [version, gateway-image, chart]
+    needs: [version, gateway-image, quota-image, chart]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -125,6 +166,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       BIFROST: ${{ needs.version.outputs.bifrost }}
       DIGEST: ${{ needs.gateway-image.outputs.digest }}
+      QUOTA_DIGEST: ${{ needs.quota-image.outputs.digest }}
     steps:
       - name: Create or update GitHub Release
         run: |
@@ -134,9 +176,12 @@ jobs:
           | Artifact | Reference |
           | --- | --- |
           | Gateway image | \`$GATEWAY_IMAGE:$VERSION@$DIGEST\` |
+          | Quota Service image | \`$QUOTA_IMAGE:$VERSION@$QUOTA_DIGEST\` |
           | Chart | \`$CHART_REGISTRY/bifrost-meridian\` version \`$VERSION\` |
 
           Image digest: \`$DIGEST\`
+
+          Quota Service image digest: \`$QUOTA_DIGEST\`
           EOF
           # `gh release create vX.Y.Z` makes the release before this runs.
           if gh release view "$TAG" >/dev/null 2>&1; then
