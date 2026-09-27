@@ -41,5 +41,5 @@ Making the Client Plugin package public doesn't remove the need for a token: Git
 
 Once the first release with the Client Plugin is installed everywhere, retire the old plugin by hand (not automated):
 
-1. `npm deprecate @jonmast/opencode-cliproxyapi "Replaced by @jonmast/opencode-bifrost from jonmast/bifrost-meridian"` against the registry it was published to.
+1. If it was published to npmjs.com, `npm deprecate @jonmast/opencode-cliproxyapi "Replaced by @jonmast/opencode-bifrost from jonmast/bifrost-meridian"`. GitHub Packages doesn't support `npm deprecate`; there, leave the versions in place (or delete them from the package settings once nothing installs them).
 2. Point its README at `@jonmast/opencode-bifrost`, then archive its repository (Settings → Archive this repository).

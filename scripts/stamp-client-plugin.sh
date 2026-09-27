@@ -11,6 +11,7 @@ dir=${1:?$usage}
 version=${2:?$usage}
 
 echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "version must be X.Y.Z, got $version" >&2; exit 1; }
+command -v jq >/dev/null || { echo "$0 needs jq" >&2; exit 1; }
 
 tmp=$(mktemp)
 jq --arg v "$version" '.version = $v | del(.private)' "$dir/package.json" > "$tmp"

@@ -2,8 +2,8 @@ name: Release
 
 # Pushing tag vX.Y.Z (or `gh release create vX.Y.Z`) publishes every artifact
 # at exactly X.Y.Z (ADR 0002, docs/runbooks/release.md). Nothing is committed.
-# To ship another artifact at the same version (Quota Service image, Client
-# Plugin npm package), add a job that needs `version` and add it to the
+# To ship another artifact at the same version (e.g. the Quota
+# Service image), add a job that needs `version` and add it to the
 # `github-release` job's needs and notes.
 on:
   push:
@@ -113,8 +113,9 @@ jobs:
           echo "$GH_TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
           helm push "/tmp/chart/bifrost-meridian-$VERSION.tgz" "$CHART_REGISTRY"
 
+  # Published last: npm versions on GitHub Packages can't be replaced.
   client-plugin:
-    needs: [shared-checks, version]
+    needs: [version, chart]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -148,10 +149,13 @@ jobs:
         run: |
           name=$(jq -r .name package.json)
           # Re-runs skip a version that is already published.
-          if npm view "$name@$VERSION" version >/dev/null 2>&1; then
+          if npm view "$name@$VERSION" version >/dev/null 2>/tmp/view.err; then
             echo "$name@$VERSION already published"
-          else
+          elif grep -q E404 /tmp/view.err; then
             npm publish
+          else
+            cat /tmp/view.err
+            exit 1
           fi
           echo "package=$name@$VERSION" >> "$GITHUB_OUTPUT"
 
