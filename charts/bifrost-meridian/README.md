@@ -1,0 +1,51 @@
+# bifrost-meridian chart
+
+Umbrella chart for the stack. Today it deploys the Gateway: the upstream [`bifrost` chart](https://github.com/maximhq/bifrost/tree/main/helm-charts/bifrost), unforked and pinned in `Chart.yaml`, with the wiring from ADR 0001 as defaults. Everything under `bifrost:` in `values.yaml` goes to that chart.
+
+`version` stays `0.0.0` on `main`; releases stamp it from the tag (ADR 0002).
+
+## Defaults
+
+- Config store and log store on external Postgres, so it renders a Deployment with no PVC. Each pool is capped at 10 open / 2 idle connections.
+- Log bodies go to MinIO (`object_storage` type `s3`, `force_path_style: true`). Content logging is on. `client.log_retention_days: 30`. Bifrost's cleaner may not delete bucket objects, so the bucket also needs a lifecycle rule.
+- `source_of_truth: "config.json"`. Built-in admin auth is off.
+- A `postgres-init` init container (`ghcr.io/onedr0p/postgres-init:16`) creates the Gateway's role and database.
+- Image `ghcr.io/jonmast/bifrost-with-plugins:dev`, stamped at release.
+- No Plugins enabled (`bifrost.bifrost.plugins.custom: []`). The image ships the hello-world canary, which stays off.
+
+## Site values
+
+`k8s-conf` must set these. `ci/site-values.yaml` is a worked example.
+
+| Value | Meaning |
+|---|---|
+| `bifrost.postgresql.external.host` | Postgres (CNPG read-write Service) host |
+| `bifrost.postgresql.external.port` | Postgres port (default `5432`) |
+| `bifrost.postgresql.external.user` / `.database` | Gateway role and database (default `bifrost` / `bifrost`) |
+| `bifrost.postgresql.external.sslMode` | default `disable` |
+| `bifrost.initContainers` | The `postgres-init` container. Upstream values aren't templated, so its `INIT_POSTGRES_HOST`, `INIT_POSTGRES_USER` and `INIT_POSTGRES_DBNAME` must repeat the host, user and database above. Overriding a list replaces it, so copy the whole entry from `values.yaml`. |
+| `bifrost.storage.logsStore.objectStorage.endpoint` | MinIO endpoint URL, e.g. `http://minio.minio.svc:9000` |
+| `bifrost.storage.logsStore.objectStorage.bucket` | Bucket for log bodies |
+| `bifrost.storage.logsStore.objectStorage.region` / `.prefix` | default `us-east-1` / `bifrost` |
+| `bifrost.image.repository` / `.tag` | Gateway image, normally left as released |
+| `bifrost.bifrost.plugins.custom` | Plugins to enable: `{name: <dir>, enabled: true, path: /app/plugins/<dir>.so, config: {}}`. Each `path` must exist in the image; CI checks this. |
+
+## Secrets
+
+The chart creates no Secrets. `k8s-conf` provides these in the release namespace. The names are the defaults; each can be overridden where noted.
+
+| Secret | Keys | Used for | Override |
+|---|---|---|---|
+| `bifrost-secrets` | `encryption_key` | Gateway `encryption_key` (`env.BIFROST_ENCRYPTION_KEY`) | `bifrost.bifrost.encryptionKeySecret` |
+| | `minio_access_key_id`, `minio_secret_access_key` | MinIO credentials (`env.BIFROST_OBJECT_STORAGE_*`) | `bifrost.storage.logsStore.objectStorage.{existingSecret,accessKeyIdKey,secretAccessKeyKey}` |
+| `bifrost-postgres-credentials` | `password` | Gateway role password, for the Gateway (`env.BIFROST_POSTGRES_PASSWORD`) and postgres-init | `bifrost.postgresql.external.{existingSecret,passwordKey}` and the init container |
+| | `session-token`, `role-arn` | Optional upstream references; leave absent for MinIO | |
+| `postgres-superuser` | `username`, `password` | Postgres superuser for postgres-init, reflected from the CNPG namespace | the init container |
+
+## Checks
+
+```sh
+scripts/check-chart.sh <image> [values.yaml...]
+```
+
+Builds dependencies, lints, renders with `ci/site-values.yaml`, validates with kubeconform and asserts that the Gateway runs `<image>`, every enabled Plugin exists in it, no Secret is rendered and every Secret reference uses a name above. CI runs it against the locally built image with `ci/plugins-values.yaml`, which enables the canary. Needs helm, kubeconform, docker and mikefarah `yq` v4.

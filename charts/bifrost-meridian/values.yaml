@@ -1,0 +1,105 @@
+# Values for the bifrost-meridian umbrella chart. See README.md for the
+# site values k8s-conf must set and the Secrets it must provide.
+#
+# Everything under `bifrost:` is passed to the upstream bifrost chart.
+# Upstream values aren't templated, so a few site facts appear twice
+# (Postgres host, role and database in the Gateway config and in the
+# postgres-init container). CI checks the copies agree.
+
+bifrost:
+  image:
+    repository: ghcr.io/jonmast/bifrost-with-plugins
+    # Stamped with the release version (and digest) at release time.
+    tag: dev
+
+  ingress:
+    enabled: false
+
+  podSecurityContext:
+    fsGroup: 1000
+    runAsUser: 1000
+    runAsNonRoot: true
+
+  initContainers:
+    - name: postgres-init
+      image: ghcr.io/onedr0p/postgres-init:16
+      env:
+        # Site: keep in sync with bifrost.postgresql.external.{host,user,database}.
+        - name: INIT_POSTGRES_HOST
+          value: ""
+        - name: INIT_POSTGRES_USER
+          value: bifrost
+        - name: INIT_POSTGRES_DBNAME
+          value: bifrost
+        - name: INIT_POSTGRES_PASS
+          valueFrom:
+            secretKeyRef:
+              name: bifrost-postgres-credentials
+              key: password
+        - name: INIT_POSTGRES_SUPER_USER
+          valueFrom:
+            secretKeyRef:
+              name: postgres-superuser
+              key: username
+        - name: INIT_POSTGRES_SUPER_PASS
+          valueFrom:
+            secretKeyRef:
+              name: postgres-superuser
+              key: password
+
+  bifrost:
+    sourceOfTruth: "config.json"
+    encryptionKey: "env.BIFROST_ENCRYPTION_KEY"
+    encryptionKeySecret:
+      name: bifrost-secrets
+      key: encryption_key
+    # Built-in admin auth off: no credentials, so no auth_config is rendered.
+    authConfig:
+      isEnabled: false
+    client:
+      enableLogging: true
+      disableContentLogging: false
+      logRetentionDays: 30
+    plugins:
+      # Enabled subset of the Plugins built into the image. Each entry:
+      #   {name: <dir>, enabled: true, path: /app/plugins/<dir>.so, config: {}}
+      # CI checks every path exists in the image under test.
+      custom: []
+
+  storage:
+    mode: postgres
+    persistence:
+      enabled: false
+    configStore:
+      type: postgres
+      maxOpenConns: 10
+      maxIdleConns: 2
+    logsStore:
+      type: postgres
+      maxOpenConns: 10
+      maxIdleConns: 2
+      objectStorage:
+        enabled: true
+        type: s3
+        # Site: MinIO endpoint and bucket.
+        endpoint: ""
+        bucket: ""
+        region: us-east-1
+        prefix: bifrost
+        forcePathStyle: true
+        existingSecret: bifrost-secrets
+        accessKeyIdKey: minio_access_key_id
+        secretAccessKeyKey: minio_secret_access_key
+
+  postgresql:
+    enabled: false
+    external:
+      enabled: true
+      # Site: CNPG read-write Service host.
+      host: ""
+      port: 5432
+      user: bifrost
+      database: bifrost
+      sslMode: disable
+      existingSecret: bifrost-postgres-credentials
+      passwordKey: password

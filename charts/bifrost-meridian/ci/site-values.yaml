@@ -1,0 +1,35 @@
+# Example site values, as k8s-conf would supply them. Used by scripts/check-chart.sh.
+bifrost:
+  initContainers:
+    - name: postgres-init
+      image: ghcr.io/onedr0p/postgres-init:16
+      env:
+        - name: INIT_POSTGRES_HOST
+          value: postgres-rw.database.svc.cluster.local
+        - name: INIT_POSTGRES_USER
+          value: bifrost
+        - name: INIT_POSTGRES_DBNAME
+          value: bifrost
+        - name: INIT_POSTGRES_PASS
+          valueFrom:
+            secretKeyRef:
+              name: bifrost-postgres-credentials
+              key: password
+        - name: INIT_POSTGRES_SUPER_USER
+          valueFrom:
+            secretKeyRef:
+              name: postgres-superuser
+              key: username
+        - name: INIT_POSTGRES_SUPER_PASS
+          valueFrom:
+            secretKeyRef:
+              name: postgres-superuser
+              key: password
+  storage:
+    logsStore:
+      objectStorage:
+        endpoint: http://minio.minio.svc.cluster.local:9000
+        bucket: bifrost-logs
+  postgresql:
+    external:
+      host: postgres-rw.database.svc.cluster.local
