@@ -203,10 +203,9 @@ func checkProvidersStubbed(cfg gatewayConfig) error {
 func (g *Gateway) guardEgress(env map[string]string) {
 	guard := g.upstreams[egressGuard]
 	noProxy := strings.Join([]string{hostAlias, postgresAlias, minioAlias, "localhost", "127.0.0.1"}, ",")
-	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
-		env[k] = guard.URL
-	}
-	env["NO_PROXY"], env["no_proxy"] = noProxy, noProxy
+	// Uppercase only: Go reads these, while the image's busybox wget
+	// HEALTHCHECK reads only the lowercase ones and ignores no_proxy.
+	env["HTTP_PROXY"], env["HTTPS_PROXY"], env["NO_PROXY"] = guard.URL, guard.URL, noProxy
 	g.t.Cleanup(func() {
 		var hosts []string
 		for _, r := range guard.Requests() {
