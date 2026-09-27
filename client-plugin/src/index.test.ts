@@ -337,6 +337,32 @@ describe("Client Plugin", () => {
     expect(host.models.get(GO_PROVIDER_ID)!.get("kimi-k2")!.name).toBe("Kimi K2")
   })
 
+  test("ignores a cached catalog from a different Gateway URL", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const storage = new Map<string, unknown>()
+    await start(fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 }, key: VIRTUAL_KEY, storage }))
+    gateway.down()
+    const host = fakeHost({
+      options: { gatewayURL: "http://127.0.0.1:1", modelMetadataURL: false, refreshMs: 0, coldWaitMs: 200 },
+      key: VIRTUAL_KEY,
+      storage,
+    })
+    await start(host)
+    expect(host.providers.size).toBe(0)
+  })
+
+  test("drops malformed cache entries instead of crashing", async () => {
+    const gateway = stubGateway(MODELS)
+    gateway.down()
+    const storage = new Map<string, unknown>([
+      ["catalog", { providers: [{ providerID: GO_PROVIDER_ID, providerName: "x", package: "p", baseURL: `${gateway.url}/v1`, models: [{ id: "a", upstreamID: "a" }] }] }],
+    ])
+    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0, coldWaitMs: 100 }, key: VIRTUAL_KEY, storage })
+    await start(host)
+    expect(host.providers.size).toBe(0)
+  })
+
   test("waits for the first discovery on a cold start", async () => {
     const gateway = stubGateway(MODELS)
     cleanups.push(gateway.down)

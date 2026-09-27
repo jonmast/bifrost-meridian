@@ -214,9 +214,19 @@ export function parseCachedCatalog(input: unknown): DiscoveredProvider[] {
     ) {
       return []
     }
+    if (typeof provider.providerName !== "string" || typeof provider.package !== "string") return []
     const models = provider.models.filter(
       (model): model is DiscoveredModel =>
-        isRecord(model) && typeof model.id === "string" && typeof model.upstreamID === "string",
+        isRecord(model) &&
+        typeof model.id === "string" &&
+        typeof model.upstreamID === "string" &&
+        typeof model.name === "string" &&
+        typeof model.tools === "boolean" &&
+        Array.isArray(model.input) &&
+        Array.isArray(model.output) &&
+        isRecord(model.limit) &&
+        isPositiveInteger(model.limit.context) &&
+        isPositiveInteger(model.limit.output),
     )
     const variantsSafe = models.map((model) => ({
       ...model,

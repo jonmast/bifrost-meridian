@@ -3,7 +3,7 @@
 An OpenCode 2.x Client Plugin for the Gateway. It replaces `@jonmast/opencode-cliproxyapi`. It:
 
 - registers two providers:
-  - `bifrost-claude`: Claude through Meridian, on `<gateway>/anthropic_passthrough`, with unprefixed model IDs (`claude-sonnet-4-6`).
+  - `bifrost-claude`: Claude through Meridian, on `<gateway>/anthropic_passthrough/v1`, with unprefixed model IDs (`claude-sonnet-4-6`).
   - `opencode-bifrost-go`: OpenCode Go, on `<gateway>/v1`, with models sent as `opencode-go/<model>`. The ID starts with `opencode` so that OpenCode sends its `x-opencode-*` headers (bifrost#6815).
 - discovers models live from `<gateway>/v1/models`, and fills in names and limits from models.dev.
 - caches the catalog in plugin storage and revalidates it in the background (every 5 minutes). When the Gateway or models.dev is down, OpenCode starts with the cached catalog, and known models keep their metadata and variants.
@@ -59,7 +59,7 @@ and paste the key. OpenCode stores it in its own credential store. The providers
 | `modelMetadataURL` | `https://models.dev/api.json` | models.dev-compatible metadata; `false` skips it |
 | `refreshMs` | `300000` | Background revalidation interval; `0` turns polling off |
 | `coldWaitMs` | `3000` | How long a start with no cache waits for the first discovery |
-| `discoveryTimeoutMs` | `10000` | Timeout for each discovery request |
+| `discoveryTimeoutMs` | `10000` | Timeout for each discovery request (`0` means the default) |
 
 Discovery failures are logged to stderr once when they start and once when they recover.
 
@@ -75,4 +75,4 @@ bun run typecheck
 bun test ./src
 ```
 
-The tests start the plugin against a stub Gateway and a stub models.dev over HTTP, and send real SDK requests built from the providers it registers.
+The tests start the Client Plugin against a stub Gateway and a stub models.dev over HTTP, and send real SDK requests built from the providers it registers.

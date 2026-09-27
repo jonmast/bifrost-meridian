@@ -72,7 +72,10 @@ export default Plugin.define({
     })
 
     let apiKey = await readVirtualKey(ctx)
-    let providers = parseCachedCatalog(await ctx.storage.get(CATALOG_CACHE_KEY))
+    // A cache from another Gateway would point requests at the old URL.
+    let providers = parseCachedCatalog(await ctx.storage.get(CATALOG_CACHE_KEY)).filter((provider) =>
+      provider.baseURL.startsWith(`${options.gatewayURL}/`),
+    )
 
     await ctx.provider.transform((draft) => {
       for (const provider of providers) {
