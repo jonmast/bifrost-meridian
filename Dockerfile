@@ -1,5 +1,5 @@
 # Gateway image: Bifrost (from the bifrost/ submodule) plus every Plugin in plugins/.
-# Derived from bifrost/transports/Dockerfile. Differences from upstream:
+# Derived from bifrost/transports/Dockerfile. Differences from Bifrost's:
 #   - the host is linked dynamically (no -extldflags '-static'), which Go
 #     plugins need; sqlite_static is kept
 #   - host and Plugins build in one stage, from go.work, with the same
@@ -29,7 +29,7 @@ RUN apk upgrade --no-cache && \
 
 ENV CGO_ENABLED=1 GOOS=linux GOFLAGS=-buildvcs=false
 
-COPY go.work ./
+COPY go.work go.work.sum ./
 COPY bifrost/transports/go.mod bifrost/transports/go.sum ./bifrost/transports/
 COPY plugins/go.mod plugins/go.sum ./plugins/
 RUN go mod download
@@ -42,16 +42,17 @@ COPY --from=ui-builder /app/out ./bifrost/transports/bifrost-http/ui
 ARG BIFROST_VERSION=unknown
 RUN go build \
   -ldflags="-w -s -X main.Version=v${BIFROST_VERSION}" \
-  -trimpath \
+  -a -trimpath \
   -tags "sqlite_static" \
   -o /app/main \
   ./bifrost/transports/bifrost-http
+
+RUN test -f /app/main || (echo "Build failed" && exit 1)
 
 RUN mkdir -p /app/plugins && \
   for dir in plugins/*/; do \
     name=$(basename "$dir"); \
     [ "$name" = internal ] && continue; \
-    [ -f "$dir/main.go" ] || continue; \
     echo "building Plugin $name"; \
     go build -buildmode=plugin -trimpath -tags "sqlite_static" \
       -o "/app/plugins/$name.so" "./$dir" || exit 1; \

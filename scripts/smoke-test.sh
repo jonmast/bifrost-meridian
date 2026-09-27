@@ -1,7 +1,8 @@
 #!/bin/sh
 # Boot a Gateway image with every Plugin in /app/plugins enabled and require
 # each to report "active" in GET /api/plugins. Plugin load failures are
-# otherwise silent: /health stays ok.
+# otherwise silent: /health stays ok. A Plugin's GetName() must equal its
+# directory name, which is how its status is looked up.
 # Usage: scripts/smoke-test.sh <image>
 set -eu
 
@@ -15,7 +16,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-plugins=$(docker run --rm --entrypoint sh "$image" -c 'cd /app/plugins && ls *.so' | sed 's/\.so$//')
+plugins=$(docker run --rm --entrypoint sh "$image" -c 'cd /app/plugins && ls *.so' 2>/dev/null | sed 's/\.so$//' || true)
 if [ -z "$plugins" ]; then
 	echo "No Plugins found in $image:/app/plugins"
 	exit 1

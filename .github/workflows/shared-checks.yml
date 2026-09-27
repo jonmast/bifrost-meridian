@@ -24,7 +24,7 @@ jobs:
           sha=$(git -C bifrost rev-parse HEAD)
           tag=$(git -C bifrost ls-remote --tags origin 'transports/v*' \
             | awk -v sha="$sha" '$1 == sha && $2 ~ /\^\{\}$/ { sub("refs/tags/", "", $2); sub(/\^\{\}$/, "", $2); print $2 }' \
-            | grep -E '^transports/v[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
+            | grep -E '^transports/v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
           if [ -z "$tag" ]; then
             echo "bifrost submodule ($sha) is not at a stable transports/vX.Y.Z tag"
             exit 1

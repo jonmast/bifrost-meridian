@@ -2,7 +2,7 @@
 # Fail if the go.work workspace resolves any module that Bifrost's transports
 # module depends on at a different version than transports resolves on its own.
 # Plugins are built into the same process as the Gateway, so a drifted shared
-# dependency means the host binary no longer matches upstream's release.
+# dependency means the host binary no longer matches Bifrost's release.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
