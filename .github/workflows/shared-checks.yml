@@ -23,6 +23,9 @@ jobs:
           echo "Bifrost submodule at transports/v$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      - name: Test Bifrost bump tag selection
+        run: scripts/latest-bifrost-tag.test.sh
+
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.work
@@ -66,6 +69,8 @@ jobs:
         run: scripts/smoke-test.sh bifrost-meridian:ci
 
       - name: Check umbrella chart
+        env:
+          QUOTA_IMAGE: ghcr.io/jonmast/quota-service:ci
         run: |
           set -eu
           curl -fsSL https://get.helm.sh/helm-v3.18.4-linux-amd64.tar.gz | tar -xz -C /tmp linux-amd64/helm

@@ -194,3 +194,80 @@ routes:
     - /genai_passthrough/
     - /runware_passthrough/
     - /chatgpt_passthrough/
+
+# Quota Service: bjw-s app-template, aliased. Its database and role are created
+# by k8s-conf's postgres-init, with credentials in quota-postgres-credentials.
+quota-service:
+  global:
+    # Without this every resource is named after the release, clashing with the Gateway's.
+    nameOverride: quota-service
+    fullnameOverride: quota-service
+  controllers:
+    quota-service:
+      replicas: 1
+      containers:
+        app:
+          image:
+            repository: ghcr.io/jonmast/quota-service
+            # Stamped with the release version and digest at release time.
+            tag: dev
+          env:
+            TZ: America/New_York
+            # libpq-style DSN; pgx fills host, port, user and password from PG* below.
+            DATABASE_URL: "dbname=quota sslmode=disable"
+            # Site: CNPG read-write Service host.
+            PGHOST: ""
+            PGPORT: "5432"
+            PGUSER:
+              valueFrom:
+                secretKeyRef:
+                  name: quota-postgres-credentials
+                  key: username
+            PGPASSWORD:
+              valueFrom:
+                secretKeyRef:
+                  name: quota-postgres-credentials
+                  key: password
+            MERIDIAN_API_KEY:
+              valueFrom:
+                secretKeyRef:
+                  name: meridian-api-key
+                  key: api-key
+            OPENCODE_GO_API_KEY:
+              valueFrom:
+                secretKeyRef:
+                  name: bifrost-secrets
+                  key: opencode_go_api_key
+          probes:
+            liveness: &probe
+              enabled: true
+              custom: true
+              spec:
+                httpGet:
+                  path: /healthz
+                  port: &port 8080
+                periodSeconds: 30
+                timeoutSeconds: 5
+            readiness: *probe
+  service:
+    app:
+      controller: quota-service
+      ports:
+        http:
+          port: *port
+  ingress:
+    app:
+      # No auth: no middleware annotations.
+      annotations:
+        cert-manager.io/cluster-issuer: cf-jonmast
+      hosts:
+        - host: &host quota.homelab.jonmast.com
+          paths:
+            - path: /
+              service:
+                identifier: app
+                port: http
+      tls:
+        - secretName: quota-tls
+          hosts:
+            - *host
