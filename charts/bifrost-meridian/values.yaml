@@ -64,7 +64,9 @@ bifrost:
       logRetentionDays: 30
       # A set allowlist drops every header it doesn't list, and forwards the
       # listed ones to the Upstream under their bare names. Covers every
-      # header the Upstreams rely on (spec #22).
+      # header the Upstreams rely on (spec #22). Bifrost doesn't apply it to
+      # /anthropic_passthrough, which forwards all non-credential client
+      # headers to Meridian; that is intended (#65).
       headerFilterConfig:
         allowlist:
           # OpenCode session headers: Go needs x-opencode-session for sticky
