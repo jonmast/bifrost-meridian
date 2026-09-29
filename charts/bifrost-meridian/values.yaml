@@ -228,6 +228,12 @@ meridian:
             # Stable session-lock identity across restarts (one instance).
             - name: MERIDIAN_HOST_ID
               value: meridian
+            # Official Meridian plugins: strip the harness's identifying prompt
+            # fingerprints before Claude sees them (opencode / pi adapters).
+            # The image entrypoint `npm install`s them into the PVC-backed
+            # config dir on every start, so Meridian needs npm-registry egress.
+            - name: MERIDIAN_PLUGINS
+              value: "@rynfar/meridian-plugin-opencode-scrub@0.2.3,@rynfar/meridian-plugin-pi-scrub@0.2.2"
           ports:
             - name: http
               containerPort: 3456

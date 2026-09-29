@@ -137,6 +137,9 @@ func TestChartRendersMeridian(t *testing.T) {
 	if v := dig(env["MERIDIAN_HOST_ID"], "value"); v != "meridian" {
 		t.Errorf("MERIDIAN_HOST_ID = %v, want fixed value meridian", v)
 	}
+	if v := dig(env["MERIDIAN_PLUGINS"], "value"); v != "@rynfar/meridian-plugin-opencode-scrub@0.2.3,@rynfar/meridian-plugin-pi-scrub@0.2.2" {
+		t.Errorf("MERIDIAN_PLUGINS = %v, want the pinned opencode and pi scrub plugins", v)
+	}
 
 	// Gateway side: Meridian fills the anthropic provider slot.
 	r, err := renderChart(ChartDir(), []string{ChartDir() + "/ci/site-values.yaml"})
