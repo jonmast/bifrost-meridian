@@ -104,6 +104,12 @@ function fakeHost(input: { options: Record<string, unknown>; key?: string; stora
   let models = new Map<string, Map<string, ModelState>>()
   let reloads = 0
   const integrations: Record<string, any> = {}
+  const agentInfos = new Map<string, { id: string; mode: string; hidden: boolean }>([
+    ["build", { id: "build", mode: "primary", hidden: false }],
+    ["plan", { id: "plan", mode: "primary", hidden: false }],
+    ["general", { id: "general", mode: "subagent", hidden: false }],
+    ["heavy", { id: "heavy", mode: "subagent", hidden: false }],
+  ])
 
   const replay = () => {
     providers = new Map()
@@ -157,6 +163,12 @@ function fakeHost(input: { options: Record<string, unknown>; key?: string; stora
         replay()
       },
     },
+    agent: {
+      transform: async (fn: (draft: any) => void) => {
+        fn({ list: () => [...agentInfos.values()].map((agent) => ({ ...agent })) })
+        return { dispose: async () => {} }
+      },
+    },
     session: {
       hook: async (name: string, callback: (input: any) => unknown) => {
         sessionHooks.push({ name, callback })
@@ -179,12 +191,18 @@ function fakeHost(input: { options: Record<string, unknown>; key?: string; stora
     get reloads() {
       return reloads
     },
-    async modelRequest(request: { sessionID: string; providerID: string; headers?: Record<string, string> }) {
+    async modelRequest(request: {
+      sessionID: string
+      providerID: string
+      headers?: Record<string, string>
+      agent?: string
+      kind?: string
+    }) {
       const input = {
         sessionID: request.sessionID,
-        agent: "build",
+        agent: request.agent ?? "build",
         model: { id: "m", providerID: request.providerID },
-        kind: "primary",
+        kind: request.kind ?? "primary",
         headers: { ...request.headers },
       }
       for (const hook of sessionHooks) if (hook.name === "model.request") await hook.callback(input)
@@ -288,18 +306,53 @@ describe("Client Plugin", () => {
     expect(JSON.stringify([...host.storage.values()])).not.toContain(VIRTUAL_KEY)
   })
 
-  test("adds x-opencode-session to requests for its own providers only", async () => {
+  test("identifies Claude requests to Meridian and leaves other providers alone", async () => {
     const gateway = stubGateway(MODELS)
     cleanups.push(gateway.down)
     const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 }, key: VIRTUAL_KEY })
     await start(host)
 
+    // A primary turn keeps the session key and is marked primary.
     expect(await host.modelRequest({ sessionID: "ses_1", providerID: CLAUDE_PROVIDER_ID })).toEqual({
       "x-opencode-session": "ses_1",
+      "x-session-affinity": "ses_1",
+      "x-session-id": "ses_1",
+      "x-opencode-agent-name": "build",
+      "x-opencode-agent-mode": "primary",
+    })
+
+    // A configured subagent is marked subagent, so Meridian keys it `ses_1#heavy`.
+    expect(
+      await host.modelRequest({ sessionID: "ses_1", providerID: CLAUDE_PROVIDER_ID, agent: "heavy" }),
+    ).toMatchObject({ "x-opencode-session": "ses_1", "x-opencode-agent-name": "heavy", "x-opencode-agent-mode": "subagent" })
+
+    // A hidden one-shot is detached: no session affinity, only a subagent source.
+    expect(
+      await host.modelRequest({ sessionID: "ses_1", providerID: CLAUDE_PROVIDER_ID, agent: "title", kind: "title" }),
+    ).toEqual({
+      "x-meridian-source": "subagent-title",
+      "x-opencode-agent-name": "title",
+      "x-opencode-agent-mode": "subagent",
+    })
+
+    // Stale or spoofed control headers are replaced, not trusted.
+    expect(
+      await host.modelRequest({
+        sessionID: "ses_4",
+        providerID: CLAUDE_PROVIDER_ID,
+        headers: { "X-OpenCode-Agent-Mode": "subagent", "x-session-affinity": "other" },
+      }),
+    ).toMatchObject({ "x-opencode-agent-mode": "primary", "x-session-affinity": "ses_4" })
+
+    // Go keeps only the session header (and an existing one is left as-is).
+    expect(await host.modelRequest({ sessionID: "ses_2", providerID: GO_PROVIDER_ID })).toEqual({
+      "x-opencode-session": "ses_2",
     })
     expect(
       await host.modelRequest({ sessionID: "ses_2", providerID: GO_PROVIDER_ID, headers: { "X-OpenCode-Session": "ses_2" } }),
     ).toEqual({ "X-OpenCode-Session": "ses_2" })
+
+    // A foreign provider is untouched.
     expect(await host.modelRequest({ sessionID: "ses_3", providerID: "anthropic" })).toEqual({})
   })
 

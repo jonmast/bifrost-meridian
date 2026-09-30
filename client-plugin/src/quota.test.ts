@@ -233,6 +233,12 @@ describe("request path", () => {
         connection: { active: async () => undefined, resolve: async () => undefined },
       },
       provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+      agent: {
+        transform: async (fn: (draft: any) => void) => {
+          fn({ list: () => [{ id: "build", mode: "primary", hidden: false }] })
+          return { dispose: async () => {} }
+        },
+      },
       session: {
         hook: async (name: string, callback: (input: any) => unknown) => {
           hooks.push({ name, callback })

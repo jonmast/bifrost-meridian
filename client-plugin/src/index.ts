@@ -12,6 +12,7 @@ import {
   type DiscoveredProvider,
   type MetadataCatalog,
 } from "./catalog.js"
+import { applyMeridianHeaders, fallbackAgentTraits, type AgentTraits } from "./meridian.js"
 
 export const DEFAULT_GATEWAY_URL = "https://bifrost.homelab.jonmast.com"
 export const DEFAULT_QUOTA_URL = "https://quota.homelab.jonmast.com"
@@ -104,10 +105,34 @@ export default Plugin.define({
       }
     })
 
-    // Meridian resumes sessions and opencode.ai routes stickily on the session
-    // ID, which changes per request, so only a per-request hook can supply it.
+    // Meridian keys a subagent as `session#agent` and picks the 200k tier from
+    // `x-opencode-agent-mode`, and it detaches hidden title/summary one-shots
+    // via `x-meridian-source`. The mode lives in the merged agent catalog (the
+    // built-ins plus any configured agent), so capture it once here and again
+    // whenever the catalog changes.
+    const agentTraits = new Map<string, AgentTraits>()
+    await ctx.agent.transform((draft) => {
+      agentTraits.clear()
+      for (const agent of draft.list()) {
+        if (typeof agent.id !== "string" || agent.id === "") continue
+        agentTraits.set(agent.id, { mode: agent.mode === "subagent" ? "subagent" : "primary" })
+      }
+    })
+
+    // The session ID changes per request, so only a per-request hook can supply
+    // it. Claude requests also need Meridian's agent identity; Go requests need
+    // only the session header, for opencode.ai's sticky routing.
     await ctx.session.hook("model.request", (request) => {
       if (!OWNED_PROVIDERS.has(request.model.providerID)) return
+      if (request.model.providerID === CLAUDE_PROVIDER_ID) {
+        applyMeridianHeaders(request.headers, {
+          sessionID: request.sessionID,
+          agent: request.agent,
+          kind: request.kind,
+          traits: agentTraits.get(request.agent) ?? fallbackAgentTraits(request.agent),
+        })
+        return
+      }
       if (!hasHeader(request.headers, "x-opencode-session")) {
         request.headers["x-opencode-session"] = request.sessionID
       }

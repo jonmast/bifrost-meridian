@@ -1,0 +1,114 @@
+/**
+ * Meridian's OpenCode adapter identifies a request by four headers:
+ * `x-opencode-session` (the session key), `x-opencode-agent-mode` and
+ * `x-opencode-agent-name` (which turn the key into `session#agent` for a
+ * subagent and select the model tier), and `x-meridian-source` (which detaches
+ * a hidden one-shot from the visible conversation).
+ *
+ * The Gateway's Claude route is `/anthropic_passthrough`, which forwards every
+ * client header to Meridian, so the Client Plugin is the only thing that has to
+ * supply them. This mirrors Meridian's own OpenCode plugin
+ * (`plugin/meridian-v2.ts`). It drops only the priority attestation, which
+ * needs a signing key this deployment does not configure.
+ */
+
+export type AgentTraits = {
+  /** Whether Meridian should key the request as `session#agent` and use the 200k tier. */
+  mode: "primary" | "subagent"
+}
+
+/**
+ * Modes of OpenCode's built-in agents. The merged agent catalog may not list
+ * them, so they are the fallback underneath it.
+ */
+const BUILTIN_AGENT_TRAITS: Record<string, AgentTraits> = {
+  build: { mode: "primary" },
+  plan: { mode: "primary" },
+  general: { mode: "subagent" },
+  explore: { mode: "subagent" },
+  // Hidden internal agents. V2 runs title/summary in the parent session.
+  title: { mode: "primary" },
+  summary: { mode: "primary" },
+  compaction: { mode: "primary" },
+}
+
+export function fallbackAgentTraits(agent: string): AgentTraits {
+  return BUILTIN_AGENT_TRAITS[agent] ?? { mode: "primary" }
+}
+
+/** V2 request kinds that run a hidden one-shot in the parent session. */
+const ONE_SHOT_KINDS = new Set(["title", "generate"])
+/** Agent IDs that always run as a parent-session one-shot, whatever their kind. */
+const PARENT_SESSION_ONE_SHOTS = new Set(["title", "summary"])
+const ATTACHED_COMPACTION_AGENT = "compaction"
+
+/**
+ * V2's core gives every request these spellings. A detached one-shot must clear
+ * all of them, or Meridian would still bind it to the visible session.
+ */
+const SESSION_AFFINITY_HEADERS = ["x-opencode-session", "x-session-affinity", "x-session-id", "x-parent-session-id"]
+const MERIDIAN_CONTROL_HEADERS = [
+  "x-meridian-source",
+  "x-opencode-agent-name",
+  "x-opencode-agent-mode",
+  // A spoofed or stale attestation must never survive this plugin.
+  "x-meridian-opencode-turn",
+]
+
+function safeAgentName(agent: string): string {
+  return agent.replace(/[^\x20-\x7E]/g, "").trim() || "unknown"
+}
+
+/**
+ * Rewrite one request's Meridian identity in place.
+ *
+ * A hidden one-shot (`title`, `generate`) or the built-in `title`/`summary`
+ * agent is detached: it carries `x-meridian-source: subagent-<name>` and no
+ * session-affinity header, so Meridian cannot advance the visible session's
+ * lineage with it. Everything else keeps the session key, and
+ * `x-opencode-agent-mode` tells Meridian to key it as `session#agent`
+ * (subagent) and use the 200k tier instead of the primary's 1M tier.
+ * Compaction stays attached but is marked as a subagent source.
+ */
+export function applyMeridianHeaders(
+  headers: Record<string, string>,
+  input: { sessionID: string; agent: string; kind: string; traits: AgentTraits },
+): void {
+  for (const name of [...SESSION_AFFINITY_HEADERS, ...MERIDIAN_CONTROL_HEADERS]) deleteHeader(headers, name)
+
+  const oneShotKind = ONE_SHOT_KINDS.has(input.kind) ? input.kind : undefined
+  const name = oneShotKind ?? safeAgentName(input.agent)
+  const detached = oneShotKind !== undefined || PARENT_SESSION_ONE_SHOTS.has(input.agent)
+
+  if (detached) {
+    setHeader(headers, "x-meridian-source", `subagent-${name}`)
+  } else {
+    setHeader(headers, "x-opencode-session", input.sessionID)
+    setHeader(headers, "x-session-affinity", input.sessionID)
+    setHeader(headers, "x-session-id", input.sessionID)
+    if (input.agent === ATTACHED_COMPACTION_AGENT || input.kind === "compaction") {
+      // Selects the base tier without making the adapter append `#compaction`.
+      setHeader(headers, "x-meridian-source", "subagent-compaction")
+    }
+  }
+
+  const internalMode = detached
+    ? "subagent"
+    : input.agent === ATTACHED_COMPACTION_AGENT || input.kind === "compaction"
+      ? "primary"
+      : input.traits.mode
+  setHeader(headers, "x-opencode-agent-name", name)
+  setHeader(headers, "x-opencode-agent-mode", internalMode)
+}
+
+function deleteHeader(headers: Record<string, string>, name: string): void {
+  const lower = name.toLowerCase()
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lower) delete headers[key]
+  }
+}
+
+function setHeader(headers: Record<string, string>, name: string, value: string): void {
+  deleteHeader(headers, name)
+  headers[name] = value
+}
