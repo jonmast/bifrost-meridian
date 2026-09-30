@@ -17,16 +17,16 @@ describe("applyMeridianHeaders", () => {
     })
   })
 
-  test("marks a subagent so Meridian keys it session#agent", () => {
+  test("marks a configured subagent so Meridian keys it session#agent", () => {
     const headers: Record<string, string> = {}
     applyMeridianHeaders(headers, { sessionID: "ses_1", agent: "heavy", kind: "primary", traits: subagent })
     expect(headers).toMatchObject({ "x-opencode-agent-name": "heavy", "x-opencode-agent-mode": "subagent" })
     expect(headers["x-opencode-session"]).toBe("ses_1")
   })
 
-  test("detaches a title one-shot from the parent session", () => {
+  test("detaches a title one-shot, whatever the session agent is", () => {
     const headers: Record<string, string> = {}
-    applyMeridianHeaders(headers, { sessionID: "ses_1", agent: "title", kind: "title", traits: primary })
+    applyMeridianHeaders(headers, { sessionID: "ses_1", agent: "build", kind: "title", traits: primary })
     expect(headers).toEqual({
       "x-meridian-source": "subagent-title",
       "x-opencode-agent-name": "title",
@@ -36,7 +36,7 @@ describe("applyMeridianHeaders", () => {
 
   test("detaches the summary one-shot by its generate kind", () => {
     const headers: Record<string, string> = {}
-    applyMeridianHeaders(headers, { sessionID: "ses_1", agent: "summary", kind: "generate", traits: primary })
+    applyMeridianHeaders(headers, { sessionID: "ses_1", agent: "build", kind: "generate", traits: primary })
     expect(headers).toEqual({
       "x-meridian-source": "subagent-generate",
       "x-opencode-agent-name": "generate",
@@ -44,15 +44,25 @@ describe("applyMeridianHeaders", () => {
     })
   })
 
+  test("detaches a hidden one-shot that arrives under its own agent id", () => {
+    const headers: Record<string, string> = {}
+    applyMeridianHeaders(headers, { sessionID: "ses_1", agent: "summary", kind: "primary", traits: primary })
+    expect(headers).toEqual({
+      "x-meridian-source": "subagent-summary",
+      "x-opencode-agent-name": "summary",
+      "x-opencode-agent-mode": "subagent",
+    })
+  })
+
   test("keeps compaction attached, sourced as a subagent, on the primary tier", () => {
     const headers: Record<string, string> = {}
-    applyMeridianHeaders(headers, { sessionID: "ses_1", agent: "compaction", kind: "compaction", traits: primary })
+    applyMeridianHeaders(headers, { sessionID: "ses_1", agent: "build", kind: "compaction", traits: primary })
     expect(headers).toEqual({
       "x-opencode-session": "ses_1",
       "x-session-affinity": "ses_1",
       "x-session-id": "ses_1",
       "x-meridian-source": "subagent-compaction",
-      "x-opencode-agent-name": "compaction",
+      "x-opencode-agent-name": "build",
       "x-opencode-agent-mode": "primary",
     })
   })

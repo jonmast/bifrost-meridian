@@ -164,10 +164,18 @@ function fakeHost(input: { options: Record<string, unknown>; key?: string; stora
       },
     },
     agent: {
+      // The real host runs a plugin transform before OpenCode layers the config
+      // agents on, so a snapshot here only ever sees the built-ins.
       transform: async (fn: (draft: any) => void) => {
-        fn({ list: () => [...agentInfos.values()].map((agent) => ({ ...agent })) })
+        fn({
+          list: () =>
+            [...agentInfos.values()].filter((agent) => agent.id !== "heavy").map((agent) => ({ ...agent })),
+        })
         return { dispose: async () => {} }
       },
+      get: async ({ agentID }: { agentID: string }) => ({
+        data: agentInfos.get(agentID) ?? { id: agentID, mode: "primary", hidden: false },
+      }),
     },
     session: {
       hook: async (name: string, callback: (input: any) => unknown) => {
@@ -354,6 +362,26 @@ describe("Client Plugin", () => {
 
     // A foreign provider is untouched.
     expect(await host.modelRequest({ sessionID: "ses_3", providerID: "anthropic" })).toEqual({})
+  })
+
+  test("carries the Meridian identity through the Anthropic SDK to the Gateway", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 }, key: VIRTUAL_KEY })
+    await start(host)
+
+    const claude = host.providers.get(CLAUDE_PROVIDER_ID)!.settings
+    const anthropic = createAnthropic({ baseURL: claude.baseURL as string, apiKey: claude.apiKey as string })
+    const headers = await host.modelRequest({ sessionID: "ses_1", providerID: CLAUDE_PROVIDER_ID, agent: "heavy" })
+    await anthropic("claude-sonnet-4-6").doGenerate({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      headers,
+    } as any)
+
+    const sent = gateway.seen.find((r) => r.path === "/anthropic_passthrough/v1/messages")!
+    expect(sent.headers.get("x-opencode-agent-mode")).toBe("subagent")
+    expect(sent.headers.get("x-opencode-agent-name")).toBe("heavy")
+    expect(sent.headers.get("x-opencode-session")).toBe("ses_1")
   })
 
   test("serves the cached catalog with metadata intact while the Gateway is down, then revalidates", async () => {

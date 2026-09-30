@@ -21,6 +21,11 @@ const DEFAULT_DISCOVERY_TIMEOUT_MS = 10_000
 const DEFAULT_REFRESH_MS = 300_000
 /** How long a start with no cached catalog waits for the first discovery. */
 const DEFAULT_COLD_WAIT_MS = 3_000
+/** How long an agent's resolved mode is trusted before it is looked up again. */
+const TRAITS_CACHE_TTL_MS = 5_000
+const TRAITS_CACHE_MAX = 256
+/** A hung agent lookup must never hold up a model request. */
+const TRAITS_LOOKUP_TIMEOUT_MS = 250
 
 /** The integration `opencode auth login` stores the Virtual Key under. */
 export const INTEGRATION_ID = "bifrost"
@@ -107,29 +112,42 @@ export default Plugin.define({
 
     // Meridian keys a subagent as `session#agent` and picks the 200k tier from
     // `x-opencode-agent-mode`, and it detaches hidden title/summary one-shots
-    // via `x-meridian-source`. The mode lives in the merged agent catalog (the
-    // built-ins plus any configured agent), so capture it once here and again
-    // whenever the catalog changes.
-    const agentTraits = new Map<string, AgentTraits>()
-    await ctx.agent.transform((draft) => {
-      agentTraits.clear()
-      for (const agent of draft.list()) {
-        if (typeof agent.id !== "string" || agent.id === "") continue
-        agentTraits.set(agent.id, { mode: agent.mode === "subagent" ? "subagent" : "primary" })
+    // via `x-meridian-source`. An agent's mode is only authoritative from the
+    // running catalog: a transform registered here runs before OpenCode layers
+    // the config agents on, so it would miss every agent the user defines.
+    const traitsCache = new Map<string, { expiresAt: number; token: symbol; pending: Promise<AgentTraits> }>()
+    const resolveTraits = (agent: string): Promise<AgentTraits> => {
+      const cached = traitsCache.get(agent)
+      if (cached && cached.expiresAt > Date.now()) return cached.pending
+      const token = Symbol(agent)
+      const pending = (async () => {
+        const traits = await readAgentTraits(ctx, agent)
+        if (traits) return traits
+        // A failed lookup is not cached, so the next request retries it.
+        if (traitsCache.get(agent)?.token === token) traitsCache.delete(agent)
+        return fallbackAgentTraits(agent)
+      })()
+      traitsCache.delete(agent)
+      traitsCache.set(agent, { expiresAt: Date.now() + TRAITS_CACHE_TTL_MS, token, pending })
+      while (traitsCache.size > TRAITS_CACHE_MAX) {
+        const oldest = traitsCache.keys().next().value
+        if (oldest === undefined) break
+        traitsCache.delete(oldest)
       }
-    })
+      return pending
+    }
 
     // The session ID changes per request, so only a per-request hook can supply
     // it. Claude requests also need Meridian's agent identity; Go requests need
     // only the session header, for opencode.ai's sticky routing.
-    await ctx.session.hook("model.request", (request) => {
+    await ctx.session.hook("model.request", async (request) => {
       if (!OWNED_PROVIDERS.has(request.model.providerID)) return
       if (request.model.providerID === CLAUDE_PROVIDER_ID) {
         applyMeridianHeaders(request.headers, {
           sessionID: request.sessionID,
           agent: request.agent,
           kind: request.kind,
-          traits: agentTraits.get(request.agent) ?? fallbackAgentTraits(request.agent),
+          traits: await resolveTraits(request.agent),
         })
         return
       }
@@ -234,6 +252,35 @@ function deadline(ms: number) {
 
 function hasHeader(headers: Record<string, string>, name: string) {
   return Object.keys(headers).some((key) => key.toLowerCase() === name)
+}
+
+/** Resolves an agent's mode from the running catalog, or `undefined` if it is unavailable. */
+async function readAgentTraits(ctx: Pick<Plugin.Context, "agent">, agent: string): Promise<AgentTraits | undefined> {
+  try {
+    const result = await withTimeout(ctx.agent.get({ agentID: agent }), TRAITS_LOOKUP_TIMEOUT_MS)
+    const info = isRecord(result) && isRecord(result.data) ? result.data : undefined
+    if (!info) return undefined
+    if (info.mode !== "primary" && info.mode !== "subagent" && info.mode !== "all") return undefined
+    return { mode: info.mode === "subagent" ? "subagent" : "primary" }
+  } catch {
+    return undefined
+  }
+}
+
+async function withTimeout<T>(pending: Promise<T>, timeoutMs: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timedOut = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), timeoutMs)
+  })
+  try {
+    return await Promise.race([pending, timedOut])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
 function stringOption(value: unknown) {

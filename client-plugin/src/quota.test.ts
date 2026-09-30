@@ -234,10 +234,9 @@ describe("request path", () => {
       },
       provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
       agent: {
-        transform: async (fn: (draft: any) => void) => {
-          fn({ list: () => [{ id: "build", mode: "primary", hidden: false }] })
-          return { dispose: async () => {} }
-        },
+        get: async ({ agentID }: { agentID: string }) => ({
+          data: { id: agentID, mode: "primary", hidden: false },
+        }),
       },
       session: {
         hook: async (name: string, callback: (input: any) => unknown) => {
