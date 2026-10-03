@@ -86,23 +86,35 @@ export const clientPluginTui = {
       }
     }
 
-    ctx.keymap.layer(() => ({
-      mode: "global",
-      commands: [
-        {
-          id: QUOTA_COMMAND_ID,
-          title: "Show Quota",
-          description: "Refresh and show Quota for every Upstream and window",
-          group: "Bifrost",
-          palette: true,
-          slash: { name: "quota" },
-          run: () => show(),
-        },
-      ],
-    }))
+    // The host calls `setup` from a detached continuation, outside the TUI's
+    // component tree, where `keymap.layer` throws "Keymap.Provider is missing"
+    // and the whole Quota feature is dropped. Register the layer from the
+    // always-mounted `app` slot, whose render runs under the host's Keymap
+    // provider.
+    const disposeLayer = ctx.ui.slot({
+      append: "app",
+      render: () => {
+        ctx.keymap.layer(() => ({
+          mode: "global",
+          commands: [
+            {
+              id: QUOTA_COMMAND_ID,
+              title: "Show Quota",
+              description: "Refresh and show Quota for every Upstream and window",
+              group: "Bifrost",
+              palette: true,
+              slash: { name: "quota" },
+              run: () => show(),
+            },
+          ],
+        }))
+        return null
+      },
+    })
 
     const dispose = () => {
       disposed = true
+      disposeLayer()
     }
     if (options.quotaPollMs === 0) return dispose
     let polling = false

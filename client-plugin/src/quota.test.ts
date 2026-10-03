@@ -78,12 +78,32 @@ function fakeTui(options: Record<string, unknown>) {
   const toasts: Toast[] = []
   const alerts: Array<{ title: string; message: string }> = []
   const commands: any[] = []
+  // The host's Keymap context only exists inside a mounted render; `setup`
+  // runs outside it. Mirror that so calling `keymap.layer` from setup throws
+  // the same "Keymap.Provider is missing" the real host does.
+  let inSlotRender = false
   const ctx = {
     options,
-    keymap: { layer: (fn: () => { commands?: readonly any[] }) => void commands.push(...(fn().commands ?? [])) },
+    keymap: {
+      layer: (fn: () => { commands?: readonly any[] }) => {
+        if (!inSlotRender) throw new Error("Keymap.Provider is missing")
+        commands.push(...(fn().commands ?? []))
+      },
+    },
     ui: {
       toast: { show: (t: Toast) => void toasts.push(t) },
       dialog: { alert: async (a: { title: string; message: string }) => void alerts.push(a) },
+      // The host runs slot renders under the Keymap provider; the fake invokes
+      // the render immediately so `keymap.layer` runs as it does at runtime.
+      slot: (claim: { render: () => unknown }) => {
+        inSlotRender = true
+        try {
+          claim.render()
+        } finally {
+          inSlotRender = false
+        }
+        return () => {}
+      },
     },
   }
   return {
