@@ -10,6 +10,8 @@
 #   - the bifrost-inference and bifrost-ui Ingresses route as intended
 #   - the Quota Service runs $QUOTA_IMAGE (default: the chart's) and its
 #     Ingress serves quota.homelab.jonmast.com over TLS with no middleware
+#   - both Meridian containers run $MERIDIAN_IMAGE (default: the chart's), our
+#     patched image (ADR 0003)
 # Extra values files (e.g. ones enabling Plugins) may follow the image.
 # Needs helm, kubeconform, docker and mikefarah yq v4.
 # Usage: scripts/check-chart.sh <repository:tag> [values.yaml...]
@@ -23,6 +25,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 chart="$root/charts/bifrost-meridian"
 secret_names="bifrost-secrets bifrost-postgres-credentials postgres-superuser bifrost-phoenix-key meridian-api-key meridian-claude-token quota-postgres-credentials"
 quota_image=${QUOTA_IMAGE:-}
+meridian_image=${MERIDIAN_IMAGE:-}
 
 for f in "$@"; do
 	set -- "$@" -f "$f"
@@ -44,7 +47,11 @@ helm template bifrost-meridian "$chart" -n bifrost "$@" \
 	--set bifrost.image.repository="$repo" \
 	--set bifrost.image.tag="$tag" \
 	${quota_image:+--set quota-service.controllers.quota-service.containers.app.image.repository="${quota_image%:*}"} \
-	${quota_image:+--set quota-service.controllers.quota-service.containers.app.image.tag="${quota_image##*:}"} >"$out"
+	${quota_image:+--set quota-service.controllers.quota-service.containers.app.image.tag="${quota_image##*:}"} \
+	${meridian_image:+--set meridian.controllers.meridian.containers.app.image.repository="${meridian_image%:*}"} \
+	${meridian_image:+--set meridian.controllers.meridian.containers.app.image.tag="${meridian_image##*:}"} \
+	${meridian_image:+--set meridian.controllers.meridian.containers.retention.image.repository="${meridian_image%:*}"} \
+	${meridian_image:+--set meridian.controllers.meridian.containers.retention.image.tag="${meridian_image##*:}"} >"$out"
 
 kubeconform -strict -summary "$out"
 
@@ -178,6 +185,14 @@ got=$(yq ea -N "$qi | .metadata.annotations[\"cert-manager.io/cluster-issuer\"]"
 [ "$got" = "cf-jonmast" ] || fail "Quota Service Ingress cluster-issuer is '$got', want cf-jonmast"
 got=$(yq ea -N "$qi | .metadata.annotations // {} | keys | .[] | select(test(\"middleware|auth\"))" "$out")
 [ -z "$got" ] || fail "Quota Service Ingress has auth/middleware annotations: $got"
+
+# Meridian: the app and retention containers both run our patched image.
+mc='select(.kind == "Deployment" and .metadata.labels["app.kubernetes.io/name"] == "meridian") | .spec.template.spec.containers[]'
+for c in app retention; do
+	got=$(yq ea -N "$mc | select(.name == \"$c\") | .image" "$out")
+	[ -z "$meridian_image" ] || [ "$got" = "$meridian_image" ] || fail "Meridian $c image is '$got', want '$meridian_image'"
+	case "$got" in ghcr.io/jonmast/meridian:*) ;; *) fail "Meridian $c image is '$got', want ghcr.io/jonmast/meridian" ;; esac
+done
 
 plugins=$(echo "$config" | yq -p json '.plugins // [] | .[] | select(.enabled) | .path // ""')
 for path in $plugins; do

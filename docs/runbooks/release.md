@@ -4,9 +4,10 @@ A release is one git tag `vX.Y.Z`. [`release.yml`](../../.github/workflows/relea
 
 - Gateway image `ghcr.io/jonmast/bifrost-with-plugins:X.Y.Z`. No `latest`, `X.Y` or `sha-` tags.
 - Quota Service image `ghcr.io/jonmast/quota-service:X.Y.Z`, same tag rules.
-- Chart `oci://ghcr.io/jonmast/charts/bifrost-meridian` version `X.Y.Z`, with `appVersion` set to the Bifrost version of the `bifrost/` submodule, `bifrost.image.tag: X.Y.Z@sha256:<digest>` and the Quota Service image tag pinned the same way.
+- Meridian image `ghcr.io/jonmast/meridian:X.Y.Z` (upstream Meridian plus our patch, [ADR 0003](../adr/0003-patched-meridian-image-for-subagent-5m-cache.md)), same tag rules.
+- Chart `oci://ghcr.io/jonmast/charts/bifrost-meridian` version `X.Y.Z`, with `appVersion` set to the Bifrost version of the `bifrost/` submodule, `bifrost.image.tag: X.Y.Z@sha256:<digest>` and the Quota Service and Meridian image tags pinned the same way.
 - Client Plugin `@jonmast/opencode-bifrost@X.Y.Z` on GitHub Packages npm (`npm.pkg.github.com`). `package.json` is stamped in CI only; `main` keeps `0.0.0` and `private: true`.
-- A GitHub Release listing the Bifrost version, both image digests and the Client Plugin version.
+- A GitHub Release listing the Bifrost version, every image digest and the Client Plugin version.
 
 Nothing is committed. `main` keeps `version: 0.0.0` and the `dev` image tag, and merges to `main` publish nothing.
 
@@ -21,7 +22,7 @@ Nothing is committed. `main` keeps `version: 0.0.0` and the `dev` image tag, and
    gh release create v1.4.0 --target main --title v1.4.0 --notes ""
    ```
 
-3. Watch the Release workflow. It runs the shared checks, pushes both images, stamps, checks and pushes the chart, stamps, builds and publishes the Client Plugin, then writes the release notes (replacing any notes given to `gh release create`).
+3. Watch the Release workflow. It runs the shared checks, pushes the images, stamps, checks and pushes the chart, stamps, builds and publishes the Client Plugin, then writes the release notes (replacing any notes given to `gh release create`).
 4. Bump the chart version in `k8s-conf`.
 
 A failed release can be retried by re-running the workflow. A re-run skips publishing a Client Plugin version that already exists. Don't reuse a version once its image, chart or Client Plugin has been pushed; cut the next patch instead.
@@ -34,7 +35,7 @@ A failed release can be retried by re-running the workflow. A re-run skips publi
 
 ## One-time: make the packages public
 
-GHCR creates packages as private on first push. After the first release, make them public so `k8s-conf` can pull without credentials: on GitHub, go to your profile → Packages, open `bifrost-with-plugins`, `quota-service` and `charts/bifrost-meridian`, then Package settings → Change visibility → Public. Later artifacts need the same once.
+GHCR creates packages as private on first push. After the first release, make them public so `k8s-conf` can pull without credentials: on GitHub, go to your profile → Packages, open `bifrost-with-plugins`, `quota-service`, `meridian` and `charts/bifrost-meridian`, then Package settings → Change visibility → Public. Later artifacts need the same once.
 
 Making the Client Plugin package public doesn't remove the need for a token: GitHub Packages npm always wants one with `read:packages` (see [client-plugin/README.md](../../client-plugin/README.md#install)).
 
