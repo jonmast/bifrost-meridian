@@ -54,6 +54,9 @@ jobs:
       - name: Test Meridian retention sweep
         run: node --test charts/bifrost-meridian/files/meridian-retention.test.mjs
 
+      - name: Test Meridian patch
+        run: node --test meridian/patch-subagent-cache-ttl.test.mjs
+
       - uses: docker/setup-buildx-action@v3
 
       - name: Build Gateway image
@@ -71,9 +74,25 @@ jobs:
       - name: Smoke test Plugins
         run: scripts/smoke-test.sh bifrost-meridian:ci
 
+      # Fails if the patch anchor is gone, e.g. on a Renovate Meridian bump.
+      - name: Build Meridian image
+        uses: docker/build-push-action@v6
+        with:
+          context: meridian
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ghcr.io/jonmast/meridian:ci
+          cache-from: type=gha,scope=meridian
+          cache-to: type=gha,mode=max,scope=meridian
+
+      - name: Smoke test Meridian
+        run: scripts/smoke-test-meridian.sh ghcr.io/jonmast/meridian:ci
+
       - name: Check umbrella chart
         env:
           QUOTA_IMAGE: ghcr.io/jonmast/quota-service:ci
+          MERIDIAN_IMAGE: ghcr.io/jonmast/meridian:ci
         run: |
           set -eu
           curl -fsSL https://get.helm.sh/helm-v3.18.4-linux-amd64.tar.gz | tar -xz -C /tmp linux-amd64/helm

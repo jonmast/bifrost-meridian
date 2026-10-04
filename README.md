@@ -10,6 +10,7 @@ Gateway image: Bifrost (the `bifrost/` submodule, pinned at a stable `transports
 - `go.work`: joins `bifrost/transports` and `plugins`.
 - `charts/bifrost-meridian/`: the umbrella chart. See its README for values and required Secrets.
 - `quota-service/`: the Quota Service, a separate Go module deliberately outside `go.work`, with its own `Dockerfile` (`ghcr.io/jonmast/quota-service`). See `quota-service/README.md`.
+- `meridian/`: the Meridian image (`ghcr.io/jonmast/meridian`): upstream's pinned image plus `patch-subagent-cache-ttl.mjs`, which gives subagent requests a 5m prompt cache TTL (ADR 0003). When a Meridian bump moves the patched line, the image build fails; update the anchor in the script.
 - `Dockerfile`: Bifrost's transports Dockerfile, linked dynamically so it can load Plugins.
 - `client-plugin/`: the OpenCode Client Plugin (TS/Bun). See `client-plugin/README.md` to install and configure it.
 
@@ -30,6 +31,9 @@ scripts/check-chart.sh bifrost-meridian:dev charts/bifrost-meridian/ci/plugins-v
 (cd client-plugin && bun install --frozen-lockfile && bun run typecheck && bun test ./src)
 (cd quota-service && GOWORK=off go test ./...)   # needs Docker for a Postgres testcontainer
 docker build -t quota-service:dev quota-service
+node --test meridian/patch-subagent-cache-ttl.test.mjs
+docker build -t meridian:dev meridian
+scripts/smoke-test-meridian.sh meridian:dev   # fake Claude CLI; checks each request's CLI env
 helm dependency build charts/bifrost-meridian
 (cd e2e && go test -tags e2e ./...)
 ```
@@ -51,7 +55,7 @@ To add a test, call `e2e.Start` with the stub Upstreams it needs and any test-on
 
 ## Releasing
 
-Push a `vX.Y.Z` tag. `.github/workflows/release.yml` publishes the Gateway image and chart at exactly that version. See `docs/runbooks/release.md`.
+Push a `vX.Y.Z` tag. `.github/workflows/release.yml` publishes the Gateway, Quota Service and Meridian images, the chart and the Client Plugin at exactly that version. See `docs/runbooks/release.md`.
 
 ## Bumping Bifrost
 

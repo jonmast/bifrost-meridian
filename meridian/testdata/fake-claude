@@ -1,0 +1,16 @@
+#!/bin/sh
+# Stand-in for the Claude Code CLI in scripts/smoke-test-meridian.sh: answers
+# Meridian's auth probe, and for a query records the env Meridian gave it in
+# $FAKE_CLAUDE_OUT (set on the container), then fails the query.
+case "$1" in
+--version | -v)
+	echo "2.1.280 (Claude Code)"
+	exit 0
+	;;
+auth)
+	echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}'
+	exit 0
+	;;
+esac
+env >"${FAKE_CLAUDE_OUT:?}/env-$$"
+exit 1

@@ -1,0 +1,92 @@
+// node --test meridian/patch-subagent-cache-ttl.test.mjs
+import assert from "node:assert/strict"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { test } from "node:test"
+import { patchDist, patchSource } from "./patch-subagent-cache-ttl.mjs"
+
+// The lines around the anchor in Meridian 1.77.1's bundled dist/cli-*.js.
+const BUNDLE = `
+        const isSubagentRequest = declaredAgentMode === "subagent" || requestSource?.startsWith("subagent-") === true;
+        const agentMode = isSubagentRequest ? "subagent" : declaredAgentMode;
+        const requestedModel = typeof body.model === "string" ? body.model : "sonnet";
+        const envOverrides = explicitModelPin(requestedModel);
+        const extractedClientWorkingDirectory = adapter.extractClientWorkingDirectory?.(body);
+`
+
+function explicitModelPin(requestedModel) {
+  return requestedModel.startsWith("claude-") ? { ANTHROPIC_DEFAULT_SONNET_MODEL: requestedModel } : undefined
+}
+
+// Evaluates the patched envOverrides line for one request.
+function envOverridesFor(source, isSubagentRequest, requestedModel) {
+  const line = source.split("\n").find((l) => l.includes("const envOverrides ="))
+  return new Function("isSubagentRequest", "requestedModel", "explicitModelPin", `${line}\nreturn envOverrides`)(
+    isSubagentRequest, requestedModel, explicitModelPin,
+  )
+}
+
+function dist(t, files) {
+  const dir = mkdtempSync(join(tmpdir(), "meridian-dist-"))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text)
+  return dir
+}
+
+test("subagent requests get a 5m prompt cache TTL", () => {
+  const patched = patchSource(BUNDLE)
+  assert.deepEqual(envOverridesFor(patched, true, "sonnet"), { CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" })
+})
+
+test("subagent requests keep an explicit model pin", () => {
+  const patched = patchSource(BUNDLE)
+  assert.deepEqual(envOverridesFor(patched, true, "claude-sonnet-4-5"), {
+    ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-4-5",
+    CLAUDE_CODE_PROMPT_CACHE_TTL: "5m",
+  })
+})
+
+test("main-thread requests are unchanged", () => {
+  const patched = patchSource(BUNDLE)
+  assert.equal(envOverridesFor(patched, false, "sonnet"), undefined)
+  assert.deepEqual(envOverridesFor(patched, false, "claude-sonnet-4-5"), { ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-4-5" })
+})
+
+test("returns null when the anchor is absent", () => {
+  assert.equal(patchSource("const unrelated = 1;\n"), null)
+})
+
+test("refuses a source with the anchor more than once", () => {
+  assert.throws(() => patchSource(BUNDLE + BUNDLE), /2 times/)
+})
+
+test("refuses a source where isSubagentRequest isn't declared before the anchor", () => {
+  const moved = BUNDLE.replace(/^.*const isSubagentRequest = .*\n/m, "")
+  assert.throws(() => patchSource(moved), /isSubagentRequest/)
+})
+
+test("patches the one bundle that has the anchor and leaves the rest alone", (t) => {
+  const other = "export const x = 1;\n"
+  const dir = dist(t, { "cli-aaaa.js": other, "cli-bbbb.js": BUNDLE, "notes.txt": BUNDLE })
+
+  assert.equal(patchDist(dir), join(dir, "cli-bbbb.js"))
+  assert.equal(readFileSync(join(dir, "cli-aaaa.js"), "utf8"), other)
+  assert.equal(readFileSync(join(dir, "cli-bbbb.js"), "utf8"), patchSource(BUNDLE))
+  assert.equal(readFileSync(join(dir, "notes.txt"), "utf8"), BUNDLE)
+})
+
+test("fails when no bundle has the anchor", (t) => {
+  const dir = dist(t, { "cli-aaaa.js": "export const x = 1;\n" })
+  assert.throws(() => patchDist(dir), /anchor not found/)
+})
+
+test("fails when more than one bundle has the anchor", (t) => {
+  const dir = dist(t, { "cli-aaaa.js": BUNDLE, "cli-bbbb.js": BUNDLE })
+  assert.throws(() => patchDist(dir), /2 bundles/)
+})
+
+test("fails on an already-patched dist", (t) => {
+  const dir = dist(t, { "cli-bbbb.js": patchSource(BUNDLE) })
+  assert.throws(() => patchDist(dir), /anchor not found/)
+})
