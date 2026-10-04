@@ -23,8 +23,9 @@ jobs:
           echo "Bifrost submodule at transports/v$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      # Test steps run scripts/check.sh parts, so local runs match CI.
       - name: Test Bifrost bump tag selection
-        run: scripts/latest-bifrost-tag.test.sh
+        run: scripts/check.sh bifrost-tags
 
       - uses: actions/setup-go@v5
         with:
@@ -33,29 +34,18 @@ jobs:
             plugins/go.sum
             bifrost/transports/go.sum
 
-      - name: Test Plugins module
-        working-directory: plugins
-        run: go test ./...
-
-      - name: Dependency drift check
-        run: scripts/check-drift.sh
+      - name: Test Plugins module and check dependency drift
+        run: scripts/check.sh plugins
 
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.13
 
       - name: Test Client Plugin
-        working-directory: client-plugin
-        run: |
-          bun install --frozen-lockfile
-          bun run typecheck
-          bun test ./src
+        run: scripts/check.sh client-plugin
 
-      - name: Test Meridian retention sweep
-        run: node --test charts/bifrost-meridian/files/meridian-retention.test.mjs
-
-      - name: Test Meridian patch
-        run: node --test meridian/patch-subagent-cache-ttl.test.mjs
+      - name: Test Meridian retention sweep and patch
+        run: scripts/check.sh node
 
       - uses: docker/setup-buildx-action@v3
 
@@ -101,14 +91,8 @@ jobs:
           yq --version | grep -q mikefarah || { echo "check-chart.sh needs mikefarah yq v4"; exit 1; }
           scripts/check-chart.sh bifrost-meridian:ci charts/bifrost-meridian/ci/plugins-values.yaml
 
-      # The Quota Service is its own module, outside go.work.
       - name: Test Quota Service
-        working-directory: quota-service
-        env:
-          GOWORK: "off"
-        run: |
-          go vet ./...
-          go test ./...
+        run: scripts/check.sh quota
 
       - name: Build Quota Service image
         uses: docker/build-push-action@v6
@@ -121,10 +105,8 @@ jobs:
           cache-to: type=gha,mode=max,scope=quota-service
 
       - name: E2E tests
-        working-directory: e2e
         env:
           E2E_IMAGE: bifrost-meridian:ci
         run: |
           export PATH="/tmp/linux-amd64:$PATH"  # helm from the chart check step
-          helm dependency build ../charts/bifrost-meridian
-          go test -tags e2e -count=1 -v ./...
+          scripts/check.sh e2e

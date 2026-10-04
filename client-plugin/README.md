@@ -93,4 +93,4 @@ bun run typecheck
 bun test ./src
 ```
 
-The tests start the Client Plugin against a stub Gateway and a stub models.dev over HTTP, and send real SDK requests built from the providers it registers.
+The tests start the Client Plugin against a stub Gateway and a stub models.dev over HTTP, and send real SDK requests built from the providers it registers. `scripts/check.sh client-plugin`, from the repo root, runs the same steps CI does (with a frozen lockfile).

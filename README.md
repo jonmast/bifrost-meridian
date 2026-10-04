@@ -20,23 +20,32 @@ Create `plugins/<name>/main.go` (a `main` package; `GetName()` must return `<nam
 
 ## Checks
 
-These run in CI via `.github/workflows/shared-checks.yml`:
+`scripts/check.sh` (or `make check`) runs the checks. CI (`.github/workflows/shared-checks.yml`) runs its test steps through the same script.
 
 ```sh
-(cd plugins && go test ./...)
-scripts/check-drift.sh      # the workspace must not change any version transports resolves on its own
-docker build --build-arg BIFROST_VERSION=2.2.3 -t bifrost-meridian:dev .
-scripts/smoke-test.sh bifrost-meridian:dev
-scripts/check-chart.sh bifrost-meridian:dev charts/bifrost-meridian/ci/plugins-values.yaml
-(cd client-plugin && bun install --frozen-lockfile && bun run typecheck && bun test ./src)
-(cd quota-service && GOWORK=off go test ./...)   # needs Docker for a Postgres testcontainer
-docker build -t quota-service:dev quota-service
-node --test meridian/patch-subagent-cache-ttl.test.mjs
-docker build -t meridian:dev meridian
-scripts/smoke-test-meridian.sh meridian:dev   # fake Claude CLI; checks each request's CLI env
-helm dependency build charts/bifrost-meridian
-(cd e2e && go test -tags e2e ./...)
+git submodule update --init       # once: the Plugins checks and the Gateway image need bifrost/
+scripts/check.sh                  # fast parts: bifrost-tags plugins client-plugin node quota
+scripts/check.sh quota            # one part
+scripts/check.sh images e2e       # build the :dev images, smoke test them, check the chart, run e2e
+scripts/check.sh all              # every part
+scripts/check.sh --help           # what each part runs
 ```
+
+| Part | Runs | Needs |
+| --- | --- | --- |
+| `bifrost-tags` | `scripts/latest-bifrost-tag.test.sh` | sh |
+| `plugins` | `go test ./...` in `plugins/`, then `scripts/check-drift.sh` | go, the submodule |
+| `client-plugin` | `bun install --frozen-lockfile`, typecheck, `bun test ./src` | bun |
+| `node` | the Meridian retention sweep and patch tests (`node --test`) | node |
+| `quota` | `GOWORK=off go vet` and `go test` in `quota-service/` | go, Docker |
+| `images` | builds `bifrost-meridian:dev`, `ghcr.io/jonmast/meridian:dev` and `ghcr.io/jonmast/quota-service:dev`; `scripts/smoke-test.sh`, `scripts/smoke-test-meridian.sh`, `scripts/check-chart.sh` | Docker, helm, kubeconform, mikefarah yq v4, the submodule, network (`bifrost-version.sh` asks GitHub for the tag) |
+| `e2e` | `helm dependency build`, then `go test -tags e2e` in `e2e/` against `$E2E_IMAGE` | go, Docker, helm |
+
+**Tools.** `flake.nix` has a dev shell with every tool but Docker. If a tool is missing from PATH and `nix` is installed, `scripts/check.sh` re-runs itself in that shell, or you can enter it yourself with `nix develop`. Go comes from the toolchain each `go.mod` names (`GOTOOLCHAIN=auto`). The flake ships Helm 4, while CI pins Helm 3.18. CI pins Bun 1.3.13, and the flake has a newer 1.x.
+
+**Docker or Podman.** Docker or Podman comes from the host. With rootless Podman and no `DOCKER_HOST` set, the script points `DOCKER_HOST` at `$XDG_RUNTIME_DIR/podman/podman.sock` and sets `TESTCONTAINERS_RYUK_DISABLED=true`. If you run tests without the script, set both yourself.
+
+**Go workspace.** `go.work` includes `bifrost/transports`, so Go commands in the workspace fail until the submodule is checked out. The Quota Service and `e2e/` are outside the workspace: run them with `GOWORK=off`, or with `e2e/`'s own `go.work`, which the script does.
 
 If the drift check fails, pin the Plugins module's dependencies to the versions in `bifrost/transports/go.mod`.
 
@@ -49,7 +58,7 @@ If the drift check fails, pin the Plugins module's dependencies to the versions 
 - The Gateway's `HTTP(S)_PROXY` points at an egress guard that refuses every request, with harness containers and stubs exempt. A test fails if the guard saw any request.
 
 - `E2E_IMAGE` picks the image (default `bifrost-meridian:dev`), `E2E_CHART` the chart directory (default `../charts/bifrost-meridian`, relative to `e2e/`).
-- Needs Docker or Podman. For rootless Podman: `DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock TESTCONTAINERS_RYUK_DISABLED=true`.
+- Run it with `scripts/check.sh e2e`, after `scripts/check.sh images` has built the image. Needs Docker or Podman (see Checks for rootless Podman).
 
 To add a test, call `e2e.Start` with the stub Upstreams it needs and any test-only values templates. Templates reach a stub with `{{ upstream "<name>" }}`. Assert on `Upstream(name).Requests()`, and use `CreateVirtualKey` plus `NewRequest`/`Do` for authenticated requests.
 

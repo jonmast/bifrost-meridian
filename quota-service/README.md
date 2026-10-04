@@ -45,4 +45,9 @@ Each Upstream is polled at startup, then every its own interval (above). A poll 
 
 ## Tests
 
-`go test ./...` runs the service in-process against a Postgres testcontainer and stub Meridian and opencode.ai servers, driving only HTTP. With Podman: `DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock TESTCONTAINERS_RYUK_DISABLED=true`.
+`scripts/check.sh quota` (from the repo root) runs `go vet` and `go test ./...` with `GOWORK=off`. The tests run the service in-process against a Postgres testcontainer and stub Meridian and opencode.ai servers, driving only HTTP. The script finds a rootless Podman socket on its own. To run a single test by hand, from this directory:
+
+```sh
+GOWORK=off go test ./internal/quota/ -run TestFable -count=1
+# with rootless Podman, also: DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock TESTCONTAINERS_RYUK_DISABLED=true
+```
