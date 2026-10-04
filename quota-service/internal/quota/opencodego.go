@@ -29,7 +29,8 @@ type openCodeGoUsage struct {
 }
 
 // fetch polls opencode.ai GET /zen/go/v1/usage and returns one sample per
-// window, with utilization as a percentage.
+// window that has a utilization, as a percentage, naming the rest in a
+// *missingWindowsError.
 func (c *openCodeGoClient) fetch(ctx context.Context, now time.Time) ([]Sample, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.baseURL, "/")+"/zen/go/v1/usage", nil)
 	if err != nil {
@@ -53,10 +54,12 @@ func (c *openCodeGoClient) fetch(ctx context.Context, now time.Time) ([]Sample, 
 	}
 
 	samples := make([]Sample, 0, len(openCodeGoWindows))
+	var missing []string
 	for _, window := range openCodeGoWindows {
 		w, ok := u.Usage[window]
 		if !ok || w.Percent == nil {
-			return nil, fmt.Errorf("opencode-go: response lacks %s utilization", window)
+			missing = append(missing, window)
+			continue
 		}
 		samples = append(samples, Sample{
 			Upstream:    UpstreamOpenCodeGo,
@@ -66,5 +69,5 @@ func (c *openCodeGoClient) fetch(ctx context.Context, now time.Time) ([]Sample, 
 			ResetsAt:    w.ResetsAt,
 		})
 	}
-	return samples, nil
+	return samples, missingWindows("opencode-go", missing)
 }

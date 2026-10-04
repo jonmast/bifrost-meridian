@@ -3,10 +3,10 @@ package quota
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -14,10 +14,10 @@ import (
 // UpstreamClaude is the Upstream whose Quota is read from Meridian.
 const UpstreamClaude = "claude"
 
-// meridianWindows maps Meridian bucket types to our window names.
-var meridianWindows = map[string]string{
-	"five_hour": "5h",
-	"seven_day": "7d",
+// meridianWindows maps Meridian bucket types to our window names, in order.
+var meridianWindows = []struct{ bucket, window string }{
+	{"five_hour", "5h"},
+	{"seven_day", "7d"},
 }
 
 type meridianClient struct {
@@ -27,15 +27,18 @@ type meridianClient struct {
 }
 
 type meridianQuota struct {
-	Buckets []struct {
-		Type        string   `json:"type"`
-		Utilization *float64 `json:"utilization"` // 0..1 fraction
-		ResetsAt    *int64   `json:"resetsAt"`    // epoch ms
-	} `json:"buckets"`
+	Buckets []meridianBucket `json:"buckets"`
+}
+
+type meridianBucket struct {
+	Type        string   `json:"type"`
+	Utilization *float64 `json:"utilization"` // 0..1 fraction
+	ResetsAt    *int64   `json:"resetsAt"`    // epoch ms
 }
 
 // fetch polls Meridian GET /v1/usage/quota and returns one sample per known
-// window, with utilization as a percentage.
+// window that has a utilization, as a percentage, naming the rest in a
+// *missingWindowsError.
 func (m *meridianClient) fetch(ctx context.Context, now time.Time) ([]Sample, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(m.baseURL, "/")+"/v1/usage/quota", nil)
 	if err != nil {
@@ -59,20 +62,20 @@ func (m *meridianClient) fetch(ctx context.Context, now time.Time) ([]Sample, er
 	}
 
 	var samples []Sample
-	for _, b := range q.Buckets {
-		window, ok := meridianWindows[b.Type]
-		if !ok || b.Utilization == nil {
+	var missing []string
+	for _, mw := range meridianWindows {
+		i := slices.IndexFunc(q.Buckets, func(b meridianBucket) bool { return b.Type == mw.bucket && b.Utilization != nil })
+		if i < 0 {
+			missing = append(missing, mw.window)
 			continue
 		}
-		smp := Sample{Upstream: UpstreamClaude, Window: window, ObservedAt: now, Utilization: *b.Utilization * 100}
+		b := q.Buckets[i]
+		smp := Sample{Upstream: UpstreamClaude, Window: mw.window, ObservedAt: now, Utilization: *b.Utilization * 100}
 		if b.ResetsAt != nil {
 			t := time.UnixMilli(*b.ResetsAt)
 			smp.ResetsAt = &t
 		}
 		samples = append(samples, smp)
 	}
-	if len(samples) != len(meridianWindows) {
-		return nil, errors.New("meridian: response lacks 5h and 7d utilization")
-	}
-	return samples, nil
+	return samples, missingWindows("meridian", missing)
 }

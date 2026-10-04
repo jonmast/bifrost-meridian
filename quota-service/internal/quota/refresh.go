@@ -13,7 +13,7 @@ type refreshResponse struct {
 
 // handleRefresh serves POST /v1/quota/refresh[?upstream=]: it polls the
 // named Upstream (or all of them) now and returns the GET /v1/quota body.
-// fresh is true only if every targeted Upstream was just polled successfully.
+// fresh is true only if every targeted Upstream was just polled completely.
 func (s *Service) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	targets := s.upstreams
 	if name := r.URL.Query().Get("upstream"); name != "" {
@@ -53,7 +53,7 @@ func (s *Service) handleRefresh(w http.ResponseWriter, r *http.Request) {
 
 // refresh polls u now, bypassing backoff, unless a poll is already in flight
 // (joined) or u was polled within refreshMinGap (skipped). It reports whether
-// a poll succeeded on this call's behalf.
+// a complete poll ran on this call's behalf.
 func (s *Service) refresh(ctx context.Context, u *upstream) bool {
 	err := s.poll(ctx, u, false, func() bool {
 		return !u.lastPollAt.IsZero() && s.now().Sub(u.lastPollAt) < refreshMinGap
