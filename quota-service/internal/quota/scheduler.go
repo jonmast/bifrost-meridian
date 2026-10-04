@@ -3,6 +3,8 @@ package quota
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 )
 
@@ -16,8 +18,34 @@ const (
 // errSkipped is returned by poll when its skip check declines to poll.
 var errSkipped = errors.New("poll skipped")
 
-// fetchFunc polls one Upstream and returns one sample per window.
+// fetchFunc polls one Upstream and returns one sample per window. If some
+// windows lack a utilization it returns the samples it has together with a
+// *missingWindowsError: with at least one sample the poll is degraded, with
+// none it failed.
 type fetchFunc func(ctx context.Context, now time.Time) ([]Sample, error)
+
+// missingWindowsError names the windows a poll returned no utilization for.
+type missingWindowsError struct {
+	source  string
+	windows []string
+}
+
+func (e *missingWindowsError) Error() string {
+	names := strings.Join(e.windows, " and ")
+	if n := len(e.windows); n > 2 {
+		names = strings.Join(e.windows[:n-1], ", ") + " and " + e.windows[n-1]
+	}
+	return fmt.Sprintf("%s: response lacks %s utilization", e.source, names)
+}
+
+// missingWindows returns a *missingWindowsError naming windows, or nil if
+// there are none.
+func missingWindows(source string, windows []string) error {
+	if len(windows) == 0 {
+		return nil
+	}
+	return &missingWindowsError{source: source, windows: windows}
+}
 
 // upstream is one polled Upstream and its schedule. Fields other than name,
 // fetch and reschedule are guarded by Service.mu.
@@ -90,8 +118,12 @@ func (s *Service) poll(ctx context.Context, u *upstream, scheduled bool, skip fu
 
 func (s *Service) runPoll(ctx context.Context, u *upstream, c *pollCall, started time.Time, scheduled bool) {
 	samples, err := u.fetch(ctx, started)
-	if err == nil {
-		err = s.store.insert(ctx, samples)
+	var missing *missingWindowsError
+	degraded := errors.As(err, &missing) && len(samples) > 0
+	if err == nil || degraded {
+		if ierr := s.store.insert(ctx, samples); ierr != nil {
+			err, degraded = ierr, false
+		}
 	}
 
 	s.mu.Lock()
@@ -99,7 +131,7 @@ func (s *Service) runPoll(ctx context.Context, u *upstream, c *pollCall, started
 	c.err = err
 	u.inflight = nil
 	close(c.done)
-	if err != nil {
+	if err != nil && !degraded {
 		if ctx.Err() != nil {
 			return
 		}
@@ -112,8 +144,13 @@ func (s *Service) runPoll(ctx context.Context, u *upstream, c *pollCall, started
 	} else {
 		u.failures = 0
 		u.nextDue = started.Add(s.cfg.interval(u.name))
-		s.log.Info("quota polled", "upstream", u.name, "windows", len(samples))
-		delete(s.lastError, u.name)
+		if degraded {
+			s.log.Warn("quota poll degraded", "upstream", u.name, "windows", len(samples), "error", err)
+			s.lastError[u.name] = err.Error()
+		} else {
+			s.log.Info("quota polled", "upstream", u.name, "windows", len(samples))
+			delete(s.lastError, u.name)
+		}
 	}
 	if !scheduled {
 		// Wake the scheduler so it waits for the new nextDue.

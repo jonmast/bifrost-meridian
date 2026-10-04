@@ -19,8 +19,9 @@ import (
 )
 
 // countingMeridian is an Upstream stub that counts hits and can be switched
-// between failing and returning a given utilization (0..1). By default it
-// speaks Meridian's 5h/7d format; goFormat switches to opencode.ai's.
+// between failing, returning a given utilization (0..1), and returning a raw
+// body. By default it speaks Meridian's 5h/7d format; goFormat switches to
+// opencode.ai's.
 type countingMeridian struct {
 	hits     atomic.Int64
 	delay    time.Duration
@@ -28,22 +29,34 @@ type countingMeridian struct {
 	mu       sync.Mutex
 	failing  bool
 	util     float64
+	body     string
 }
 
 func (m *countingMeridian) set(failing bool, util float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.failing, m.util = failing, util
+	m.failing, m.util, m.body = failing, util, ""
+}
+
+// setBody makes the stub answer 200 with body verbatim.
+func (m *countingMeridian) setBody(body string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.failing, m.body = false, body
 }
 
 func (m *countingMeridian) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m.hits.Add(1)
 	time.Sleep(m.delay)
 	m.mu.Lock()
-	failing, util := m.failing, m.util
+	failing, util, body := m.failing, m.util, m.body
 	m.mu.Unlock()
 	if failing {
 		http.Error(w, "down", http.StatusBadGateway)
+		return
+	}
+	if body != "" {
+		fmt.Fprint(w, body)
 		return
 	}
 	if m.goFormat {
