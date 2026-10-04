@@ -1,6 +1,6 @@
 # Quota Service
 
-Polls Claude **Quota** from Meridian (`GET /v1/usage/quota`, windows `5h`, `7d`) and OpenCode Go **Quota** from opencode.ai (`GET /zen/go/v1/usage`, windows `rolling`, `weekly`, `monthly`), stores one sample per window in Postgres, and serves it. Each Upstream polls on its own schedule and fails independently. A separate Go module, outside the Plugin `go.work`; run Go commands here with `GOWORK=off`.
+Polls Claude **Quota** from Meridian (`GET /v1/usage/quota`, windows `5h`, `7d`, and the optional per-model `7d_fable`) and OpenCode Go **Quota** from opencode.ai (`GET /zen/go/v1/usage`, windows `rolling`, `weekly`, `monthly`), stores one sample per window in Postgres, and serves it. Each Upstream polls on its own schedule and fails independently. A separate Go module, outside the Plugin `go.work`; run Go commands here with `GOWORK=off`.
 
 ```sh
 quota-service serve
@@ -24,7 +24,7 @@ quota-service import-cpa --sqlite <file> --dsn <postgres>   # one-shot CPA seed;
 
 ## Polling
 
-Each Upstream is polled at startup, then every its own interval (above). A poll is *complete* when every one of the Upstream's windows has a utilization, *degraded* when some do and some don't (a window whose utilization is `null` counts as missing, even with a reset time), and *failed* when none do or the request fails. A complete poll stores every window and clears `last_error`; a degraded one stores the windows it has and sets `last_error` to name the missing ones; a failed one stores nothing and sets `last_error`. After a failed scheduled poll the next one waits twice as long per consecutive failure (capped at 30 min); a complete or degraded poll restores the interval. Samples older than 35 days are pruned at startup and then daily.
+Each Upstream is polled at startup, then every its own interval (above). A poll is *complete* when every one of the Upstream's windows has a utilization, *degraded* when some do and some don't (a window whose utilization is `null` counts as missing, even with a reset time), and *failed* when none do or the request fails. Claude's `7d_fable` is optional: Meridian only returns per-model buckets for some plans and models, so its absence (or a `null` utilization) is never missing and never named in `last_error`, and only `5h` and `7d` decide whether a poll is complete, degraded or failed. A poll with `7d_fable` but neither `5h` nor `7d` fails and stores nothing, `7d_fable` included. Other per-model buckets (e.g. `seven_day_opus`) are ignored. A complete poll stores every window and clears `last_error`; a degraded one stores the windows it has and sets `last_error` to name the missing ones; a failed one stores nothing and sets `last_error`. After a failed scheduled poll the next one waits twice as long per consecutive failure (capped at 30 min); a complete or degraded poll restores the interval. Samples older than 35 days are pruned at startup and then daily.
 
 ## API
 

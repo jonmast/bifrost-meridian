@@ -44,10 +44,11 @@ const (
 // windowSpan returns the cycle start for a window given its reset instant.
 // Windows absent from the map (e.g. Go's sliding `rolling`) are not projected.
 var windowSpan = map[string]func(reset time.Time) time.Time{
-	"5h":      func(r time.Time) time.Time { return r.Add(-5 * time.Hour) },
-	"7d":      func(r time.Time) time.Time { return r.Add(-7 * 24 * time.Hour) },
-	"weekly":  func(r time.Time) time.Time { return r.Add(-7 * 24 * time.Hour) },
-	"monthly": func(r time.Time) time.Time { return r.AddDate(0, -1, 0) },
+	"5h":       func(r time.Time) time.Time { return r.Add(-5 * time.Hour) },
+	"7d":       func(r time.Time) time.Time { return r.Add(-7 * 24 * time.Hour) },
+	"7d_fable": func(r time.Time) time.Time { return r.Add(-7 * 24 * time.Hour) },
+	"weekly":   func(r time.Time) time.Time { return r.Add(-7 * 24 * time.Hour) },
+	"monthly":  func(r time.Time) time.Time { return r.AddDate(0, -1, 0) },
 }
 
 // uniformRates is the flat shape backing the uniform basis: it collapses the

@@ -28,7 +28,7 @@ Code loaded into a client (OpenCode), not the Gateway. Distinct from a **Plugin*
 _Avoid_: calling it a "Plugin" unqualified
 
 **Quota**:
-An Upstream's own usage allowance for our subscription (e.g. Claude 5h/7d windows, OpenCode Go rolling/weekly/monthly), set by the vendor. Not the Gateway's self-imposed budgets or rate limits.
+An Upstream's own usage allowance for our subscription (e.g. Claude 5h/7d windows plus per-model weekly windows like 7d Fable, OpenCode Go rolling/weekly/monthly), set by the vendor. Not the Gateway's self-imposed budgets or rate limits.
 _Avoid_: budget, rate limit (those are Gateway governance)
 
 **Quota Service**:

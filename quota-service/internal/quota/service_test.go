@@ -193,7 +193,11 @@ func (h *harness) eventually(t *testing.T, cond func(upstream) bool) upstream {
 	}
 }
 
-func hasWindows(u upstream) bool { return len(u.Windows) == 2 }
+func hasWindows(u upstream) bool {
+	_, has5h := u.Windows["5h"]
+	_, has7d := u.Windows["7d"]
+	return has5h && has7d
+}
 
 func TestServesPolledQuota(t *testing.T) {
 	reset5h := time.Date(2026, 9, 1, 15, 0, 0, 0, time.UTC)

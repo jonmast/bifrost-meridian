@@ -103,7 +103,7 @@ func TestProjectionOmittedForSlidingAndResetlessWindows(t *testing.T) {
 	if p := computeWindowProjection("5h", 40, nil, nil, now, time.UTC); p != nil {
 		t.Fatalf("5h without reset projection = %#v, want nil", p)
 	}
-	for _, id := range []string{"5h", "7d", "weekly", "monthly"} {
+	for _, id := range []string{"5h", "7d", "7d_fable", "weekly", "monthly"} {
 		if p := computeWindowProjection(id, 40, &reset, nil, now, time.UTC); p == nil {
 			t.Fatalf("%s projection missing", id)
 		}
