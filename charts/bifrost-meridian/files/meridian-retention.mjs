@@ -12,9 +12,10 @@
 import { createHash, randomUUID } from "node:crypto"
 import {
   closeSync, fsyncSync, linkSync, openSync, readFileSync, readdirSync,
-  renameSync, rmdirSync, statSync, unlinkSync, writeFileSync,
+  realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 
 const DAY_MS = 24 * 60 * 60 * 1000
 const STORE_META_KEY = "\u0000meridian-session-store"
@@ -180,4 +181,7 @@ function main() {
   if (process.argv.includes("--loop")) setInterval(run, intervalMs)
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) main()
+// A ConfigMap mounts the script as a symlink. Node gives import.meta.url the
+// real path (unless --preserve-symlinks-main) but leaves argv[1] as the
+// symlink, so compare real paths.
+if (process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) main()

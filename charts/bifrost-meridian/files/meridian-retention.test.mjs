@@ -1,9 +1,11 @@
 // node --test charts/bifrost-meridian/files/
 import assert from "node:assert/strict"
-import { mkdirSync, mkdtempSync, readFileSync, existsSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { execFileSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, readFileSync, existsSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
+import { fileURLToPath } from "node:url"
 import { releaseOwnStaleLock, sweep } from "./meridian-retention.mjs"
 
 const DAY = 24 * 60 * 60 * 1000
@@ -98,4 +100,16 @@ test("releases only its own leftover lock at startup", (t) => {
   writeFileSync(lock, JSON.stringify({ owner: "bifrost-meridian-retention-sweep" }))
   releaseOwnStaleLock(dir)
   assert.ok(!existsSync(lock))
+})
+
+test("sweeps when run through a symlink, as from a ConfigMap mount", (t) => {
+  const h = home(t)
+  const script = join(h, "meridian-retention.mjs")
+  symlinkSync(fileURLToPath(new URL("./meridian-retention.mjs", import.meta.url)), script)
+
+  // --preserve-symlinks-main is the k8s-conf workaround; it must keep working.
+  for (const flags of [[], ["--preserve-symlinks-main"]]) {
+    const out = execFileSync(process.execPath, [...flags, script], { env: { ...process.env, HOME: h }, encoding: "utf8" })
+    assert.match(out, /\[retention\] removed/, `node ${flags.join(" ")}`)
+  }
 })
