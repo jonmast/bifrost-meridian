@@ -11,7 +11,7 @@ Setting the TTL per request is safe because Meridian starts a fresh CLI process 
 - **`CLAUDE_CODE_PROMPT_CACHE_TTL=5m` or `promptCacheTtl` chart-wide:** rejected. Main threads would lose the 1h cache that pays off across breaks.
 - **`CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` / `subagentPromptCacheTtl`:** no effect. They only cover the CLI's own Agent-tool subagents, which passthrough mode never starts.
 - **Rebuilding Meridian from source with the patch applied:** rejected. Upstream's Dockerfile uses unpinned base images and an unfrozen `bun install`, so the build wouldn't reproduce upstream's image or its pinned CLI version.
-- **Upstream PR only, keep the stock image:** we'd wait on upstream with no fix meanwhile. We still want it upstream (see below).
+- **Upstream PR only, keep the stock image:** rejected for now. Upstream `rynfar/meridian` has nothing on a per-request TTL, and we'd have no fix while waiting.
 
 ## Consequences
 
@@ -19,7 +19,7 @@ Setting the TTL per request is safe because Meridian starts a fresh CLI process 
 - The Meridian image is released at the release version like our other images (ADR 0002). The first release that ships it needs the `meridian` GHCR package made public before `k8s-conf` can pull it.
 - `scripts/smoke-test-meridian.sh` checks the env each request's CLI process gets, using a fake CLI. It relies on how Meridian finds its CLI binary, so a Meridian change there can break the smoke test without breaking the patch.
 - The CLI supports only one TTL per request, so subagents can't keep their system prompt at 1h and their messages at 5m.
-- A same-type subagent started 5 to 60 minutes after another now rewrites its prefix at 1.25x rather than reading it at 0.05x. Comparing subagent cache reads and writes by TTL before and after rollout decides whether we keep the patch.
+- A same-type subagent started 5 to 60 minutes after another now rewrites its prefix at 1.25x rather than reading it at 0.05x. After rollout, check the response `usage.cache_creation` split: subagent requests should show `ephemeral_5m_input_tokens` and no 1h writes, main-thread requests still 1h. Then compare subagent cache reads and writes over about a day before and after; that decides whether we keep the patch.
 - Drop the patch and go back to the upstream image if upstream adds a per-request TTL or the comparison shows 5m costs more.
 
 See [Look into patching Meridian so OpenCode subagents use a 5m prompt cache](https://github.com/jonmast/bifrost-meridian/issues/72).

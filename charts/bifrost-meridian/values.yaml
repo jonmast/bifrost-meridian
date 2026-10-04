@@ -208,9 +208,8 @@ meridian:
       strategy: Recreate
       containers:
         app:
-          # Upstream Meridian plus our subagent prompt cache patch (ADR 0003),
-          # built from meridian/. Stamped with the release version and digest
-          # at release time.
+          # Built from meridian/ (ADR 0003). Stamped with the release version
+          # and digest at release time.
           image: &meridianImage
             repository: ghcr.io/jonmast/meridian
             tag: dev
