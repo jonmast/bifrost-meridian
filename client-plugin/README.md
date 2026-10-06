@@ -6,7 +6,7 @@ An OpenCode 2.x Client Plugin for the Gateway. It replaces `@jonmast/opencode-cl
   - `bifrost-claude`: Claude through Meridian, on `<gateway>/anthropic_passthrough/v1`, with unprefixed model IDs (`claude-sonnet-4-6`).
   - `opencode-bifrost-go`: OpenCode Go, on `<gateway>/v1`, with models sent as `opencode-go/<model>`. The ID starts with `opencode` so that OpenCode sends its `x-opencode-*` headers (bifrost#6815).
 - discovers models live from `<gateway>/v1/models`, and fills in names and limits from models.dev.
-- gives Go models reasoning-effort variants (sent as `reasoning_effort`) from models.dev's `reasoning_options`, falling back to a static table in `src/variants.ts` when models.dev is unreachable or doesn't know the model. The Gateway's `/v1/models` carries no reasoning data for `opencode-go/*`, so it isn't a source.
+- gives Go models reasoning-effort variants (sent as `reasoning_effort`) from models.dev's `reasoning_options`, falling back to a static table in `client-shared/src/variants.ts` when models.dev is unreachable or doesn't know the model. The Gateway's `/v1/models` carries no reasoning data for `opencode-go/*`, so it isn't a source.
 - gives Claude models reasoning-effort variants from models.dev's `reasoning_options` too, sent as `output_config.effort`, which Meridian passes to Claude Code as `--effort`. There's no fallback table: models that models.dev lists with budget tokens only, or doesn't know, get no variants.
 - caches the catalog in plugin storage and revalidates it in the background (every 5 minutes). When the Gateway or models.dev is down, OpenCode starts with the cached catalog, and known models keep their metadata and variants.
 - authenticates with a **Virtual Key** held by OpenCode (`opencode auth login`). The Anthropic SDK sends it as `x-api-key` and the OpenAI-compatible SDK as `Authorization: Bearer`. The key is never written to the catalog cache.
@@ -50,8 +50,8 @@ Export `GITHUB_PACKAGES_TOKEN` in the environment OpenCode runs in. Then add the
 To run from a checkout instead, build it and use the package directory (not a file) as `package`:
 
 ```sh
+bun install          # from the repo root: one Bun workspace
 cd client-plugin
-bun install
 bun run build
 ```
 
@@ -88,8 +88,11 @@ The Gateway also works with stock OpenCode providers and hand-written model list
 
 ## Develop
 
+Discovery, the reasoning variants and the Quota Service client live in `client-shared/`, shared with the Pi extension; the build bundles them. Install from the repo root, which holds the Bun workspace and its lockfile:
+
 ```sh
 bun install
+cd client-plugin
 bun run typecheck
 bun test ./src
 ```

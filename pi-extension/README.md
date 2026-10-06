@@ -1,0 +1,78 @@
+# Pi extension
+
+The Client Plugin for [Pi](https://pi.dev) (0.99.x), mirroring the [OpenCode Client Plugin](../client-plugin/README.md). It:
+
+- registers one provider, `bifrost`, with a model per Gateway model:
+  - Claude through Meridian, on `<gateway>/anthropic_passthrough`, with unprefixed model IDs: `bifrost/claude-sonnet-4-6`.
+  - OpenCode Go, on `<gateway>/v1`, with models sent as `opencode-go/<model>`: `bifrost/opencode-go/glm-5.3`.
+
+  One provider means one Virtual Key and one `/login` for both Upstreams.
+- discovers models live from `<gateway>/v1/models`, and fills in names and limits from models.dev. Claude models take how to ask for thinking (adaptive thinking, effort levels) from Pi's own Anthropic catalog when it knows the model. Their prompt-cache lifetimes are left out, so Pi doesn't warm caches through Meridian.
+- maps Go models' reasoning-effort levels (models.dev `reasoning_options`, falling back to the static table in `client-shared/src/variants.ts`) onto Pi's thinking levels. Each level is sent as `reasoning_effort`, and levels a model doesn't offer are unavailable.
+- caches the catalog in `~/.pi/agent/bifrost/catalog.json` and revalidates it when a session starts and then every 5 minutes. When the Gateway or models.dev is down, Pi starts with the cached catalog, and known models keep their metadata and thinking levels. With no cache, loading waits up to 3 seconds for the first discovery.
+- authenticates with a **Virtual Key** stored by Pi (`/login`, in `~/.pi/agent/auth.json`), falling back to `BIFROST_API_KEY`. Pi sends it as `x-api-key` to the Claude route and as `Authorization: Bearer` to the Go route. The key is never written to the catalog cache.
+- gives Claude requests Meridian's `pi` identity. Meridian picks its `pi` adapter only from `x-meridian-agent: pi`. Every request carries it and keys its session with `x-session-affinity: <Pi session ID>`, so Meridian resumes Pi sessions. Two kinds of request also get `x-meridian-source`:
+  - Compaction summaries (requests in the current session with prompt caching off) get `subagent-compaction` and stay in the session, as in the OpenCode Client Plugin.
+  - [pi-subagents](https://github.com/nicobailon/pi-subagents) children get `subagent-pi`, which selects the subagent tier and an independent session. A child is detected two ways. In-process children stream through this provider under their own session ID, so any request for a session other than the one that last started counts as a child. Async children run in a process where pi-subagents sets `PI_SUBAGENT_CHILD=1`. pi-subagents doesn't expose a child's agent name, so every child uses `pi`. Branch summaries, which get a fresh session ID, are detached the same way.
+
+  Go requests get `x-opencode-session` and `x-opencode-client: pi` instead, for opencode.ai's sticky routing.
+- forwards the chosen effort on Claude requests. pi-ai hard-codes the top-level `output_config.effort` to `"high"` for models with mid-conversation effort switching (Opus 5.x, Sonnet 5.5, Fable 5.1) and puts the real level in the last `role: "system"` entry. Meridian 1.77.1 reads the top-level value first, so the level never reaches Claude Code without this fix. The extension moves the chosen level to the top, so Meridian passes it as `--effort` and the `system` entries are kept.
+- adds `/quota`. It calls `POST <quota>/v1/quota/refresh`, then shows `GET /v1/quota` for every Upstream and window, with utilization, reset time, verdict, confidence, projected exhaustion, and the stale, seeded, last-error and not-fresh states. While Pi has a UI, it notifies when a window's verdict changes. Quota calls never run on the request path, and a Quota Service outage is reported as an error.
+
+## Install
+
+Each release `vX.Y.Z` publishes `@jonmast/pi-bifrost@X.Y.Z` to GitHub Packages npm, alongside the OpenCode Client Plugin. Point the `@jonmast` scope at GitHub Packages in `~/.npmrc` with a `read:packages` token, as for the [OpenCode Client Plugin](../client-plugin/README.md#install). Then install the release you deploy:
+
+```sh
+pi install npm:@jonmast/pi-bifrost@1.4.0
+```
+
+To run from a checkout instead, build it and pass the package directory:
+
+```sh
+bun install          # from the repo root: one Bun workspace
+cd pi-extension
+bun run build
+pi -e "$PWD"         # or: pi install "$PWD"
+```
+
+## Store the Virtual Key
+
+Create a Virtual Key for Pi in the Gateway dashboard, then run `/login` in Pi, pick **Bifrost Gateway** and paste the key. Or export `BIFROST_API_KEY` in the environment Pi runs in. A `!command` key in `auth.json` works for requests and for the revalidation in a session. The discovery that runs before the first session needs a literal key or `BIFROST_API_KEY`.
+
+## Options
+
+Options go in `~/.pi/agent/bifrost.json` (`$PI_CODING_AGENT_DIR/bifrost.json`), with the OpenCode Client Plugin's names and defaults:
+
+```json
+{
+  "gatewayURL": "https://bifrost.homelab.jonmast.com",
+  "quotaURL": "https://quota.homelab.jonmast.com"
+}
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `gatewayURL` | `https://bifrost.homelab.jonmast.com` | Gateway base URL |
+| `quotaURL` | `https://quota.homelab.jonmast.com` | Quota Service base URL |
+| `quotaPollMs` | `60000` | How often verdicts are checked for the change notification; `0` turns it off |
+| `quotaTimeoutMs` | `10000` | Timeout for each Quota Service request (`0` means the default) |
+| `modelMetadataURL` | `https://models.dev/api.json` | models.dev-compatible metadata; `false` skips it |
+| `refreshMs` | `300000` | Background revalidation interval; `0` turns polling off |
+| `coldWaitMs` | `3000` | How long loading with no cache waits for the first discovery |
+| `discoveryTimeoutMs` | `10000` | Timeout for each discovery request (`0` means the default) |
+
+Discovery failures are logged to stderr once when they start and once when they recover.
+
+## Develop
+
+Discovery, the Go reasoning variants and the Quota Service client live in `client-shared/`, shared with the OpenCode Client Plugin; the build bundles them, while `@earendil-works/*` come from Pi at runtime. From the repo root:
+
+```sh
+bun install
+cd pi-extension
+bun run typecheck
+bun test ./src
+```
+
+The tests load the extension into a fake Pi host against a stub Gateway, models.dev and Quota Service over HTTP, and send real requests through pi-ai with the provider it registers. `scripts/check.sh pi-extension`, from the repo root, runs the same steps CI does (with a frozen lockfile).

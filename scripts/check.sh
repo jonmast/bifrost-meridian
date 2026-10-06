@@ -5,7 +5,9 @@
 # Usage: scripts/check.sh [part...]
 #   bifrost-tags   tag selection tests for make bump-bifrost
 #   plugins        Plugins module tests and the dependency drift check
-#   client-plugin  Client Plugin typecheck and tests
+#   client-shared  typecheck and tests of the code both Client Plugins bundle
+#   client-plugin  OpenCode Client Plugin typecheck and tests
+#   pi-extension   Pi extension typecheck and tests
 #   node           Meridian retention sweep and patch tests
 #   quota          Quota Service vet and tests (Postgres testcontainer)
 #   images         build the Gateway, Meridian and Quota Service :dev images,
@@ -20,7 +22,7 @@
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-fast="bifrost-tags plugins client-plugin node quota"
+fast="bifrost-tags plugins client-shared client-plugin pi-extension node quota"
 every="$fast images e2e"
 
 case "${1:-}" in
@@ -37,7 +39,7 @@ for part in "$@"; do
 	case "$part" in
 	bifrost-tags) ;;
 	plugins) tools="$tools go git" ;;
-	client-plugin) tools="$tools bun" ;;
+	client-shared | client-plugin | pi-extension) tools="$tools bun" ;;
 	node) tools="$tools node" ;;
 	quota) tools="$tools go docker" ;;
 	images) tools="$tools docker git helm kubeconform yq" ;;
@@ -95,8 +97,10 @@ run_part() {
 		(cd "$root/plugins" && go test ./...)
 		"$root/scripts/check-drift.sh"
 		;;
-	client-plugin)
-		(cd "$root/client-plugin" && bun install --frozen-lockfile && bun run typecheck && bun test ./src)
+	client-shared | client-plugin | pi-extension)
+		# One Bun workspace at the root holds all three packages and the lockfile.
+		(cd "$root" && bun install --frozen-lockfile)
+		(cd "$root/$1" && bun run typecheck && bun test ./src)
 		;;
 	node)
 		node --test "$root/charts/bifrost-meridian/files/meridian-retention.test.mjs"

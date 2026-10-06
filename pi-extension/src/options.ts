@@ -1,0 +1,46 @@
+import { normalizeGatewayURL } from "@jonmast/bifrost-client-shared/catalog"
+
+export const DEFAULT_GATEWAY_URL = "https://bifrost.homelab.jonmast.com"
+export const DEFAULT_QUOTA_URL = "https://quota.homelab.jonmast.com"
+const DEFAULT_METADATA_URL = "https://models.dev/api.json"
+const DEFAULT_DISCOVERY_TIMEOUT_MS = 10_000
+const DEFAULT_REFRESH_MS = 300_000
+/** How long a start with no cached catalog waits for the first discovery. */
+const DEFAULT_COLD_WAIT_MS = 3_000
+const DEFAULT_QUOTA_POLL_MS = 60_000
+const DEFAULT_QUOTA_TIMEOUT_MS = 10_000
+
+/** The OpenCode Client Plugin's options, under the same names and defaults. */
+export type ExtensionOptions = {
+  gatewayURL: string
+  quotaURL: string
+  /** models.dev-compatible metadata URL, or `false` to skip enrichment. */
+  modelMetadataURL: string | false
+  discoveryTimeoutMs: number
+  /** Background revalidation interval; `0` disables polling. */
+  refreshMs: number
+  coldWaitMs: number
+  /** How often verdicts are checked for the change notification; `0` disables it. */
+  quotaPollMs: number
+  quotaTimeoutMs: number
+}
+
+export function readOptions(input?: Record<string, unknown>): ExtensionOptions {
+  const num = (value: unknown, fallback: number) =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback
+  return {
+    gatewayURL: normalizeGatewayURL(stringOption(input?.gatewayURL) ?? DEFAULT_GATEWAY_URL),
+    quotaURL: normalizeGatewayURL(stringOption(input?.quotaURL) ?? DEFAULT_QUOTA_URL),
+    modelMetadataURL:
+      input?.modelMetadataURL === false ? false : (stringOption(input?.modelMetadataURL) ?? DEFAULT_METADATA_URL),
+    discoveryTimeoutMs: num(input?.discoveryTimeoutMs, DEFAULT_DISCOVERY_TIMEOUT_MS) || DEFAULT_DISCOVERY_TIMEOUT_MS,
+    refreshMs: num(input?.refreshMs, DEFAULT_REFRESH_MS),
+    coldWaitMs: num(input?.coldWaitMs, DEFAULT_COLD_WAIT_MS),
+    quotaPollMs: num(input?.quotaPollMs, DEFAULT_QUOTA_POLL_MS),
+    quotaTimeoutMs: num(input?.quotaTimeoutMs, DEFAULT_QUOTA_TIMEOUT_MS) || DEFAULT_QUOTA_TIMEOUT_MS,
+  }
+}
+
+function stringOption(value: unknown) {
+  return typeof value === "string" && value.trim() !== "" ? value : undefined
+}

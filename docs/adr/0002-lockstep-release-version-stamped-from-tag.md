@@ -12,7 +12,7 @@ A release is one git tag `vX.Y.Z`, and every artifact it produces carries that s
 
 - `Chart.yaml` and `values.yaml` on `main` never show the released version, which is deliberate. The tag and the GitHub Release are the record.
 - Any other image this repo later ships (for example the Quota Service) is released at the same `X.Y.Z`.
-- The Client Plugin (`@jonmast/opencode-bifrost` on GitHub Packages npm) is released at the same `X.Y.Z`. Its `package.json` on `main` stays at `0.0.0` and `private: true`; CI stamps both.
+- The Client Plugins (`@jonmast/opencode-bifrost` and the Pi extension `@jonmast/pi-bifrost`, on GitHub Packages npm) are released at the same `X.Y.Z`. Their `package.json` files on `main` stay at `0.0.0` and `private: true`; CI stamps both.
 - Semver meaning: patch for mechanical bumps, minor for new Plugins or behaviour changes, major for breaking changes to the values or contract that `k8s-conf` relies on.
 
 See [Plugin build and release pipeline](https://github.com/jonmast/bifrost-meridian/issues/13).
