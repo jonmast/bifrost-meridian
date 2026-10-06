@@ -8,22 +8,36 @@ Meridian holds two Claude credentials ([ADR 0004](../adr/0004-meridian-setup-tok
    claude setup-token
    ```
 
-   It prints a token starting `sk-ant-oat01-`.
+   It prints a token starting `sk-ant-oat01-`, about 108 characters long. **The token wraps across two lines.** Copy all of it, both lines, and remove the line break and any other whitespace. If you copy only the first line you get about 57 characters, which Anthropic rejects.
 
-2. **Update the SOPS Secret in `k8s-conf` and commit:**
+2. **Check the token before saving it.** Paste the whole token, press Enter, then Ctrl-D. This prints the prefix check and the length, not the token:
 
    ```sh
-   sops <path-to>/meridian-claude-token.sops.yaml   # set stringData.token (or data.token, base64) to the new token
+   TOKEN=$(tr -d '[:space:]')
+   case $TOKEN in sk-ant-oat01-*) echo "prefix ok" ;; *) echo "BAD PREFIX" ;; esac; echo "length ${#TOKEN}"
+   ```
+
+   Go on only if it prints `prefix ok` and a length of 90 or more (expect about 108). A length around 57 means you copied only one line: copy it again.
+
+3. **Update the SOPS Secret in `k8s-conf` and commit.** `sops set` writes the cleaned `$TOKEN` from step 2, so you don't paste the wrapped token again:
+
+   ```sh
+   sops set <path-to>/meridian-claude-token.sops.yaml '["stringData"]["token"]' "\"$TOKEN\""
+   unset TOKEN
    git commit -am "meridian: rotate Claude setup-token" && git push
    ```
 
-3. **Let Flux reconcile** the Secret (or force it with `flux reconcile kustomization <name> --with-source`). Check the new value landed:
+   If you edit the file with `sops <path-to>/meridian-claude-token.sops.yaml` instead, set `stringData.token` to the token on one line with no whitespace (or `data.token` to its base64).
+
+4. **Let Flux reconcile** the Secret (or force it with `flux reconcile kustomization <name> --with-source`). Check the new value landed and has the right shape, again without printing it:
 
    ```sh
-   kubectl -n bifrost get secret meridian-claude-token -o jsonpath='{.metadata.resourceVersion}'
+   kubectl -n bifrost get secret meridian-claude-token -o jsonpath='{.metadata.resourceVersion}'; echo
+   kubectl -n bifrost get secret meridian-claude-token -o jsonpath='{.data.token}' | base64 -d | \
+     sh -c 'T=$(cat); case $T in sk-ant-oat01-*) echo "prefix ok" ;; *) echo "BAD PREFIX" ;; esac; echo "length ${#T}"'
    ```
 
-4. **Restart Meridian.** Reloader is not installed, so env vars built from the Secret only change when the pod restarts:
+5. **Restart Meridian.** Reloader is not installed, so env vars built from the Secret only change when the pod restarts:
 
    ```sh
    kubectl -n bifrost rollout restart deploy/meridian
@@ -31,5 +45,17 @@ Meridian holds two Claude credentials ([ADR 0004](../adr/0004-meridian-setup-tok
    ```
 
    The Deployment uses `Recreate`, so Meridian is briefly unavailable while the pod swaps. Sessions survive: they live on the `meridian` PVC.
+
+6. **Verify a Claude request succeeds through Meridian.** `/health` is not enough: it reports `loggedIn: true` even when the token is truncated. Send a real request (use `127.0.0.1`: Meridian listens on IPv4 only):
+
+   ```sh
+   kubectl -n bifrost exec deploy/meridian -c app -- sh -c \
+     'wget -qO- --header "x-api-key: $MERIDIAN_API_KEY" --header "content-type: application/json" \
+       --header "anthropic-version: 2023-06-01" \
+       --post-data "{\"model\":\"claude-sonnet-4-6\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Say ok\"}]}" \
+       http://127.0.0.1:3456/v1/messages'
+   ```
+
+   It should print a message response with Claude's reply. A 401 `authentication_error` (on this request or on every Claude request afterwards) most likely means the saved token is truncated: go back to step 1 and copy both lines.
 
 Use the release namespace in place of `bifrost` if it differs.
