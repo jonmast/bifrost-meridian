@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test"
 import {
   buildProviders,
+  CLAUDE_PROVIDER_ID,
   fetchGatewayModels,
   fetchMetadata,
   GO_PROVIDER_ID,
@@ -21,7 +22,10 @@ const gateway = Bun.serve({
     return Response.json({
       object: "list",
       data: [
+        "anthropic/claude-opus-5-5",
         "anthropic/claude-sonnet-4-6",
+        "anthropic/claude-haiku-4-5",
+        "anthropic/claude-mystery",
         "opencode-go/glm-5.3",
         "opencode-go/deepseek-v4-pro",
         "opencode-go/qwen3.7-max",
@@ -56,9 +60,9 @@ async function discover(metadataPath: string) {
   return buildProviders(gatewayURL, ids, metadata)
 }
 
-function variantsOf(providers: DiscoveredProvider[]) {
-  const go = providers.find((p) => p.providerID === GO_PROVIDER_ID)!
-  return Object.fromEntries(go.models.map((m) => [m.id, m.variants.map((v) => v.id)]))
+function variantsOf(providers: DiscoveredProvider[], providerID = GO_PROVIDER_ID) {
+  const provider = providers.find((p) => p.providerID === providerID)!
+  return Object.fromEntries(provider.models.map((m) => [m.id, m.variants.map((v) => v.id)]))
 }
 
 describe("Go reasoning variants", () => {
@@ -94,13 +98,6 @@ describe("Go reasoning variants", () => {
     }
   })
 
-  test("Claude models get no Go variants", async () => {
-    const providers = await discover("/api.json")
-    for (const provider of providers.filter((p) => p.providerID !== GO_PROVIDER_ID)) {
-      for (const model of provider.models) expect(model.variants).toEqual([])
-    }
-  })
-
   test("models.dev variants survive the catalog cache and a later models.dev outage", async () => {
     const good = await discover("/api.json")
     const cached = parseCachedCatalog(JSON.parse(JSON.stringify({ providers: good })))
@@ -109,5 +106,39 @@ describe("Go reasoning variants", () => {
     const degraded = await discover("/unreachable.json")
     const merged = preserveVariants(preserveMetadata(degraded, cached), cached)
     expect(variantsOf(merged)).toEqual(variantsOf(good))
+  })
+})
+
+describe("Claude reasoning variants", () => {
+  test("come from models.dev, sent as output_config.effort", async () => {
+    const providers = await discover("/api.json")
+    const variants = variantsOf(providers, CLAUDE_PROVIDER_ID)
+    expect(variants["claude-opus-5-5"]).toEqual(["low", "medium", "high", "xhigh", "max"])
+    expect(variants["claude-sonnet-4-6"]).toEqual(["low", "medium", "high", "max"])
+    const opus = providers
+      .find((p) => p.providerID === CLAUDE_PROVIDER_ID)!
+      .models.find((m) => m.id === "claude-opus-5-5")!
+    expect(opus.variants[0]).toEqual({ id: "low", body: { output_config: { effort: "low" } } })
+  })
+
+  test("a budget-only model or one with no reasoning data gets no variants and no error", async () => {
+    const variants = variantsOf(await discover("/api.json"), CLAUDE_PROVIDER_ID)
+    expect(variants["claude-haiku-4-5"]).toEqual([])
+    expect(variants["claude-mystery"]).toEqual([])
+  })
+
+  test("there is no static fallback when models.dev is unreachable", async () => {
+    const variants = variantsOf(await discover("/unreachable.json"), CLAUDE_PROVIDER_ID)
+    for (const levels of Object.values(variants)) expect(levels).toEqual([])
+  })
+
+  test("models.dev variants survive the catalog cache and a later models.dev outage", async () => {
+    const good = await discover("/api.json")
+    const cached = parseCachedCatalog(JSON.parse(JSON.stringify({ providers: good })))
+    expect(variantsOf(cached, CLAUDE_PROVIDER_ID)).toEqual(variantsOf(good, CLAUDE_PROVIDER_ID))
+
+    const degraded = await discover("/unreachable.json")
+    const merged = preserveVariants(preserveMetadata(degraded, cached), cached)
+    expect(variantsOf(merged, CLAUDE_PROVIDER_ID)).toEqual(variantsOf(good, CLAUDE_PROVIDER_ID))
   })
 })

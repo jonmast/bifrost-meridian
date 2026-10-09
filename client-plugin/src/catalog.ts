@@ -3,7 +3,7 @@
  * into the two providers the Client Plugin registers.
  */
 
-import { goReasoningVariants } from "./variants.js"
+import { claudeReasoningVariants, goReasoningVariants } from "./variants.js"
 
 /** Bifrost provider name that Meridian occupies, reached over Anthropic passthrough. */
 export const CLAUDE_UPSTREAM = "anthropic"
@@ -133,7 +133,8 @@ export function buildProviders(
     const id = upstreamID.slice(slash + 1)
     if (upstream === CLAUDE_UPSTREAM) {
       // Passthrough forwards the body untouched, so Meridian needs the bare ID.
-      claude.push(describeModel(id, id, metadata[CLAUDE_UPSTREAM]?.[id]))
+      const claudeMetadata = metadata[CLAUDE_UPSTREAM]?.[id]
+      claude.push(describeModel(id, id, claudeMetadata, claudeReasoningVariants(claudeMetadata?.reasoningEfforts)))
     } else if (upstream === GO_UPSTREAM) {
       const goMetadata = metadata[GO_UPSTREAM]?.[id]
       go.push(describeModel(id, upstreamID, goMetadata, goReasoningVariants(id, goMetadata?.reasoningEfforts)))

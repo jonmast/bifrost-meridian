@@ -73,6 +73,7 @@ function stubMetadata() {
           models: {
             "claude-sonnet-4-6": {
               name: "Claude Sonnet 4.6",
+              reasoning_options: [{ type: "effort", values: ["low", "max"] }],
               tool_call: true,
               limit: { context: 1_000_000, output: 64_000 },
               modalities: { input: ["text", "image", "pdf"], output: ["text"] },
@@ -491,5 +492,21 @@ describe("Client Plugin", () => {
     ])
     expect(host.models.get(GO_PROVIDER_ID)!.get("kimi-k2")!.variants).toBeUndefined()
     expect(host.models.get(CLAUDE_PROVIDER_ID)!.get("claude-sonnet-4-6")!.variants).toBeUndefined()
+  })
+
+  test("registers Claude reasoning variants from models.dev", async () => {
+    const gateway = stubGateway(MODELS)
+    const metadata = stubMetadata()
+    cleanups.push(gateway.down, metadata.stop)
+    const host = fakeHost({
+      options: { gatewayURL: gateway.url, modelMetadataURL: metadata.url, refreshMs: 0 },
+      key: VIRTUAL_KEY,
+    })
+    await start(host)
+
+    expect(host.models.get(CLAUDE_PROVIDER_ID)!.get("claude-sonnet-4-6")!.variants).toEqual([
+      { id: "low", body: { output_config: { effort: "low" } } },
+      { id: "max", body: { output_config: { effort: "max" } } },
+    ])
   })
 })
