@@ -98,15 +98,6 @@ describe("Go reasoning variants", () => {
     }
   })
 
-  test("models.dev variants survive the catalog cache and a later models.dev outage", async () => {
-    const good = await discover("/api.json")
-    const cached = parseCachedCatalog(JSON.parse(JSON.stringify({ providers: good })))
-    expect(variantsOf(cached)).toEqual(variantsOf(good))
-
-    const degraded = await discover("/unreachable.json")
-    const merged = preserveVariants(preserveMetadata(degraded, cached), cached)
-    expect(variantsOf(merged)).toEqual(variantsOf(good))
-  })
 })
 
 describe("Claude reasoning variants", () => {
@@ -131,14 +122,17 @@ describe("Claude reasoning variants", () => {
     const variants = variantsOf(await discover("/unreachable.json"), CLAUDE_PROVIDER_ID)
     for (const levels of Object.values(variants)) expect(levels).toEqual([])
   })
+})
 
-  test("models.dev variants survive the catalog cache and a later models.dev outage", async () => {
+test.each([GO_PROVIDER_ID, CLAUDE_PROVIDER_ID])(
+  "%s models.dev variants survive the catalog cache and a later models.dev outage",
+  async (providerID) => {
     const good = await discover("/api.json")
     const cached = parseCachedCatalog(JSON.parse(JSON.stringify({ providers: good })))
-    expect(variantsOf(cached, CLAUDE_PROVIDER_ID)).toEqual(variantsOf(good, CLAUDE_PROVIDER_ID))
+    expect(variantsOf(cached, providerID)).toEqual(variantsOf(good, providerID))
 
     const degraded = await discover("/unreachable.json")
     const merged = preserveVariants(preserveMetadata(degraded, cached), cached)
-    expect(variantsOf(merged, CLAUDE_PROVIDER_ID)).toEqual(variantsOf(good, CLAUDE_PROVIDER_ID))
-  })
-})
+    expect(variantsOf(merged, providerID)).toEqual(variantsOf(good, providerID))
+  },
+)

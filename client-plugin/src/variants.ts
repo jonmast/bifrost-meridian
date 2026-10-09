@@ -1,12 +1,12 @@
 /**
  * Reasoning-level variants for Claude and OpenCode Go models.
  *
- * The Gateway's `/v1/models` does not report reasoning levels: Upstreams list
- * bare IDs and Bifrost passes them through without `reasoning` data (checked
- * against Bifrost 411d62b, 2026-09-27). So models.dev's `reasoning_options` is
- * the primary source. For Go, a static table covers models.dev being
- * unreachable or not knowing a model; models.dev covers Claude well enough to
- * need none.
+ * The Gateway's `/v1/models` does not report reasoning levels for
+ * `opencode-go/*`: opencode.ai lists bare IDs and Bifrost passes them through
+ * without `reasoning` data (checked against Bifrost 411d62b, 2026-09-27). So
+ * models.dev's `reasoning_options` is the primary source for both Upstreams.
+ * For Go, a static table covers models.dev being unreachable or not knowing a
+ * model; models.dev covers Claude well enough to need none.
  */
 
 import type { ModelVariant } from "./catalog.js"
