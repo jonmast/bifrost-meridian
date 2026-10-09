@@ -41,8 +41,8 @@ jobs:
         with:
           bun-version: 1.3.13
 
-      - name: Test Client Plugin
-        run: scripts/check.sh client-plugin
+      - name: Test Client Plugins and their shared code
+        run: scripts/check.sh client-shared client-plugin pi-extension
 
       - name: Test Meridian retention sweep and patch
         run: scripts/check.sh node

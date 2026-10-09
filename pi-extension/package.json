@@ -1,0 +1,40 @@
+{
+  "name": "@jonmast/pi-bifrost",
+  "version": "0.0.0",
+  "description": "Pi extension for the bifrost-meridian Gateway: providers, live model discovery, Virtual Key auth and Quota.",
+  "type": "module",
+  "license": "MIT",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jonmast/bifrost-meridian.git",
+    "directory": "pi-extension"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
+  "pi": {
+    "extensions": ["./dist/index.js"]
+  },
+  "main": "./dist/index.js",
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "files": ["dist", "README.md"],
+  "scripts": {
+    "build": "bun build ./src/index.ts --outdir ./dist --target node --format esm --external '@earendil-works/*'",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test ./src"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "0.99.2",
+    "@earendil-works/pi-coding-agent": "0.99.2",
+    "@jonmast/bifrost-client-shared": "workspace:*",
+    "@types/bun": "^1.4.2",
+    "typescript": "^7.0.2"
+  }
+}

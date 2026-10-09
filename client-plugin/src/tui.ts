@@ -1,15 +1,14 @@
 import type { Plugin } from "@opencode/plugin/tui"
-import { normalizeGatewayURL } from "./catalog.js"
+import { normalizeGatewayURL } from "@jonmast/bifrost-client-shared/catalog"
 import {
+  changeSeverity,
   getQuota,
   errorMessage,
   refreshQuota,
   renderQuota,
-  verdictChanges,
-  verdictsOf,
+  verdictTracker,
   type QuotaBody,
-  type Verdicts,
-} from "./quota.js"
+} from "@jonmast/bifrost-client-shared/quota"
 
 /** Same default as the server half's `quotaURL`; kept here so the TUI bundle doesn't load it. */
 const DEFAULT_QUOTA_URL = "https://quota.homelab.jonmast.com"
@@ -46,31 +45,22 @@ export const clientPluginTui = {
   id: "opencode-bifrost.quota",
   setup: (ctx: Context) => {
     const options = readQuotaOptions(ctx.options)
-    let seen: Verdicts | undefined
+    const verdicts = verdictTracker()
     let disposed = false
-    // Readings are observed in the order they were requested, so a slow poll
-    // can't flip a verdict back after a newer command reading.
-    let requested = 0
-    let observed = 0
 
     const observe = (ticket: number, body: QuotaBody) => {
-      if (disposed || ticket < observed) return
-      observed = ticket
-      const next = verdictsOf(body)
-      const changes = seen ? verdictChanges(seen, next) : []
-      // Windows missing from this reading keep their last verdict.
-      seen = new Map([...(seen ?? []), ...next])
-      for (const change of changes) {
+      if (disposed) return
+      for (const change of verdicts.observe(ticket, body)) {
         ctx.ui.toast.show({
           title: "Quota",
           message: `${change.upstream} ${change.window}: ${change.from} → ${change.to}`,
-          variant: change.to === "on_track" ? "info" : change.to === "will_exhaust" ? "error" : "warning",
+          variant: changeSeverity(change),
         })
       }
     }
 
     const show = async () => {
-      const ticket = ++requested
+      const ticket = verdicts.ticket()
       try {
         const reading = await refreshQuota({ quotaURL: options.quotaURL, timeoutMs: options.quotaTimeoutMs })
         if (disposed) return
@@ -121,7 +111,7 @@ export const clientPluginTui = {
     const poll = async () => {
       if (polling) return
       polling = true
-      const ticket = ++requested
+      const ticket = verdicts.ticket()
       try {
         observe(ticket, await getQuota({ quotaURL: options.quotaURL, timeoutMs: options.quotaTimeoutMs }))
       } catch {

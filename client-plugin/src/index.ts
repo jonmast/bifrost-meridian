@@ -2,15 +2,13 @@ import { Plugin } from "@opencode/plugin"
 import {
   buildProviders,
   CLAUDE_PROVIDER_ID,
-  fetchGatewayModels,
-  fetchMetadata,
+  discoverModels,
   GO_PROVIDER_ID,
   normalizeGatewayURL,
   parseCachedCatalog,
   preserveMetadata,
   preserveVariants,
   type DiscoveredProvider,
-  type MetadataCatalog,
 } from "./catalog.js"
 import { applyMeridianHeaders, fallbackAgentTraits, type AgentTraits } from "./meridian.js"
 
@@ -200,15 +198,13 @@ export default Plugin.define({
 })
 
 async function discover(options: ClientPluginOptions, apiKey: string | undefined): Promise<DiscoveredProvider[]> {
-  const [modelIDs, metadata] = await Promise.all([
-    fetchGatewayModels({ gatewayURL: options.gatewayURL, apiKey, timeoutMs: options.discoveryTimeoutMs }),
-    options.modelMetadataURL === false
-      ? Promise.resolve<MetadataCatalog>({})
-      : fetchMetadata({ url: options.modelMetadataURL, timeoutMs: options.discoveryTimeoutMs }).catch(
-          (): MetadataCatalog => ({}),
-        ),
-  ])
-  return buildProviders(options.gatewayURL, modelIDs, metadata)
+  const discovered = await discoverModels({
+    gatewayURL: options.gatewayURL,
+    apiKey,
+    metadataURL: options.modelMetadataURL,
+    timeoutMs: options.discoveryTimeoutMs,
+  })
+  return buildProviders(options.gatewayURL, discovered)
 }
 
 async function readVirtualKey(ctx: Pick<Plugin.Context, "integration">): Promise<string | undefined> {

@@ -24,7 +24,7 @@ Custom code loaded into the Gateway's request pipeline, built and versioned toge
 _Avoid_: extension, middleware
 
 **Client Plugin**:
-Code loaded into a client (OpenCode), not the Gateway. Distinct from a **Plugin**.
+Code loaded into a client, not the Gateway: the OpenCode Client Plugin, and the Pi extension (Pi's word for one). Distinct from a **Plugin**.
 _Avoid_: calling it a "Plugin" unqualified
 
 **Quota**:

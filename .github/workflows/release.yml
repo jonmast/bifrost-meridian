@@ -190,7 +190,7 @@ jobs:
           echo "$GH_TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
           helm push "/tmp/chart/bifrost-meridian-$VERSION.tgz" "$CHART_REGISTRY"
 
-  # Published last: npm versions on GitHub Packages can't be replaced.
+  # The npm packages are published last: versions on GitHub Packages can't be replaced.
   client-plugin:
     needs: [version, chart]
     runs-on: ubuntu-latest
@@ -211,13 +211,14 @@ jobs:
           node-version: 22
           registry-url: https://npm.pkg.github.com
           scope: "@jonmast"
+      # The root Bun workspace holds the shared code the build bundles.
+      - name: Install Client Plugins
+        run: bun install --frozen-lockfile
       - name: Stamp Client Plugin
         run: scripts/stamp-client-plugin.sh client-plugin "$VERSION"
       - name: Build Client Plugin
         working-directory: client-plugin
-        run: |
-          bun install --frozen-lockfile
-          bun run build
+        run: bun run build
       - name: Publish Client Plugin
         id: publish
         working-directory: client-plugin
@@ -236,8 +237,53 @@ jobs:
           fi
           echo "package=$name@$VERSION" >> "$GITHUB_OUTPUT"
 
+  pi-extension:
+    needs: [version, chart]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    outputs:
+      package: ${{ steps.publish.outputs.package }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.13
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://npm.pkg.github.com
+          scope: "@jonmast"
+      - name: Install Client Plugins
+        run: bun install --frozen-lockfile
+      - name: Stamp Pi extension
+        run: scripts/stamp-client-plugin.sh pi-extension "$VERSION"
+      - name: Build Pi extension
+        working-directory: pi-extension
+        run: bun run build
+      - name: Publish Pi extension
+        id: publish
+        working-directory: pi-extension
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          name=$(jq -r .name package.json)
+          # Re-runs skip a version that is already published.
+          if npm view "$name@$VERSION" version >/dev/null 2>/tmp/view.err; then
+            echo "$name@$VERSION already published"
+          elif grep -q E404 /tmp/view.err; then
+            npm publish
+          else
+            cat /tmp/view.err
+            exit 1
+          fi
+          echo "package=$name@$VERSION" >> "$GITHUB_OUTPUT"
+
   github-release:
-    needs: [version, gateway-image, quota-image, meridian-image, chart, client-plugin]
+    needs: [version, gateway-image, quota-image, meridian-image, chart, client-plugin, pi-extension]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -251,6 +297,7 @@ jobs:
       QUOTA_DIGEST: ${{ needs.quota-image.outputs.digest }}
       MERIDIAN_DIGEST: ${{ needs.meridian-image.outputs.digest }}
       CLIENT_PLUGIN: ${{ needs.client-plugin.outputs.package }}
+      PI_EXTENSION: ${{ needs.pi-extension.outputs.package }}
     steps:
       - name: Create or update GitHub Release
         run: |
@@ -264,6 +311,7 @@ jobs:
           | Meridian image | \`$MERIDIAN_IMAGE:$VERSION@$MERIDIAN_DIGEST\` |
           | Chart | \`$CHART_REGISTRY/bifrost-meridian\` version \`$VERSION\` |
           | Client Plugin | \`$CLIENT_PLUGIN\` on GitHub Packages npm |
+          | Pi extension | \`$PI_EXTENSION\` on GitHub Packages npm |
 
           Image digest: \`$DIGEST\`
 

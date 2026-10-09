@@ -92,6 +92,35 @@ export function verdictChanges(previous: Verdicts, next: Verdicts): VerdictChang
   return changes
 }
 
+/**
+ * Remembers the last verdict of every window and reports changes. Readings are
+ * observed in the order they were requested, so a slow poll can't flip a
+ * verdict back after a newer command reading: take a ticket before each
+ * request and observe its reading with it.
+ */
+export function verdictTracker() {
+  let seen: Verdicts | undefined
+  let requested = 0
+  let observed = 0
+  return {
+    ticket: () => ++requested,
+    observe: (ticket: number, body: QuotaBody): VerdictChange[] => {
+      if (ticket < observed) return []
+      observed = ticket
+      const next = verdictsOf(body)
+      const changes = seen ? verdictChanges(seen, next) : []
+      // Windows missing from this reading keep their last verdict.
+      seen = new Map([...(seen ?? []), ...next])
+      return changes
+    },
+  }
+}
+
+/** How loudly to announce a verdict change. */
+export function changeSeverity(change: VerdictChange): "info" | "warning" | "error" {
+  return change.to === "on_track" ? "info" : change.to === "will_exhaust" ? "error" : "warning"
+}
+
 function splitKey(key: string) {
   const i = key.lastIndexOf("/")
   return i < 0 ? [key] : [key.slice(0, i), key.slice(i + 1)]
