@@ -16,6 +16,16 @@ jobs:
         with:
           submodules: true
 
+      # ubuntu-latest ships toolchains these jobs never touch (the Android SDK
+      # alone is ~10 GB). Without this, building the Gateway and Meridian images
+      # back to back fills the runner's disk and the Meridian build fails with
+      # "no space left on device".
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+            /usr/local/.ghcup /usr/local/share/boost
+          df -h /
+
       - name: Read Bifrost version
         id: bifrost
         run: |
