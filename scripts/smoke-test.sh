@@ -8,6 +8,10 @@ set -eu
 
 image=${1:?usage: $0 <image>}
 port=${SMOKE_PORT:-18080}
+# Dashboard auth is off, so Bifrost 2.2.6's OSS setup lock makes every non-public
+# /api call require this bootstrap token. It renders as config.json's setup_token
+# and clients send it as X-Bifrost-Setup-Token.
+setup_token="smoke-test-setup-token"
 name="bifrost-smoke-$$"
 data=$(mktemp -d)
 cleanup() {
@@ -23,7 +27,7 @@ if [ -z "$plugins" ]; then
 fi
 
 {
-	echo '{"plugins": ['
+	printf '{"setup_token": "%s", "plugins": [' "$setup_token"
 	sep=''
 	for p in $plugins; do
 		printf '%s{"name": "%s", "enabled": true, "path": "/app/plugins/%s.so", "config": {}}\n' "$sep" "$p" "$p"
@@ -47,7 +51,7 @@ until curl -fsS "$base/health" >/dev/null 2>&1; do
 	sleep 1
 done
 
-status=$(curl -fsS "$base/api/plugins")
+status=$(curl -fsS -H "X-Bifrost-Setup-Token: $setup_token" "$base/api/plugins")
 failed=0
 for p in $plugins; do
 	state=$(echo "$status" | jq -r --arg n "$p" '[.plugins[] | select(.name == $n)][0].status.status // "missing"')

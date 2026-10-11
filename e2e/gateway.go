@@ -84,6 +84,11 @@ type Gateway struct {
 	container testcontainers.Container
 }
 
+// setupToken authorizes management-API calls while dashboard auth is off and no
+// admin exists (Bifrost 2.2.6's OSS management-API setup lock). The site-values
+// template renders it as config.json's setup_token via bifrost.bifrost.setupToken.
+const setupToken = "e2e-setup-token"
+
 // templateData is what values templates can reference.
 type templateData struct {
 	PostgresHost      string
@@ -91,6 +96,7 @@ type templateData struct {
 	MinIOEndpoint     string
 	TraceCollectorURL string
 	DatasheetURL      string
+	SetupToken        string
 }
 
 // Image is the Gateway image under test (E2E_IMAGE, default bifrost-meridian:dev).
@@ -161,6 +167,7 @@ func Start(t *testing.T, opts Options) *Gateway {
 		MinIOEndpoint:     "http://" + minioAlias + ":9000",
 		TraceCollectorURL: collector.URL + "/v1/traces",
 		DatasheetURL:      sheet.URL,
+		SetupToken:        setupToken,
 	})
 
 	env, err := resolveEnv(r.Env)
@@ -488,7 +495,14 @@ func (g *Gateway) CreateVirtualKey(name string) string {
 	t := g.t
 	t.Helper()
 	body, _ := json.Marshal(map[string]any{"name": name, "allow_all_providers": true})
-	resp, err := httpClient.Post(g.URL+"/api/governance/virtual-keys", "application/json", bytes.NewReader(body))
+	req, err := http.NewRequest("POST", g.URL+"/api/governance/virtual-keys", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("create Virtual Key: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	// Dashboard auth is off, so the setup lock requires the bootstrap token.
+	req.Header.Set("X-Bifrost-Setup-Token", setupToken)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		t.Fatalf("create Virtual Key: %v", err)
 	}

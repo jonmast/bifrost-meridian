@@ -62,7 +62,7 @@ If the drift check fails, pin the Plugins module's dependencies to the versions 
 - `E2E_IMAGE` picks the image (default `bifrost-meridian:dev`), `E2E_CHART` the chart directory (default `../charts/bifrost-meridian`, relative to `e2e/`).
 - Run it with `scripts/check.sh e2e`, after `scripts/check.sh images` has built the image. Needs Docker or Podman (see Checks for rootless Podman).
 
-To add a test, call `e2e.Start` with the stub Upstreams it needs and any test-only values templates. Templates reach a stub with `{{ upstream "<name>" }}`. Assert on `Upstream(name).Requests()`, and use `CreateVirtualKey` plus `NewRequest`/`Do` for authenticated requests.
+To add a test, call `e2e.Start` with the stub Upstreams it needs and any test-only values templates. Templates reach a stub with `{{ upstream "<name>" }}`. Assert on `Upstream(name).Requests()`, and use `CreateVirtualKey` plus `NewRequest`/`Do` for authenticated requests. Dashboard auth is off, so Bifrost's OSS setup lock gates the management API: the harness sets `setupToken` (in `gateway.go`), `site-values.yaml.tmpl` renders it as `config.json`'s `setup_token`, and `CreateVirtualKey` sends it as `X-Bifrost-Setup-Token`.
 
 ## Releasing
 
