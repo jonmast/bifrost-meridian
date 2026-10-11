@@ -5,7 +5,7 @@ type: application
 # Stamped from the release tag; stays 0.0.0 on main (ADR 0002).
 version: 0.0.0
 # The Bifrost version the Gateway image is built from (the bifrost/ submodule).
-appVersion: "2.2.3"
+appVersion: "2.2.6"
 dependencies:
   - name: bifrost
     version: 2.1.43
