@@ -33,8 +33,11 @@ type Service struct {
 	log       *slog.Logger
 	store     *store
 	after     func(time.Duration) <-chan time.Time
-	upstreams []*upstream
-	loc       *time.Location
+	// quota are the Upstreams' Quota sources, which /v1/quota reports;
+	// sources are every polled source, quota included.
+	quota   []*source
+	sources []*source
+	loc     *time.Location
 
 	mu        sync.Mutex
 	lastError map[string]string
@@ -76,22 +79,23 @@ func New(ctx context.Context, cfg Config, opts Options) (*Service, error) {
 	}
 	meridian := &meridianClient{baseURL: cfg.MeridianURL, apiKey: cfg.MeridianAPIKey, http: opts.HTTPClient}
 	openCodeGo := &openCodeGoClient{baseURL: cfg.OpenCodeGoURL, apiKey: cfg.OpenCodeGoAPIKey, http: opts.HTTPClient}
-	s.upstreams = []*upstream{
-		newUpstream(UpstreamClaude, meridian.fetch),
-		newUpstream(UpstreamOpenCodeGo, openCodeGo.fetch),
+	s.quota = []*source{
+		newSource(UpstreamClaude, s.pollQuota(meridian.fetch)),
+		newSource(UpstreamOpenCodeGo, s.pollQuota(openCodeGo.fetch)),
 	}
+	s.sources = s.quota
 	return s, nil
 }
 
 // Close releases the database pool.
 func (s *Service) Close() { s.store.close() }
 
-// Run polls each Upstream immediately, then every its own interval (backing
+// Run polls each source immediately, then every its own interval (backing
 // off on failure), and prunes old samples daily, until ctx is done.
 func (s *Service) Run(ctx context.Context) {
 	var wg sync.WaitGroup
-	for _, u := range s.upstreams {
-		wg.Go(func() { s.schedule(ctx, u) })
+	for _, src := range s.sources {
+		wg.Go(func() { s.schedule(ctx, src) })
 	}
 	wg.Go(func() { s.pruneDaily(ctx) })
 	wg.Wait()
@@ -148,8 +152,8 @@ func (s *Service) buildQuota(ctx context.Context) (quotaResponse, error) {
 	now := s.now()
 
 	resp := quotaResponse{Upstreams: map[string]upstreamView{}}
-	for _, u := range s.upstreams {
-		resp.Upstreams[u.name] = upstreamView{Windows: map[string]windowView{}}
+	for _, src := range s.quota {
+		resp.Upstreams[src.name] = upstreamView{Windows: map[string]windowView{}}
 	}
 	for _, smp := range samples {
 		up, ok := resp.Upstreams[smp.Upstream]
