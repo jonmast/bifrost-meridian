@@ -1,6 +1,6 @@
-# Quota Service
+# Sextant
 
-Polls Claude **Quota** from Meridian (`GET /v1/usage/quota`, windows `5h`, `7d`, and the optional per-model `7d_fable`) and OpenCode Go **Quota** from opencode.ai (`GET /zen/go/v1/usage`, windows `rolling`, `weekly`, `monthly`), stores one sample per window in Postgres, and serves it. Each Upstream polls on its own schedule and fails independently. A separate Go module, outside the Plugin `go.work`; run Go commands here with `GOWORK=off`.
+The Telemetry Hub (ADR 0005), formerly the Quota Service; the directory, binary and image keep the old name for now. It polls Claude **Quota** from Meridian (`GET /v1/usage/quota`, windows `5h`, `7d`, and the optional per-model `7d_fable`) and OpenCode Go **Quota** from opencode.ai (`GET /zen/go/v1/usage`, windows `rolling`, `weekly`, `monthly`), stores one sample per window in Postgres, and serves it. It also copies the Gateway's request logs (identifiers and token counts, never content) and serves them as Sessions. Each source polls on its own schedule and fails independently. A separate Go module, outside the Plugin `go.work`; run Go commands here with `GOWORK=off`.
 
 ```sh
 quota-service serve
@@ -16,15 +16,20 @@ quota-service import-cpa --sqlite <file> --dsn <postgres>   # one-shot CPA seed;
 | `MERIDIAN_API_KEY` | empty | Sent as `x-api-key`. |
 | `OPENCODE_GO_URL` | `https://opencode.ai` | |
 | `OPENCODE_GO_API_KEY` | empty | Sent as `Authorization: Bearer`. The Go key from `bifrost-secrets`, the same one Bifrost's `opencode-go` provider uses. |
+| `BIFROST_URL` | empty | The Gateway whose request logs are copied. Empty turns the Gateway source off. |
+| `BIFROST_SETUP_TOKEN` | empty | Sent as `X-Bifrost-Setup-Token`; Bifrost requires it on `/api/*` while dashboard auth is off. |
 | `POLL_INTERVAL` | `5m` | Go duration. Default for every Upstream. |
 | `CLAUDE_POLL_INTERVAL` | `POLL_INTERVAL` | |
 | `OPENCODE_GO_POLL_INTERVAL` | `POLL_INTERVAL` | |
+| `BIFROST_POLL_INTERVAL` | `30s` | |
 | `LISTEN_ADDR` | `:8080` | |
 | `TZ` | `America/New_York` (image) | |
 
 ## Polling
 
-Each Upstream is polled at startup, then every its own interval (above). A poll is *complete* when every one of the Upstream's windows has a utilization, *degraded* when some do and some don't (a window whose utilization is `null` counts as missing, even with a reset time), and *failed* when none do or the request fails. Claude's `7d_fable` is optional: Meridian only returns per-model buckets for some plans and models, so its absence (or a `null` utilization) is never missing and never named in `last_error`, and only `5h` and `7d` decide whether a poll is complete, degraded or failed. A poll with `7d_fable` but neither `5h` nor `7d` fails and stores nothing, `7d_fable` included. Other per-model buckets (e.g. `seven_day_opus`) are ignored. A complete poll stores every window and clears `last_error`; a degraded one stores the windows it has and sets `last_error` to name the missing ones; a failed one stores nothing and sets `last_error`. After a failed scheduled poll the next one waits twice as long per consecutive failure (capped at 30 min); a complete or degraded poll restores the interval. Samples older than 35 days are pruned at startup and then daily.
+Each Upstream is polled at startup, then every its own interval (above). A poll is *complete* when every one of the Upstream's windows has a utilization, *degraded* when some do and some don't (a window whose utilization is `null` counts as missing, even with a reset time), and *failed* when none do or the request fails. Claude's `7d_fable` is optional: Meridian only returns per-model buckets for some plans and models, so its absence (or a `null` utilization) is never missing and never named in `last_error`, and only `5h` and `7d` decide whether a poll is complete, degraded or failed. A poll with `7d_fable` but neither `5h` nor `7d` fails and stores nothing, `7d_fable` included. Other per-model buckets (e.g. `seven_day_opus`) are ignored. A complete poll stores every window and clears `last_error`; a degraded one stores the windows it has and sets `last_error` to name the missing ones; a failed one stores nothing and sets `last_error`. After a failed scheduled poll the next one waits twice as long per consecutive failure (capped at 30 min); a complete or degraded poll restores the interval; the same backoff applies to the Gateway source. Samples and requests older than 35 days are pruned at startup and then daily.
+
+The Gateway source reads Bifrost's `GET /api/logs` oldest first, 1000 per page, from a cursor stored in Postgres (the first poll reads the last 35 days). The cursor moves to the newest log read, or to the oldest one still `processing` (less than an hour old) so its token counts are read once it completes. Each poll starts 2 minutes before the cursor, because Bifrost stamps a log with its request's start time but writes it a little later. Logs are upserted by ID, which is the client's `x-request-id`. Sextant keeps the ID, start time, status, provider, model, latency, Session, parent Session (metadata `parent-session-id`, dropped if it names the Session itself) and token counts.
 
 ## API
 
@@ -41,11 +46,22 @@ Each Upstream is polled at startup, then every its own interval (above). A poll 
   Seed: `import-cpa` stores one weekday/weekend × hour shape per Upstream from CPA's `usage_buckets` (normalized to 1 per day type), used for all of that Upstream's windows. The profile becomes `w·seed + (1−w)·native` (native also normalized per day type), with `w = max(0, 1 − native_distinct_days/21)`. While `w > 0` the window carries `"seeded": true`, the seed's `source_days` add to the distinct days for confidence, and confidence is capped at `medium`; afterwards `seeded` is omitted.
 - `POST /v1/quota/refresh[?upstream=]`: polls all Upstreams (or the named one; unknown → 404) now and returns the `GET /v1/quota` body plus `fresh`. Concurrent calls share one in-flight poll. An Upstream polled less than 30 s ago isn't polled again; the latest data comes back with `fresh: false`. `fresh` is true only if every targeted Upstream was just polled completely; a degraded poll isn't fresh. A refresh bypasses backoff; a complete or degraded one resets the Upstream's schedule to one interval later, a failed one leaves it unchanged.
 - `GET /v1/quota/history?upstream=&window=&since=`: raw samples, oldest first, as `{"samples": [{"upstream", "window", "observed_at", "utilization", "resets_at"}]}`. Every filter is optional; `since` is RFC 3339 (inclusive).
+- `GET /v1/sessions[?limit=]`: the most recently active Sessions (default 100, at most 1000), newest first, plus `sources`: each telemetry source's `last_error`.
+
+  ```json
+  {"sessions": [{"session_id": "ses_…", "parent_session_id": "ses_…", "request_count": 12,
+    "last_model": "…", "last_seen": "…", "cache_hit_rate": 0.93,
+    "cache_expiry": {"expires_at": "…", "ttl_seconds": 3600, "ttl_source": "write", "expired": false}}],
+   "sources": {"bifrost": {"last_error": null}}}
+  ```
+- `GET /v1/sessions/{id}`: one Session's requests, oldest first, each with `at`, `request_id`, `model`, `input_tokens` (uncached), `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cache_write_5m_tokens`, `cache_write_1h_tokens`, `context_tokens`, `latency_ms` and `classification`, plus the Session's `parent_session_id`, `children` (the Sessions it spawned, in start order), `cache_hit_rate` and `cache_expiry`. 404 if no request is recorded for it.
+
+  Session rules (ported from CPA's session cache, and computed on read, never stored): a Session is its completed (`success`) requests, ordered by start time; requests in progress and failed ones are left out. A request is a **Cache Miss** (`miss`) if its cache reads are lower than the previous request's cache reads plus cache writes, a `hit` otherwise, and the first request is `neutral`. `cache_hit_rate` is Σ cache reads ÷ Σ context tokens (input + cache reads + cache writes, which is Bifrost's `prompt_tokens`). `cache_expiry` comes from the newest request: `none` if it used no cache. Otherwise the TTL is the one that request wrote at (`write`: 1h if it wrote any 1h tokens, else 5m), or, for a request that only read, the TTL of the Session's last write (`inherited`), and `expires_at` is when its response finished (start + latency) plus that TTL. With no write that has a known TTL, it's `unknown` and `expires_at` is `null`. Subagent Sessions are linked through `parent_session_id` and `children`, never folded into their parent.
 - `GET /healthz`: 200 when the process is up and the database is reachable, else 503.
 
 ## Tests
 
-`scripts/check.sh quota` (from the repo root) runs `go vet` and `go test ./...` with `GOWORK=off`. The tests run the service in-process against a Postgres testcontainer and stub Meridian and opencode.ai servers, driving only HTTP. The script finds a rootless Podman socket on its own. To run a single test by hand, from this directory:
+`scripts/check.sh quota` (from the repo root) runs `go vet` and `go test ./...` with `GOWORK=off`. The tests run the service in-process against a Postgres testcontainer and stub Meridian, opencode.ai and Bifrost servers, driving only HTTP. The script finds a rootless Podman socket on its own. To run a single test by hand, from this directory:
 
 ```sh
 GOWORK=off go test ./internal/quota/ -run TestFable -count=1

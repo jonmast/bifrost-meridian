@@ -1,6 +1,6 @@
-// Command quota-service is the Quota Service CLI.
+// Command quota-service is the CLI of Sextant, the Telemetry Hub.
 //
-//	quota-service serve                                poll Quota and serve the HTTP API
+//	quota-service serve                                poll Quota and request logs, serve the HTTP API
 //	quota-service import-cpa --sqlite <f> --dsn <pg>   seed projection profiles from CPA
 package main
 
@@ -22,7 +22,7 @@ import (
 const usage = `usage: quota-service <command>
 
 commands:
-  serve        poll Quota and serve the HTTP API
+  serve        poll Quota and request logs, serve the HTTP API
   import-cpa   --sqlite <file> --dsn <postgres>: seed profiles from CPA usage
 `
 

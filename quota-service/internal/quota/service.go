@@ -1,5 +1,6 @@
-// Package quota is the Quota Service: it polls Quota from each Upstream,
-// stores samples in Postgres and serves them over HTTP.
+// Package quota is Sextant, the Telemetry Hub: it polls Quota from each
+// Upstream and request logs from the Gateway, stores them in Postgres and
+// serves them over HTTP.
 package quota
 
 import (
@@ -7,6 +8,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 )
@@ -26,18 +28,19 @@ type Options struct {
 	Location *time.Location
 }
 
-// Service is the Quota Service: poller plus HTTP API over one store.
+// Service is Sextant: pollers plus HTTP API over one store.
 type Service struct {
-	cfg       Config
-	now       Clock
-	log       *slog.Logger
-	store     *store
-	after     func(time.Duration) <-chan time.Time
+	cfg   Config
+	now   Clock
+	log   *slog.Logger
+	store *store
+	after func(time.Duration) <-chan time.Time
 	// quota are the Upstreams' Quota sources, which /v1/quota reports;
-	// sources are every polled source, quota included.
-	quota   []*source
-	sources []*source
-	loc     *time.Location
+	// telemetry are the rest, which /v1/sessions reports; sources are both.
+	quota     []*source
+	telemetry []*source
+	sources   []*source
+	loc       *time.Location
 
 	mu        sync.Mutex
 	lastError map[string]string
@@ -83,7 +86,11 @@ func New(ctx context.Context, cfg Config, opts Options) (*Service, error) {
 		newSource(UpstreamClaude, s.pollQuota(meridian.fetch)),
 		newSource(UpstreamOpenCodeGo, s.pollQuota(openCodeGo.fetch)),
 	}
-	s.sources = s.quota
+	if cfg.BifrostURL != "" {
+		gateway := &gatewayClient{baseURL: cfg.BifrostURL, setupToken: cfg.BifrostSetupToken, http: opts.HTTPClient}
+		s.telemetry = append(s.telemetry, newSource(SourceBifrost, s.pollGateway(gateway)))
+	}
+	s.sources = slices.Concat(s.quota, s.telemetry)
 	return s, nil
 }
 
@@ -107,6 +114,8 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/quota", s.handleQuota)
 	mux.HandleFunc("POST /v1/quota/refresh", s.handleRefresh)
 	mux.HandleFunc("GET /v1/quota/history", s.handleHistory)
+	mux.HandleFunc("GET /v1/sessions", s.handleSessions)
+	mux.HandleFunc("GET /v1/sessions/{id}", s.handleSession)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	return mux
 }

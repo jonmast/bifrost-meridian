@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// Config is the Quota Service's runtime configuration, read from env.
+// Config is Sextant's runtime configuration, read from env.
 type Config struct {
 	ListenAddr     string
 	DatabaseURL    string
@@ -17,17 +17,24 @@ type Config struct {
 
 	OpenCodeGoURL    string
 	OpenCodeGoAPIKey string
-	// Per-Upstream poll intervals; zero means PollInterval.
+	// BifrostURL is the Gateway whose request logs are copied; empty means
+	// none. BifrostSetupToken authorises its /api/* calls.
+	BifrostURL        string
+	BifrostSetupToken string
+
+	// Per-source poll intervals; zero means PollInterval.
 	ClaudePollInterval     time.Duration
 	OpenCodeGoPollInterval time.Duration
+	BifrostPollInterval    time.Duration
 }
 
-// interval returns the poll interval for an Upstream.
-func (c Config) interval(upstream string) time.Duration {
+// interval returns the poll interval for a source.
+func (c Config) interval(source string) time.Duration {
 	d := map[string]time.Duration{
 		UpstreamClaude:     c.ClaudePollInterval,
 		UpstreamOpenCodeGo: c.OpenCodeGoPollInterval,
-	}[upstream]
+		SourceBifrost:      c.BifrostPollInterval,
+	}[source]
 	if d <= 0 {
 		return c.PollInterval
 	}
@@ -45,11 +52,16 @@ func ConfigFromEnv() (Config, error) {
 
 		OpenCodeGoURL:    getenv("OPENCODE_GO_URL", "https://opencode.ai"),
 		OpenCodeGoAPIKey: os.Getenv("OPENCODE_GO_API_KEY"),
+
+		BifrostURL:          os.Getenv("BIFROST_URL"),
+		BifrostSetupToken:   os.Getenv("BIFROST_SETUP_TOKEN"),
+		BifrostPollInterval: 30 * time.Second,
 	}
 	for key, dst := range map[string]*time.Duration{
 		"POLL_INTERVAL":             &cfg.PollInterval,
 		"CLAUDE_POLL_INTERVAL":      &cfg.ClaudePollInterval,
 		"OPENCODE_GO_POLL_INTERVAL": &cfg.OpenCodeGoPollInterval,
+		"BIFROST_POLL_INTERVAL":     &cfg.BifrostPollInterval,
 	} {
 		if v := os.Getenv(key); v != "" {
 			d, err := time.ParseDuration(v)
