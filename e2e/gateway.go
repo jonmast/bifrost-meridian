@@ -522,6 +522,44 @@ func (g *Gateway) CreateVirtualKey(name string) string {
 	return out.VirtualKey.Value
 }
 
+// Log polls the management API for the request log with ID id, as Sextant
+// reads it, until it exists or the wait runs out. Logs are written after the
+// response, so a request that just returned may not be logged yet.
+func (g *Gateway) Log(id string) map[string]any {
+	t := g.t
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		req, err := http.NewRequest(http.MethodGet, g.URL+"/api/logs/"+url.PathEscape(id), nil)
+		if err != nil {
+			t.Fatalf("get log %s: %v", id, err)
+		}
+		req.Header.Set("X-Bifrost-Setup-Token", setupToken)
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("get log %s: %v", id, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			var log map[string]any
+			if err := json.Unmarshal(raw, &log); err != nil {
+				t.Fatalf("get log %s: %v: %s", id, err, raw)
+			}
+			// The log is created when the request arrives and completed after the response.
+			if log["status"] != "processing" {
+				return log
+			}
+		} else if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("get log %s: %s: %s", id, resp.Status, raw)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("get log %s: not logged after 30s (last %s: %s)", id, resp.Status, raw)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
 // Do sends req to the Gateway (req.URL is a path such as /v1/chat/completions)
 // and returns the response with its body read.
 func (g *Gateway) Do(req *http.Request) (*http.Response, []byte) {

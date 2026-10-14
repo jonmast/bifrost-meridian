@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { createAnthropic } from "@ai-sdk/anthropic"
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible"
+import { PARENT_SESSION_HEADER, REQUEST_ID_HEADER, SESSION_HEADER } from "@jonmast/bifrost-client-shared/telemetry"
 import plugin, { CLAUDE_PROVIDER_ID, GO_PROVIDER_ID, INTEGRATION_ID } from "./index.js"
 
 const VIRTUAL_KEY = "sk-bf-test-key"
@@ -100,7 +101,7 @@ function fakeHost(input: { options: Record<string, unknown>; key?: string; stora
   const storage = input.storage ?? new Map<string, unknown>()
   const auth = { key: input.key }
   const providerTransforms: Array<(draft: any) => void> = []
-  const sessionHooks: Array<{ name: string; callback: (input: any) => unknown }> = []
+  const sessionHooks: Array<{ name: string; callback: (input: any) => unknown; providerID?: string }> = []
   let providers = new Map<string, ProviderState>()
   let models = new Map<string, Map<string, ModelState>>()
   let reloads = 0
@@ -179,8 +180,8 @@ function fakeHost(input: { options: Record<string, unknown>; key?: string; stora
       }),
     },
     session: {
-      hook: async (name: string, callback: (input: any) => unknown) => {
-        sessionHooks.push({ name, callback })
+      hook: async (name: string, callback: (input: any) => unknown, options?: { providerID?: string }) => {
+        sessionHooks.push({ name, callback, providerID: options?.providerID })
         return { dispose: async () => {} }
       },
     },
@@ -216,6 +217,22 @@ function fakeHost(input: { options: Record<string, unknown>; key?: string; stora
       }
       for (const hook of sessionHooks) if (hook.name === "model.request") await hook.callback(input)
       return input.headers
+    },
+    /** Runs the `http.request` hooks the way OpenCode does: scoped ones only for their provider. */
+    async httpRequest(request: { providerID: string; request: Request }) {
+      const input = {
+        sessionID: "ses_1",
+        agent: "build",
+        model: { id: "m", providerID: request.providerID },
+        kind: "primary",
+        request: request.request,
+      }
+      for (const hook of sessionHooks) {
+        if (hook.name !== "http.request") continue
+        if (hook.providerID !== undefined && hook.providerID !== request.providerID) continue
+        await hook.callback(input)
+      }
+      return input.request
     },
   }
 }
@@ -328,6 +345,7 @@ describe("Client Plugin", () => {
       "x-session-id": "ses_1",
       "x-opencode-agent-name": "build",
       "x-opencode-agent-mode": "primary",
+      [SESSION_HEADER]: "ses_1",
     })
 
     // A configured subagent is marked subagent, so Meridian keys it `ses_1#heavy`.
@@ -353,13 +371,15 @@ describe("Client Plugin", () => {
       }),
     ).toMatchObject({ "x-opencode-agent-mode": "primary", "x-session-affinity": "ses_4" })
 
-    // Go keeps only the session header (and an existing one is left as-is).
+    // Go keeps only the session header (and an existing one is left as-is),
+    // plus the Session for the Gateway's log.
     expect(await host.modelRequest({ sessionID: "ses_2", providerID: GO_PROVIDER_ID })).toEqual({
       "x-opencode-session": "ses_2",
+      [SESSION_HEADER]: "ses_2",
     })
     expect(
-      await host.modelRequest({ sessionID: "ses_2", providerID: GO_PROVIDER_ID, headers: { "X-OpenCode-Session": "ses_2" } }),
-    ).toEqual({ "X-OpenCode-Session": "ses_2" })
+      await host.modelRequest({ sessionID: "ses_2", providerID: GO_PROVIDER_ID, headers: { "X-OpenCode-Session": "ses_root" } }),
+    ).toEqual({ "X-OpenCode-Session": "ses_root", [SESSION_HEADER]: "ses_2" })
 
     // A foreign provider is untouched.
     expect(await host.modelRequest({ sessionID: "ses_3", providerID: "anthropic" })).toEqual({})
@@ -383,6 +403,72 @@ describe("Client Plugin", () => {
     expect(sent.headers.get("x-opencode-agent-mode")).toBe("subagent")
     expect(sent.headers.get("x-opencode-agent-name")).toBe("heavy")
     expect(sent.headers.get("x-opencode-session")).toBe("ses_1")
+  })
+
+  test("names the Session and its parent for the Gateway's log, never in Meridian's parent header", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 }, key: VIRTUAL_KEY })
+    await start(host)
+
+    const child = await host.modelRequest({
+      sessionID: "ses_child",
+      providerID: CLAUDE_PROVIDER_ID,
+      agent: "general",
+      headers: { "x-parent-session-id": "ses_parent" },
+    })
+    expect(child[SESSION_HEADER]).toBe("ses_child")
+    expect(child[PARENT_SESSION_HEADER]).toBe("ses_parent")
+    expect(child["x-parent-session-id"]).toBeUndefined()
+
+    // OpenCode's own spelling wins when both are sent.
+    expect(
+      await host.modelRequest({
+        sessionID: "ses_child",
+        providerID: GO_PROVIDER_ID,
+        headers: { "X-OpenCode-Parent-Session-Id": "ses_parent", "x-parent-session-id": "ses_other" },
+      }),
+    ).toMatchObject({ [PARENT_SESSION_HEADER]: "ses_parent" })
+
+    // A detached one-shot has no Session, so no parent.
+    const title = await host.modelRequest({
+      sessionID: "ses_child",
+      providerID: CLAUDE_PROVIDER_ID,
+      kind: "title",
+      headers: { "x-parent-session-id": "ses_parent" },
+    })
+    expect(title[PARENT_SESSION_HEADER]).toBeUndefined()
+    expect(title[SESSION_HEADER]).toBeUndefined()
+
+    // A foreign provider is untouched.
+    expect(
+      await host.modelRequest({ sessionID: "ses_3", providerID: "anthropic", headers: { "x-parent-session-id": "ses_parent" } }),
+    ).toEqual({ "x-parent-session-id": "ses_parent" })
+  })
+
+  test("gives every HTTP attempt to the Gateway its own request ID", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 }, key: VIRTUAL_KEY })
+    await start(host)
+
+    const attempt = () =>
+      new Request(`${gateway.url}/anthropic_passthrough/v1/messages`, {
+        method: "POST",
+        headers: { "x-api-key": VIRTUAL_KEY },
+        body: "{}",
+      })
+    const first = await host.httpRequest({ providerID: CLAUDE_PROVIDER_ID, request: attempt() })
+    const retry = await host.httpRequest({ providerID: CLAUDE_PROVIDER_ID, request: attempt() })
+    const go = await host.httpRequest({ providerID: GO_PROVIDER_ID, request: attempt() })
+    const ids = [first, retry, go].map((request) => request.headers.get(REQUEST_ID_HEADER))
+    expect(ids.every((id) => id !== null)).toBe(true)
+    expect(new Set(ids).size).toBe(3)
+    expect(first.headers.get("x-api-key")).toBe(VIRTUAL_KEY)
+    expect(await first.text()).toBe("{}")
+
+    const foreign = await host.httpRequest({ providerID: "anthropic", request: attempt() })
+    expect(foreign.headers.get(REQUEST_ID_HEADER)).toBeNull()
   })
 
   test("serves the cached catalog with metadata intact while the Gateway is down, then revalidates", async () => {

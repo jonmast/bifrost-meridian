@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { PARENT_SESSION_HEADER, SESSION_HEADER } from "@jonmast/bifrost-client-shared/telemetry"
 import { claudeHeaders, effortPayload, goHeaders } from "./meridian.js"
 
 const base = { primarySessionId: "ses_parent", childProcess: false }
@@ -8,6 +9,7 @@ describe("claudeHeaders", () => {
     expect(claudeHeaders({}, { ...base, sessionId: "ses_parent" })).toEqual({
       "x-meridian-agent": "pi",
       "x-session-affinity": "ses_parent",
+      [SESSION_HEADER]: "ses_parent",
     })
   })
 
@@ -16,27 +18,32 @@ describe("claudeHeaders", () => {
       "x-meridian-agent": "pi",
       "x-session-affinity": "ses_parent",
       "x-meridian-source": "subagent-compaction",
+      [SESSION_HEADER]: "ses_parent",
     })
   })
 
-  test("marks a request for another session as a subagent under its own key", () => {
+  test("marks a request for another session as a subagent under its own key, spawned from the current one", () => {
     expect(claudeHeaders({}, { ...base, sessionId: "ses_child" })).toEqual({
       "x-meridian-agent": "pi",
       "x-session-affinity": "ses_child",
       "x-meridian-source": "subagent-pi",
+      [SESSION_HEADER]: "ses_child",
+      [PARENT_SESSION_HEADER]: "ses_parent",
     })
   })
 
-  test("marks every request in a pi-subagents runner process as a subagent", () => {
+  test("marks every request in a pi-subagents runner process as a subagent, with no known parent", () => {
     const identity = { sessionId: "ses_child", primarySessionId: "ses_child", childProcess: true }
     expect(claudeHeaders({}, identity)["x-meridian-source"]).toBe("subagent-pi")
     expect(claudeHeaders({}, { ...identity, cacheRetention: "none" })["x-meridian-source"]).toBe("subagent-pi")
+    expect(claudeHeaders({}, identity)[PARENT_SESSION_HEADER]).toBeUndefined()
   })
 
   test("treats a request before any session started as the primary", () => {
     expect(claudeHeaders({}, { sessionId: "ses_1", childProcess: false })).toEqual({
       "x-meridian-agent": "pi",
       "x-session-affinity": "ses_1",
+      [SESSION_HEADER]: "ses_1",
     })
   })
 
@@ -50,22 +57,34 @@ describe("claudeHeaders", () => {
       "X-Meridian-Agent": "opencode",
       "x-opencode-agent-mode": "subagent",
       "X-Meridian-Source": "subagent-evil",
+      "X-BF-LH-Parent-Session-Id": "ses_evil",
+      "X-BF-Session-Id": "ses_evil",
       "anthropic-beta": "x",
     }
     expect(claudeHeaders(headers, { ...base, sessionId: "ses_parent" })).toEqual({
       "anthropic-beta": "x",
       "x-meridian-agent": "pi",
       "x-session-affinity": "ses_parent",
+      [SESSION_HEADER]: "ses_parent",
     })
   })
 })
 
 describe("goHeaders", () => {
   test("adds the opencode.ai session headers", () => {
-    expect(goHeaders({ "X-OpenCode-Session": "old", accept: "x" }, "ses_1")).toEqual({
+    expect(goHeaders({ "X-OpenCode-Session": "old", accept: "x" }, { ...base, sessionId: "ses_parent" })).toEqual({
       accept: "x",
       "x-opencode-client": "pi",
-      "x-opencode-session": "ses_1",
+      "x-opencode-session": "ses_parent",
+      [SESSION_HEADER]: "ses_parent",
+    })
+  })
+
+  test("names the current session as a subagent's parent", () => {
+    expect(goHeaders({}, { ...base, sessionId: "ses_child" })).toMatchObject({
+      "x-opencode-session": "ses_child",
+      [SESSION_HEADER]: "ses_child",
+      [PARENT_SESSION_HEADER]: "ses_parent",
     })
   })
 })
