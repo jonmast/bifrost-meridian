@@ -154,7 +154,8 @@ type hubHarness struct {
 
 // startHub runs the service with a clock-driven scheduler against a stub
 // Gateway and healthy Quota stubs, and waits for the first Gateway poll.
-func startHub(t *testing.T, gateway *fakeGateway) *hubHarness {
+// configure, if given, adjusts the Config first.
+func startHub(t *testing.T, gateway *fakeGateway, configure ...func(*quota.Config)) *hubHarness {
 	t.Helper()
 	dsn, _ := newDatabase(t)
 	gwSrv := httptest.NewServer(gateway)
@@ -166,14 +167,18 @@ func startHub(t *testing.T, gateway *fakeGateway) *hubHarness {
 
 	clock := &steppedClock{now: t0}
 	ctx, cancel := context.WithCancel(context.Background())
-	svc, err := quota.New(ctx, quota.Config{
+	cfg := quota.Config{
 		DatabaseURL:       dsn,
 		MeridianURL:       meridian.URL,
 		OpenCodeGoURL:     goSrv.URL,
 		BifrostURL:        gwSrv.URL,
 		BifrostSetupToken: setupToken,
 		PollInterval:      interval,
-	}, quota.Options{Clock: clock.Now, After: clock.After, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))})
+	}
+	for _, f := range configure {
+		f(&cfg)
+	}
+	svc, err := quota.New(ctx, cfg, quota.Options{Clock: clock.Now, After: clock.After, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))})
 	if err != nil {
 		cancel()
 		t.Fatal(err)

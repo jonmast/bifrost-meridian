@@ -21,6 +21,9 @@ type Config struct {
 	// none. BifrostSetupToken authorises its /api/* calls.
 	BifrostURL        string
 	BifrostSetupToken string
+	// BifrostDashboardURL is Bifrost's dashboard as a browser reaches it; the
+	// session cache UI links each request to its log there. Empty means no links.
+	BifrostDashboardURL string
 
 	// Per-source poll intervals; zero means PollInterval.
 	ClaudePollInterval     time.Duration
@@ -55,6 +58,7 @@ func ConfigFromEnv() (Config, error) {
 
 		BifrostURL:          os.Getenv("BIFROST_URL"),
 		BifrostSetupToken:   os.Getenv("BIFROST_SETUP_TOKEN"),
+		BifrostDashboardURL: os.Getenv("BIFROST_DASHBOARD_URL"),
 		BifrostPollInterval: 30 * time.Second,
 	}
 	for key, dst := range map[string]*time.Duration{
@@ -73,6 +77,9 @@ func ConfigFromEnv() (Config, error) {
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, errors.New("DATABASE_URL is required")
+	}
+	if cfg.BifrostDashboardURL != "" && !validDashboardURL(cfg.BifrostDashboardURL) {
+		return Config{}, fmt.Errorf("BIFROST_DASHBOARD_URL: want an absolute http(s) URL, got %q", cfg.BifrostDashboardURL)
 	}
 	return cfg, nil
 }

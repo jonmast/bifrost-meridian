@@ -21,6 +21,7 @@ quota-service import-cpa --sqlite <file> --dsn <postgres>   # one-shot CPA seed;
 | `POLL_INTERVAL` | `5m` | Go duration. Default for every Upstream. |
 | `CLAUDE_POLL_INTERVAL` | `POLL_INTERVAL` | |
 | `OPENCODE_GO_POLL_INTERVAL` | `POLL_INTERVAL` | |
+| `BIFROST_DASHBOARD_URL` | empty | Bifrost's dashboard as a browser reaches it (absolute http(s) URL). The session cache UI links each request to its log there; empty means no links. |
 | `BIFROST_POLL_INTERVAL` | `30s` | |
 | `LISTEN_ADDR` | `:8080` | |
 | `TZ` | `America/New_York` (image) | |
@@ -57,6 +58,7 @@ The Gateway source reads Bifrost's `GET /api/logs` oldest first, 1000 per page, 
 - `GET /v1/sessions/{id}`: one Session's requests, oldest first, each with `at`, `request_id`, `model`, `input_tokens` (uncached), `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cache_write_5m_tokens`, `cache_write_1h_tokens`, `context_tokens`, `latency_ms` and `classification`, plus the Session's `parent_session_id`, `children` (the Sessions it spawned, in start order), `cache_hit_rate` and `cache_expiry`. 404 if no request is recorded for it.
 
   Session rules (ported from CPA's session cache, and computed on read, never stored): a Session is its completed (`success`) requests, ordered by start time; requests in progress and failed ones are left out. A request is a **Cache Miss** (`miss`) if its cache reads are lower than the previous request's cache reads plus cache writes, a `hit` otherwise, and the first request is `neutral`. `cache_hit_rate` is Σ cache reads ÷ Σ context tokens (input + cache reads + cache writes, which is Bifrost's `prompt_tokens`). `cache_expiry` comes from the newest request: `none` if it used no cache. Otherwise the TTL is the one that request wrote at (`write`: 1h if it wrote any 1h tokens, else 5m), or, for a request that only read, the TTL of the Session's last write (`inherited`), and `expires_at` is when its response finished (start + latency) plus that TTL. With no write that has a known TTL, it's `unknown` and `expires_at` is `null`. Subagent Sessions are linked through `parent_session_id` and `children`, never folded into their parent.
+- `GET /`: the session cache UI, ported from CPA's session-cache panel. It's one self-contained HTML page (no build step, no external assets, a strict CSP) that reads `/v1/sessions` from its own origin and sends no credentials, since the ingress puts it behind forward auth. It shows the Sessions list with cache hit rate and a live expiry countdown, and a warning while a telemetry source has a `last_error`. A Session's page has one bar per request (height = context tokens; green hit, red Cache Miss, grey first request), the clicked bar's breakdown with a link to its log in Bifrost's dashboard (`/workspace/logs?selected_log=<request ID>`, when `BIFROST_DASHBOARD_URL` is set), and links to its parent and subagent Sessions.
 - `GET /healthz`: 200 when the process is up and the database is reachable, else 503.
 
 ## Tests

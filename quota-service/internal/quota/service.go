@@ -41,6 +41,7 @@ type Service struct {
 	telemetry []*source
 	sources   []*source
 	loc       *time.Location
+	panel     []byte
 
 	mu        sync.Mutex
 	lastError map[string]string
@@ -79,6 +80,7 @@ func New(ctx context.Context, cfg Config, opts Options) (*Service, error) {
 		after:     opts.After,
 		lastError: map[string]string{},
 		loc:       opts.Location,
+		panel:     renderPanel(cfg.BifrostDashboardURL),
 	}
 	meridian := &meridianClient{baseURL: cfg.MeridianURL, apiKey: cfg.MeridianAPIKey, http: opts.HTTPClient}
 	openCodeGo := &openCodeGoClient{baseURL: cfg.OpenCodeGoURL, apiKey: cfg.OpenCodeGoAPIKey, http: opts.HTTPClient}
@@ -111,6 +113,7 @@ func (s *Service) Run(ctx context.Context) {
 // Handler serves the HTTP API.
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", s.handlePanel)
 	mux.HandleFunc("GET /v1/quota", s.handleQuota)
 	mux.HandleFunc("POST /v1/quota/refresh", s.handleRefresh)
 	mux.HandleFunc("GET /v1/quota/history", s.handleHistory)
