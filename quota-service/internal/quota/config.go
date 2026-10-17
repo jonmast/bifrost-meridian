@@ -29,6 +29,10 @@ type Config struct {
 	ClaudePollInterval     time.Duration
 	OpenCodeGoPollInterval time.Duration
 	BifrostPollInterval    time.Duration
+	// MeridianTelemetryPollInterval is how often Meridian's telemetry is
+	// copied. It must be short enough that Meridian's ring buffers don't
+	// overflow in between.
+	MeridianTelemetryPollInterval time.Duration
 }
 
 // interval returns the poll interval for a source.
@@ -37,6 +41,7 @@ func (c Config) interval(source string) time.Duration {
 		UpstreamClaude:     c.ClaudePollInterval,
 		UpstreamOpenCodeGo: c.OpenCodeGoPollInterval,
 		SourceBifrost:      c.BifrostPollInterval,
+		SourceMeridian:     c.MeridianTelemetryPollInterval,
 	}[source]
 	if d <= 0 {
 		return c.PollInterval
@@ -60,12 +65,16 @@ func ConfigFromEnv() (Config, error) {
 		BifrostSetupToken:   os.Getenv("BIFROST_SETUP_TOKEN"),
 		BifrostDashboardURL: os.Getenv("BIFROST_DASHBOARD_URL"),
 		BifrostPollInterval: 30 * time.Second,
+
+		MeridianTelemetryPollInterval: 30 * time.Second,
 	}
 	for key, dst := range map[string]*time.Duration{
 		"POLL_INTERVAL":             &cfg.PollInterval,
 		"CLAUDE_POLL_INTERVAL":      &cfg.ClaudePollInterval,
 		"OPENCODE_GO_POLL_INTERVAL": &cfg.OpenCodeGoPollInterval,
 		"BIFROST_POLL_INTERVAL":     &cfg.BifrostPollInterval,
+
+		"MERIDIAN_TELEMETRY_POLL_INTERVAL": &cfg.MeridianTelemetryPollInterval,
 	} {
 		if v := os.Getenv(key); v != "" {
 			d, err := time.ParseDuration(v)

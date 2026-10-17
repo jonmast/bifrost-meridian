@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -164,6 +165,9 @@ func (s *store) setCursor(ctx context.Context, source string, at time.Time) erro
 // upsertGatewayLogs stores each log's Gateway columns under its request ID,
 // replacing what an earlier read of the same log stored.
 func (s *store) upsertGatewayLogs(ctx context.Context, logs []gatewayLog) error {
+	// A batch is one transaction. Every source upserts requests in ID order,
+	// so two batches touching the same rows can't deadlock.
+	logs = slices.SortedFunc(slices.Values(logs), func(a, b gatewayLog) int { return strings.Compare(a.ID, b.ID) })
 	var b pgx.Batch
 	for _, l := range logs {
 		var session, parent *string

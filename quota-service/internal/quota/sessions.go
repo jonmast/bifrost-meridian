@@ -45,6 +45,44 @@ type sessionRow struct {
 	Write     int64
 	Write5m   int64
 	Write1h   int64
+
+	// Read for a Session's detail only.
+	Meridian       *meridianView
+	CacheMissAlert *alertView
+}
+
+// meridianView is Meridian's side of a request, nil until it's copied. At is
+// when Meridian finished it.
+type meridianView struct {
+	At                  time.Time `json:"at"`
+	Adapter             *string   `json:"adapter"`
+	RequestSource       *string   `json:"request_source"`
+	Model               *string   `json:"model"`
+	Mode                *string   `json:"mode"`
+	IsResume            *bool     `json:"is_resume"`
+	IsPassthrough       *bool     `json:"is_passthrough"`
+	LineageType         *string   `json:"lineage_type"`
+	SDKSessionID        *string   `json:"sdk_session_id"`
+	Status              *int      `json:"status"`
+	Error               *string   `json:"error"`
+	ProfileID           *string   `json:"profile_id"`
+	RouteKind           *string   `json:"route_kind"`
+	QueueWaitMS         *float64  `json:"queue_wait_ms"`
+	TTFBMS              *float64  `json:"ttfb_ms"`
+	UpstreamDurationMS  *float64  `json:"upstream_duration_ms"`
+	TotalDurationMS     *float64  `json:"total_duration_ms"`
+	InputTokens         *int64    `json:"input_tokens"`
+	OutputTokens        *int64    `json:"output_tokens"`
+	CacheReadTokens     *int64    `json:"cache_read_tokens"`
+	CacheCreationTokens *int64    `json:"cache_creation_tokens"`
+	CacheHitRate        *float64  `json:"cache_hit_rate"`
+}
+
+// alertView is Meridian's cache_miss alert on a request.
+type alertView struct {
+	At     time.Time `json:"at"`
+	Level  string    `json:"level"`
+	Detail string    `json:"detail"`
 }
 
 // ttl is the cache TTL the row wrote at: the longest, since that entry is the
@@ -109,6 +147,7 @@ type sessionSummary struct {
 	SessionID       string      `json:"session_id"`
 	ParentSessionID string      `json:"parent_session_id,omitempty"`
 	RequestCount    int64       `json:"request_count"`
+	CacheMissAlerts int64       `json:"cache_miss_alerts"`
 	LastModel       string      `json:"last_model"`
 	LastSeen        time.Time   `json:"last_seen"`
 	CacheHitRate    float64     `json:"cache_hit_rate"`
@@ -133,6 +172,9 @@ type requestDetail struct {
 	ContextTokens      int64     `json:"context_tokens"`
 	LatencyMS          float64   `json:"latency_ms"`
 	Classification     string    `json:"classification"`
+
+	Meridian       *meridianView `json:"meridian"`
+	CacheMissAlert *alertView    `json:"cache_miss_alert"`
 }
 
 type sessionDetailResponse struct {
@@ -221,6 +263,8 @@ func (s *Service) handleSession(w http.ResponseWriter, r *http.Request) {
 			ContextTokens:      row.Prompt,
 			LatencyMS:          row.LatencyMS,
 			Classification:     classification,
+			Meridian:           row.Meridian,
+			CacheMissAlert:     row.CacheMissAlert,
 		}
 		read += row.Read
 		context += row.Prompt
@@ -246,16 +290,49 @@ func scanSessionRow(row pgx.CollectableRow) (sessionRow, error) {
 	return r, err
 }
 
-// sessionRows returns a Session's completed requests in order, and its
-// parent as its newest request names it.
+const meridianColumns = `meridian_at, adapter, request_source, meridian_model, mode,
+	is_resume, is_passthrough, lineage_type, sdk_session_id, meridian_status, meridian_error,
+	profile_id, route_kind, queue_wait_ms, ttfb_ms, upstream_duration_ms, total_duration_ms,
+	meridian_input_tokens, meridian_output_tokens, meridian_cache_read_tokens,
+	meridian_cache_creation_tokens, meridian_cache_hit_rate,
+	cache_miss_alert_at, cache_miss_alert_level, cache_miss_alert`
+
+// scanDetailRow scans sessionRowColumns followed by meridianColumns.
+func scanDetailRow(row pgx.CollectableRow) (sessionRow, error) {
+	var r sessionRow
+	var m meridianView
+	var meridianAt, alertAt *time.Time
+	var alertLevel, alert *string
+	err := row.Scan(&r.At, &r.RequestID, &r.Model, &r.LatencyMS, &r.Prompt, &r.Output, &r.Read, &r.Write, &r.Write5m, &r.Write1h,
+		&meridianAt, &m.Adapter, &m.RequestSource, &m.Model, &m.Mode,
+		&m.IsResume, &m.IsPassthrough, &m.LineageType, &m.SDKSessionID, &m.Status, &m.Error,
+		&m.ProfileID, &m.RouteKind, &m.QueueWaitMS, &m.TTFBMS, &m.UpstreamDurationMS, &m.TotalDurationMS,
+		&m.InputTokens, &m.OutputTokens, &m.CacheReadTokens, &m.CacheCreationTokens, &m.CacheHitRate,
+		&alertAt, &alertLevel, &alert)
+	if meridianAt != nil {
+		m.At = *meridianAt
+		r.Meridian = &m
+	}
+	if alertAt != nil && alert != nil {
+		r.CacheMissAlert = &alertView{At: *alertAt, Detail: *alert}
+		if alertLevel != nil {
+			r.CacheMissAlert.Level = *alertLevel
+		}
+	}
+	return r, err
+}
+
+// sessionRows returns a Session's completed requests in order, each with
+// what Meridian reported about it, and the Session's parent as its newest
+// request names it.
 func (s *store) sessionRows(ctx context.Context, id string) ([]sessionRow, string, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+sessionRowColumns+`
+	rows, err := s.pool.Query(ctx, `SELECT `+sessionRowColumns+`, `+meridianColumns+`
 		FROM requests WHERE session_id = $1 AND status = 'success'
 		ORDER BY at, request_id`, id)
 	if err != nil {
 		return nil, "", err
 	}
-	out, err := pgx.CollectRows(rows, scanSessionRow)
+	out, err := pgx.CollectRows(rows, scanDetailRow)
 	if err != nil || len(out) == 0 {
 		return out, "", err
 	}
@@ -288,14 +365,14 @@ func (s *store) childSessions(ctx context.Context, id string) ([]string, error) 
 func (s *store) sessions(ctx context.Context, limit int, now time.Time) ([]sessionSummary, error) {
 	rows, err := s.pool.Query(ctx, `
 		WITH summary AS (
-			SELECT session_id, count(*) AS requests, max(at) AS last_seen,
+			SELECT session_id, count(*) AS requests, count(cache_miss_alert) AS alerts, max(at) AS last_seen,
 				coalesce(sum(cache_read_tokens), 0) AS read, coalesce(sum(prompt_tokens), 0) AS context
 			FROM requests WHERE session_id IS NOT NULL AND status = 'success'
 			GROUP BY session_id
 			ORDER BY last_seen DESC, session_id
 			LIMIT $1
 		)
-		SELECT summary.session_id, summary.requests, summary.last_seen, summary.read, summary.context,
+		SELECT summary.session_id, summary.requests, summary.alerts, summary.last_seen, summary.read, summary.context,
 			newest.*, last_write.cache_write_5m_tokens, last_write.cache_write_1h_tokens
 		FROM summary
 		CROSS JOIN LATERAL (
@@ -321,7 +398,7 @@ func (s *store) sessions(ctx context.Context, limit int, now time.Time) ([]sessi
 		var read, context int64
 		var newest sessionRow
 		var write5m, write1h *int64
-		err := row.Scan(&sum.SessionID, &sum.RequestCount, &sum.LastSeen, &read, &context, &sum.ParentSessionID,
+		err := row.Scan(&sum.SessionID, &sum.RequestCount, &sum.CacheMissAlerts, &sum.LastSeen, &read, &context, &sum.ParentSessionID,
 			&newest.At, &newest.RequestID, &newest.Model, &newest.LatencyMS, &newest.Prompt, &newest.Output,
 			&newest.Read, &newest.Write, &newest.Write5m, &newest.Write1h, &write5m, &write1h)
 		if err != nil {

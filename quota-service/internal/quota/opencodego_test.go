@@ -129,9 +129,12 @@ func failing(status int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) { http.Error(w, "boom", status) }
 }
 
+// counting counts the requests h serves, other than Meridian telemetry polls.
 func counting(n *atomic.Int32, h http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		n.Add(1)
+		if !strings.HasPrefix(r.URL.Path, "/telemetry/") {
+			n.Add(1)
+		}
 		h.ServeHTTP(w, r)
 	}
 }
@@ -272,14 +275,15 @@ func TestPerUpstreamIntervals(t *testing.T) {
 		})
 
 	// Each step: advance one minute, then wait for the expected hit counts
-	// and for both pollers (plus the daily prune) to be waiting on the clock again.
+	// and for both pollers (plus Meridian telemetry and the daily prune) to be
+	// waiting on the clock again.
 	want := [][2]int32{{1, 1}, {2, 1}, {3, 1}, {4, 2}, {5, 2}, {6, 2}, {7, 3}}
 	for i, w := range want {
 		if i > 0 {
 			clock.Advance(time.Minute)
 		}
 		waitFor(t, fmt.Sprintf("step %d hits %v", i, w), func() bool {
-			return claudeHits.Load() == w[0] && goHits.Load() == w[1] && clock.pending() == 3
+			return claudeHits.Load() == w[0] && goHits.Load() == w[1] && clock.pending() == 4
 		})
 	}
 	time.Sleep(50 * time.Millisecond)

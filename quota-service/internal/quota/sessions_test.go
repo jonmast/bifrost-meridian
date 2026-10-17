@@ -224,6 +224,7 @@ type sessionSummary struct {
 	SessionID       string      `json:"session_id"`
 	ParentSessionID string      `json:"parent_session_id"`
 	RequestCount    int64       `json:"request_count"`
+	CacheMissAlerts int64       `json:"cache_miss_alerts"`
 	LastModel       string      `json:"last_model"`
 	LastSeen        time.Time   `json:"last_seen"`
 	CacheHitRate    float64     `json:"cache_hit_rate"`

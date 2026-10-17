@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,7 +22,7 @@ import (
 // countingMeridian is an Upstream stub that counts hits and can be switched
 // between failing, returning a given utilization (0..1), and returning a raw
 // body. By default it speaks Meridian's 5h/7d format; goFormat switches to
-// opencode.ai's.
+// opencode.ai's. Only Quota polls count: it has no telemetry and answers 404.
 type countingMeridian struct {
 	hits     atomic.Int64
 	delay    time.Duration
@@ -46,6 +47,10 @@ func (m *countingMeridian) setBody(body string) {
 }
 
 func (m *countingMeridian) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/telemetry/") {
+		http.NotFound(w, r)
+		return
+	}
 	m.hits.Add(1)
 	time.Sleep(m.delay)
 	m.mu.Lock()

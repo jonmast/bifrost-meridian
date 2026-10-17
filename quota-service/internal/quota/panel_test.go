@@ -53,6 +53,7 @@ func TestPanelIsSelfContainedAndHardened(t *testing.T) {
 		".expiry.warm{", ".expiry.cold{", ".expiry.unknown{", ".expiry.none{",
 		`label:"expired"`, `label:"unknown"`, `label:"no cache"`, "setInterval(tick,1000)",
 		"last_error", "children", "parent_session_id",
+		"req.meridian", "cache_miss_alert", "cache_miss_alerts", ".bar.alerted::after", "cache_hit_rate",
 	} {
 		if !strings.Contains(doc, want) {
 			t.Errorf("panel missing %q", want)

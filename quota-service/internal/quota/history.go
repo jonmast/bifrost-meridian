@@ -72,13 +72,15 @@ func (s *store) history(ctx context.Context, upstream, window string, since time
 	})
 }
 
-// prune deletes samples observed and requests started before cutoff.
+// prune deletes samples observed and requests started before cutoff. A
+// request only Meridian has reported goes by when Meridian saw it.
 func (s *store) prune(ctx context.Context, cutoff time.Time) (int64, error) {
 	samples, err := s.pool.Exec(ctx, `DELETE FROM samples WHERE observed_at < $1`, cutoff)
 	if err != nil {
 		return 0, err
 	}
-	requests, err := s.pool.Exec(ctx, `DELETE FROM requests WHERE at < $1`, cutoff)
+	requests, err := s.pool.Exec(ctx, `DELETE FROM requests WHERE at < $1
+		OR (at IS NULL AND coalesce(meridian_at, cache_miss_alert_at) < $1)`, cutoff)
 	return samples.RowsAffected() + requests.RowsAffected(), err
 }
 

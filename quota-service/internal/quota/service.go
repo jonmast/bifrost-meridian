@@ -1,6 +1,6 @@
 // Package quota is Sextant, the Telemetry Hub: it polls Quota from each
-// Upstream and request logs from the Gateway, stores them in Postgres and
-// serves them over HTTP.
+// Upstream, request logs from the Gateway and per-request telemetry from
+// Meridian, stores them in Postgres and serves them over HTTP.
 package quota
 
 import (
@@ -88,6 +88,8 @@ func New(ctx context.Context, cfg Config, opts Options) (*Service, error) {
 		newSource(UpstreamClaude, s.pollQuota(meridian.fetch)),
 		newSource(UpstreamOpenCodeGo, s.pollQuota(openCodeGo.fetch)),
 	}
+	telemetry := &meridianTelemetryClient{baseURL: cfg.MeridianURL, apiKey: cfg.MeridianAPIKey, http: opts.HTTPClient}
+	s.telemetry = append(s.telemetry, newSource(SourceMeridian, s.pollMeridian(telemetry)))
 	if cfg.BifrostURL != "" {
 		gateway := &gatewayClient{baseURL: cfg.BifrostURL, setupToken: cfg.BifrostSetupToken, http: opts.HTTPClient}
 		s.telemetry = append(s.telemetry, newSource(SourceBifrost, s.pollGateway(gateway)))
