@@ -56,6 +56,9 @@ bifrost:
     # Built-in admin auth off: no credentials, so no auth_config is rendered.
     authConfig:
       isEnabled: false
+    # With admin auth off, Bifrost's OSS setup lock gates every management-API
+    # call on this token: the dashboard's setup screen and Sextant's log reads.
+    setupToken: env.BIFROST_SETUP_TOKEN
     client:
       # Every inference request needs a Virtual Key (x-api-key, Bearer or x-bf-vk).
       enforceAuthOnInference: true
@@ -129,9 +132,14 @@ bifrost:
             mode: include
             plugins: []
           export_overhead_spans: false
-    # Phoenix isn't a provider: providerSecrets is just upstream's way to inject
-    # an env var from an existing Secret. PHOENIX_OTLP_AUTH holds `Bearer <key>`.
+    # Phoenix and the setup token aren't providers: providerSecrets is just
+    # upstream's way to inject an env var from an existing Secret.
+    # PHOENIX_OTLP_AUTH holds `Bearer <key>`.
     providerSecrets:
+      setup:
+        existingSecret: bifrost-setup-token
+        key: token
+        envVar: BIFROST_SETUP_TOKEN
       phoenix:
         existingSecret: bifrost-phoenix-key
         key: authorization
@@ -327,7 +335,8 @@ routes:
     - /runware_passthrough/
     - /chatgpt_passthrough/
 
-# Quota Service: bjw-s app-template, aliased. Its database and role are created
+# Sextant, the Telemetry Hub (formerly the Quota Service, whose name the image,
+# alias and host keep for now): bjw-s app-template. Its database and role are created
 # by k8s-conf's postgres-init, with credentials in quota-postgres-credentials.
 quota-service:
   global:
@@ -370,6 +379,16 @@ quota-service:
                 secretKeyRef:
                   name: bifrost-secrets
                   key: opencode_go_api_key
+            # The Gateway Service, named as the upstream chart names it by default.
+            BIFROST_URL: >-
+              http://{{ ternary .Release.Name (printf "%s-bifrost" .Release.Name) (contains "bifrost" .Release.Name) }}:8080
+            BIFROST_SETUP_TOKEN:
+              valueFrom:
+                secretKeyRef:
+                  name: bifrost-setup-token
+                  key: token
+            # Site: keep in sync with routes.host.
+            BIFROST_DASHBOARD_URL: https://bifrost.homelab.jonmast.com
           probes:
             liveness: &probe
               enabled: true
@@ -387,19 +406,37 @@ quota-service:
       ports:
         http:
           port: *port
+  # Two Ingresses on one host, like the Gateway's routes. `app` serves Quota
+  # and /healthz with no auth; `ui` serves everything else (the session cache
+  # UI, /v1/sessions) behind forward-auth. Traefik ranks longer rules first.
   ingress:
     app:
-      # No auth: no middleware annotations.
+      # Only one Ingress requests the shared certificate, so cert-manager
+      # manages a single Certificate for quota-tls.
       annotations:
         cert-manager.io/cluster-issuer: cf-jonmast
       hosts:
         - host: &host quota.homelab.jonmast.com
           paths:
-            - path: /
-              service:
+            - path: /v1/quota
+              service: &backend
                 identifier: app
                 port: http
-      tls:
+            - path: /healthz
+              pathType: Exact
+              service: *backend
+      tls: &tls
         - secretName: quota-tls
           hosts:
             - *host
+    ui:
+      annotations:
+        # Site, required: Traefik forward-auth Middleware, as
+        # <namespace>-<name>@kubernetescrd (normally routes.middleware's).
+        traefik.ingress.kubernetes.io/router.middlewares: ""
+      hosts:
+        - host: *host
+          paths:
+            - path: /
+              service: *backend
+      tls: *tls

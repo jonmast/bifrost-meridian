@@ -2,7 +2,14 @@
 Two Traefik Ingresses on one host. Traefik ranks longer rules first, so the
 inference prefixes win over `/`, and any path not listed (including a prefix
 added by a later Bifrost upgrade) falls behind the forward-auth middleware.
+
+
+Sextant's two Ingresses are app-template's (`quota-service.ingress`); this
+only refuses to render its UI without a forward-auth Middleware.
 */ -}}
+{{- with (index .Values "quota-service" "ingress" "ui") }}
+{{- $_ := required "quota-service.ingress.ui needs the traefik.ingress.kubernetes.io/router.middlewares annotation: the forward-auth Middleware reference, e.g. bifrost-tinyauth@kubernetescrd" (index (.annotations | default dict) "traefik.ingress.kubernetes.io/router.middlewares") }}
+{{- end }}
 {{- $r := .Values.routes -}}
 {{- if $r.enabled }}
 {{- $middleware := required "routes.middleware is required: the forward-auth Middleware reference, e.g. bifrost-tinyauth@kubernetescrd" $r.middleware }}

@@ -18,7 +18,7 @@ quota-service import-cpa --sqlite <file> --dsn <postgres>   # one-shot CPA seed;
 | `OPENCODE_GO_URL` | `https://opencode.ai` | |
 | `OPENCODE_GO_API_KEY` | empty | Sent as `Authorization: Bearer`. The Go key from `bifrost-secrets`, the same one Bifrost's `opencode-go` provider uses. |
 | `BIFROST_URL` | empty | The Gateway whose request logs are copied. Empty turns the Gateway source off. |
-| `BIFROST_SETUP_TOKEN` | empty | Sent as `X-Bifrost-Setup-Token`; Bifrost requires it on `/api/*` while dashboard auth is off. |
+| `BIFROST_SETUP_TOKEN` | empty | Sent as `X-Bifrost-Setup-Token`; Bifrost requires it on `/api/*` while dashboard auth is off. The chart fills it from `bifrost-setup-token`, the Secret the Gateway's own `setup_token` comes from. |
 | `POLL_INTERVAL` | `5m` | Go duration. Default for every Upstream. |
 | `CLAUDE_POLL_INTERVAL` | `POLL_INTERVAL` | |
 | `OPENCODE_GO_POLL_INTERVAL` | `POLL_INTERVAL` | |

@@ -41,6 +41,10 @@ bifrost:
 routes:
   middleware: bifrost-tinyauth@kubernetescrd
 quota-service:
+  ingress:
+    ui:
+      annotations:
+        traefik.ingress.kubernetes.io/router.middlewares: bifrost-tinyauth@kubernetescrd
   controllers:
     quota-service:
       containers:
