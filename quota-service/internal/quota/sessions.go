@@ -17,6 +17,16 @@ const (
 	classificationNeutral = "neutral"
 )
 
+// Miss Causes, inferred in this order for a Cache Miss: switching model or
+// compacting re-writes the cache even while it's warm, so they explain a miss
+// better than an expiry does.
+const (
+	missCauseModelSwitch = "model_switch"
+	missCauseCompaction  = "compaction" // context below half the previous request's
+	missCauseExpired     = "expired"
+	missCauseUnknown     = "unknown"
+)
+
 // Where a Session's cache TTL comes from. A request that writes to the cache
 // says which TTL it wrote at (Claude Code picks 1h for main threads and 5m for
 // subagents behind Meridian); a request that only reads refreshes the entry at
@@ -130,6 +140,22 @@ func deriveCacheExpiry(newest sessionRow, lastWrite *sessionRow, now time.Time) 
 	return cacheExpiry{ExpiresAt: &at, TTLSeconds: int64(ttl / time.Second), TTLSource: source, Expired: now.After(at)}
 }
 
+// deriveMissCause says why row, a Cache Miss, missed against prev, the request
+// before it; lastWrite is the Session's newest row with a known TTL up to prev.
+// Expired means row started after prev's Cache Expiry, so an unknown TTL never
+// infers it.
+func deriveMissCause(row, prev sessionRow, lastWrite *sessionRow) string {
+	switch {
+	case row.Model != prev.Model:
+		return missCauseModelSwitch
+	case row.Prompt*2 < prev.Prompt:
+		return missCauseCompaction
+	case deriveCacheExpiry(prev, lastWrite, row.At).Expired:
+		return missCauseExpired
+	}
+	return missCauseUnknown
+}
+
 // cacheHitRate is cache reads over context tokens (input, cache reads and
 // cache writes), or 0 with no context tokens.
 func cacheHitRate(read, context int64) float64 {
@@ -183,6 +209,7 @@ type requestDetail struct {
 	ContextTokens      int64     `json:"context_tokens"`
 	LatencyMS          float64   `json:"latency_ms"`
 	Classification     string    `json:"classification"`
+	MissCause          string    `json:"miss_cause,omitempty"`
 
 	Meridian       *meridianView `json:"meridian"`
 	CacheMissAlert *alertView    `json:"cache_miss_alert"`
@@ -247,12 +274,13 @@ func (s *Service) handleSession(w http.ResponseWriter, r *http.Request) {
 	var read, context int64
 	var lastWrite *sessionRow
 	for i, row := range rows {
-		classification := classificationNeutral
+		classification, missCause := classificationNeutral, ""
 		if i > 0 {
 			prev := rows[i-1]
 			classification = classificationHit
 			if row.Read < prev.Read+prev.Write {
 				classification = classificationMiss
+				missCause = deriveMissCause(row, prev, lastWrite)
 			}
 		}
 		resp.Requests[i] = requestDetail{
@@ -268,6 +296,7 @@ func (s *Service) handleSession(w http.ResponseWriter, r *http.Request) {
 			ContextTokens:      row.Prompt,
 			LatencyMS:          row.LatencyMS,
 			Classification:     classification,
+			MissCause:          missCause,
 			Meridian:           row.Meridian,
 			CacheMissAlert:     row.CacheMissAlert,
 		}

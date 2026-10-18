@@ -258,6 +258,7 @@ type requestDetail struct {
 	ContextTokens      int64     `json:"context_tokens"`
 	LatencyMS          float64   `json:"latency_ms"`
 	Classification     string    `json:"classification"`
+	MissCause          string    `json:"miss_cause"`
 }
 
 type sessionDetail struct {
@@ -415,6 +416,48 @@ func TestCacheExpiryFollowsTheWrittenTTL(t *testing.T) {
 		if d := h.session(t, s.SessionID); !sameExpiry(d.CacheExpiry, want[s.SessionID]) {
 			t.Errorf("%s detail cache_expiry = %+v, want %+v", s.SessionID, d.CacheExpiry, want[s.SessionID])
 		}
+	}
+}
+
+func TestCacheMissesGetAMissCause(t *testing.T) {
+	gw := &fakeGateway{}
+	gw.put(
+		gatewayLog{ID: "c1", At: t0.Add(-10 * time.Hour), Model: "m1", Session: "ses_causes",
+			LatencyMS: 1000, Prompt: 10000, Write1h: 10000},
+		// Expired too, but a model switch re-writes the cache even when warm.
+		gatewayLog{ID: "c2", At: t0.Add(-8 * time.Hour), Model: "m2", Session: "ses_causes",
+			LatencyMS: 1000, Prompt: 20000, Write1h: 20000},
+		// Expired too, but the context shrank below half: compaction.
+		gatewayLog{ID: "c3", At: t0.Add(-6 * time.Hour), Model: "m2", Session: "ses_causes",
+			LatencyMS: 1000, Prompt: 5000, Write1h: 5000},
+		gatewayLog{ID: "c4", At: t0.Add(-4 * time.Hour), Model: "m2", Session: "ses_causes",
+			LatencyMS: 1000, Prompt: 6000, Write1h: 6000},
+		// Still warm, same model, no compaction: no known cause.
+		gatewayLog{ID: "c5", At: t0.Add(-4*time.Hour + time.Minute), Model: "m2", Session: "ses_causes",
+			LatencyMS: 1000, Prompt: 7000, Read: 1000, Write1h: 6000},
+		gatewayLog{ID: "c6", At: t0.Add(-4*time.Hour + 2*time.Minute), Model: "m2", Session: "ses_causes",
+			LatencyMS: 1000, Prompt: 7100, Read: 7000},
+		// No write says at which TTL, so a long gap is never called Expired.
+		gatewayLog{ID: "u1", At: t0.Add(-3 * time.Hour), Model: "m", Session: "ses_nottl",
+			LatencyMS: 1000, Prompt: 4000, Read: 4000},
+		gatewayLog{ID: "u2", At: t0.Add(-1 * time.Hour), Model: "m", Session: "ses_nottl",
+			LatencyMS: 1000, Prompt: 4000},
+	)
+	h := startHub(t, gw)
+
+	causes := func(id string) []string {
+		var got []string
+		for _, r := range h.session(t, id).Requests {
+			got = append(got, r.RequestID+":"+r.Classification+":"+r.MissCause)
+		}
+		return got
+	}
+	want := []string{"c1:neutral:", "c2:miss:model_switch", "c3:miss:compaction", "c4:miss:expired", "c5:miss:unknown", "c6:hit:"}
+	if got := causes("ses_causes"); !slices.Equal(got, want) {
+		t.Errorf("ses_causes = %v, want %v", got, want)
+	}
+	if got, want := causes("ses_nottl"), []string{"u1:neutral:", "u2:miss:unknown"}; !slices.Equal(got, want) {
+		t.Errorf("ses_nottl = %v, want %v", got, want)
 	}
 }
 
