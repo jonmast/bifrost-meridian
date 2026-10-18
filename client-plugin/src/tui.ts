@@ -9,6 +9,7 @@ import {
   verdictTracker,
   type QuotaBody,
 } from "@jonmast/bifrost-client-shared/quota"
+import { registerCacheWidget } from "./cache-widget.js"
 
 /** Same default as the server half's `quotaURL`; kept here so the TUI bundle doesn't load it. */
 const DEFAULT_QUOTA_URL = "https://quota.homelab.jonmast.com"
@@ -34,12 +35,12 @@ export function readQuotaOptions(input?: Record<string, unknown>): QuotaOptions 
   }
 }
 
-type Context = Pick<Plugin.Context, "options" | "keymap" | "ui">
+type Context = Pick<Plugin.Context, "options" | "keymap" | "ui" | "data" | "theme">
 
 /**
- * The TUI half of the Client Plugin: the Quota command and the verdict-change
- * toast. It never touches a request hook, so the Quota Service can't delay or
- * fail a chat request.
+ * The TUI half of the Client Plugin: the Quota command, the verdict-change
+ * toast and the cache widget. It never touches a request hook, so Sextant
+ * can't delay or fail a chat request.
  */
 export const clientPluginTui = {
   id: "opencode-bifrost.quota",
@@ -102,9 +103,12 @@ export const clientPluginTui = {
       },
     })
 
+    const disposeWidget = registerCacheWidget(ctx, { quotaURL: options.quotaURL, timeoutMs: options.quotaTimeoutMs })
+
     const dispose = () => {
       disposed = true
       disposeLayer()
+      disposeWidget()
     }
     if (options.quotaPollMs === 0) return dispose
     let polling = false

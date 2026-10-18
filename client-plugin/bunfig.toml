@@ -1,0 +1,3 @@
+[test]
+# Compiles the TUI half's JSX with OpenTUI's Solid transform, as the build does.
+preload = ["@opentui/solid/preload"]

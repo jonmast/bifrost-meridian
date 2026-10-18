@@ -1,7 +1,7 @@
 {
   "name": "@jonmast/bifrost-client-shared",
   "version": "0.0.0",
-  "description": "Code shared by the OpenCode Client Plugin and the Pi extension: Gateway and models.dev discovery, Go reasoning variants and the Quota Service client. Bundled into each, never published.",
+  "description": "Code shared by the OpenCode Client Plugin and the Pi extension: Gateway and models.dev discovery, Go reasoning variants, the Quota Service client and Sextant's per-Session cache view. Bundled into each, never published.",
   "type": "module",
   "license": "MIT",
   "private": true,

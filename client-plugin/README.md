@@ -13,6 +13,7 @@ An OpenCode 2.x Client Plugin for the Gateway. It replaces `@jonmast/opencode-cl
 - adds `x-opencode-session` to every request to both providers, so Meridian can resume sessions and opencode.ai can route stickily. On Claude requests it also sends Meridian's OpenCode identity — `x-opencode-agent-mode`, `x-opencode-agent-name` and `x-meridian-source` — so subagents get their own `session#agent` key and the 200k tier, and hidden `title`/`summary` one-shots are detached from the visible conversation instead of advancing it.
 - labels requests to both providers for Sextant (ADR 0005). Each HTTP attempt, retries included, gets a fresh `x-request-id`, which the Gateway's log and Meridian both use as the request's ID. A request in a Session also gets `x-bf-session-id` naming it and, for a subagent's Session, `x-bf-lh-parent-session-id` naming the Session that spawned it, taken from OpenCode's own parent header, which is removed from Claude requests. The Gateway logs these two and never forwards them.
 - shows **Quota** in the TUI (the package's `tui` entry): `/quota` (also in the command palette) calls `POST <quota>/v1/quota/refresh`, then shows `GET /v1/quota` for every Upstream and window, with utilization, reset time, verdict, confidence, projected exhaustion, and the stale, seeded, last-error and not-fresh states. A toast appears when a window's verdict changes. Quota calls never run on the request path, and a Quota Service outage is shown as an error toast.
+- shows a cache widget in the prompt footer for the Session being viewed: the time since its last request over its prompt cache TTL, ticking every second, coloured by where it stands against its **Cache Expiry** like Sextant's panel: `cache 12m 04s / 1h` green while **Warm**, amber while **Cooling** (the last tenth of the TTL), red and struck through once **Cold**. The count restarts as soon as OpenCode reports a step ended; the TTL comes from Sextant's open `GET <quota>/v1/cache/{session}` (ADR 0006), fetched when a Session is shown and again 35 s after each step, once Sextant has copied it. Without a known TTL (not a Claude Session, Sextant doesn't know it yet, or Sextant is down) the count runs over `?` in muted italics, with no toast; a Session whose newest request used no cache shows `cache —`.
 
 ## Install
 
@@ -97,5 +98,7 @@ cd client-plugin
 bun run typecheck
 bun test ./src
 ```
+
+The build (`scripts/build.ts`) compiles the TUI half's JSX with OpenTUI's Solid transform and leaves Solid, OpenTUI and `@opencode/plugin` external: OpenCode supplies its own at load time, so the widget runs on the host's Solid runtime. `bunfig.toml` preloads the same transform for the tests, and the widget's test renders it in OpenTUI's test renderer.
 
 The tests start the Client Plugin against a stub Gateway and a stub models.dev over HTTP, and send real SDK requests built from the providers it registers. `scripts/check.sh client-plugin`, from the repo root, runs the same steps CI does (with a frozen lockfile).

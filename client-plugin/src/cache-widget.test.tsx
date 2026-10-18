@@ -1,0 +1,81 @@
+import { afterEach, expect, test } from "bun:test"
+import { RGBA } from "@opentui/core"
+import { testRender } from "@opentui/solid"
+import { registerCacheWidget } from "./cache-widget.js"
+
+const min = 60_000
+const cleanups: Array<() => unknown> = []
+afterEach(async () => {
+  for (const c of cleanups.splice(0)) await c()
+})
+
+/** Sextant's `/v1/cache/{id}`: `ses_warm` ended 12 minutes ago at a 1h TTL; anything else is unknown. */
+function stubSextant() {
+  const server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      if (new URL(request.url).pathname !== "/v1/cache/ses_warm") return Response.json({}, { status: 404 })
+      const ended = Date.now() - 12 * min
+      return Response.json({
+        cache_expiry: { expires_at: new Date(ended + 60 * min).toISOString(), ttl_seconds: 3600, ttl_source: "write", expired: false },
+        last_request: { at: new Date(ended - 1000).toISOString(), ended_at: new Date(ended).toISOString(), classification: "hit", cache_write_tokens: 0 },
+      })
+    },
+  })
+  cleanups.push(() => server.stop(true))
+  return `http://127.0.0.1:${server.port}`
+}
+
+function fakeContext() {
+  const claims: Array<{ append?: string; render: (input: any) => any }> = []
+  let onStep: ((event: any) => void) | undefined
+  const color = (hex: string) => RGBA.fromHex(hex)
+  const ctx = {
+    data: {
+      on: (type: string, handler: (event: any) => void) => {
+        if (type === "session.step.ended") onStep = handler
+        return () => {}
+      },
+    },
+    theme: {
+      text: {
+        muted: color("#888888"),
+        feedback: { success: { base: color("#00ff00") }, warning: { base: color("#ffaa00") }, error: { base: color("#ff0000") } },
+      },
+    },
+    ui: { slot: (claim: any) => (claims.push(claim), () => {}) },
+  }
+  return { ctx: ctx as any, claims, step: (sessionID: string) => onStep?.({ created: Date.now(), data: { sessionID } }) }
+}
+
+async function mount(quotaURL: string, sessionID?: string) {
+  const fake = fakeContext()
+  cleanups.push(registerCacheWidget(fake.ctx, { quotaURL, timeoutMs: 2000 }))
+  const claim = fake.claims.find((c) => c.append === "prompt.footer.status")
+  if (!claim) throw new Error("cache widget not in prompt.footer.status")
+  const view = await testRender(() => claim.render({ sessionID, mode: "normal", showDetails: false }), { width: 40, height: 1 })
+  cleanups.push(view.dispose)
+  return { ...fake, view }
+}
+
+test("shows the viewed Session's time since its last request over Sextant's TTL", async () => {
+  const { view, step } = await mount(stubSextant(), "ses_warm")
+  await view.waitForFrame((frame) => /cache 1[12]m \d\ds \/ 1h/.test(frame))
+
+  // A step that just ended restarts the count without waiting for Sextant.
+  step("ses_warm")
+  await view.waitForFrame((frame) => /cache [01]s \/ 1h/.test(frame))
+})
+
+test("a Session Sextant doesn't know counts from its last step over an unknown period", async () => {
+  const { view, step } = await mount(stubSextant(), "ses_new")
+  await view.waitForFrame((frame) => frame.includes("cache —"))
+  step("ses_new")
+  await view.waitForFrame((frame) => /cache [01]s \/ \?/.test(frame))
+})
+
+test("renders nothing outside a Session", async () => {
+  const { view } = await mount(stubSextant())
+  await view.renderOnce()
+  expect(view.captureCharFrame().trim()).toBe("")
+})

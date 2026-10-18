@@ -17,6 +17,7 @@ function fakeTui(options: Record<string, unknown>) {
   let inSlotRender = false
   const ctx = {
     options,
+    data: { on: () => () => {} },
     keymap: {
       layer: (fn: () => { commands?: readonly any[] }) => {
         if (!inSlotRender) throw new Error("Keymap.Provider is missing")
@@ -27,8 +28,10 @@ function fakeTui(options: Record<string, unknown>) {
       toast: { show: (t: Toast) => void toasts.push(t) },
       dialog: { alert: async (a: { title: string; message: string }) => void alerts.push(a) },
       // The host runs slot renders under the Keymap provider; the fake invokes
-      // the render immediately so `keymap.layer` runs as it does at runtime.
-      slot: (claim: { render: () => unknown }) => {
+      // the `app` render immediately so `keymap.layer` runs as it does at
+      // runtime. Other slots render JSX, which needs the host's renderer.
+      slot: (claim: { append?: string; render: () => unknown }) => {
+        if (claim.append !== "app") return () => {}
         inSlotRender = true
         try {
           claim.render()
