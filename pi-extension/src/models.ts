@@ -4,6 +4,7 @@
  */
 
 import type { DiscoveredModel } from "@jonmast/bifrost-client-shared/catalog"
+import { requestIDFetch } from "@jonmast/bifrost-client-shared/telemetry"
 import type { Api, Model, ModelThinkingLevel, ProviderStreams, ThinkingLevelMap } from "@earendil-works/pi-ai"
 import { getModels } from "@earendil-works/pi-ai/compat"
 import type { Headers } from "./meridian.js"
@@ -116,6 +117,21 @@ export function withRequestHeaders(
       streams.stream(model, context, { ...options, headers: headers(options?.headers, options ?? {}) }),
     streamSimple: (model, context, options) =>
       streams.streamSimple(model, context, { ...options, headers: headers(options?.headers, options ?? {}) }),
+  }
+}
+
+/**
+ * Wraps an API implementation so every HTTP attempt gets a fresh request ID.
+ * pi-ai retries with the headers it built once, so the ID goes in through its
+ * `fetch`, which runs per attempt.
+ */
+export function withRequestIDs(streams: ProviderStreams): ProviderStreams {
+  return {
+    ...streams,
+    stream: (model, context, options) =>
+      streams.stream(model, context, { ...options, fetch: requestIDFetch(options?.fetch ?? fetch) }),
+    streamSimple: (model, context, options) =>
+      streams.streamSimple(model, context, { ...options, fetch: requestIDFetch(options?.fetch ?? fetch) }),
   }
 }
 

@@ -10,6 +10,7 @@ import {
   preserveVariants,
   type DiscoveredProvider,
 } from "./catalog.js"
+import { PARENT_SESSION_HEADER, SESSION_HEADER, withRequestID } from "@jonmast/bifrost-client-shared/telemetry"
 import { applyMeridianHeaders, fallbackAgentTraits, type AgentTraits } from "./meridian.js"
 
 export const DEFAULT_GATEWAY_URL = "https://bifrost.homelab.jonmast.com"
@@ -137,9 +138,12 @@ export default Plugin.define({
 
     // The session ID changes per request, so only a per-request hook can supply
     // it. Claude requests also need Meridian's agent identity; Go requests need
-    // only the session header, for opencode.ai's sticky routing.
+    // only the session header, for opencode.ai's sticky routing. Both name
+    // their Session and its parent for Sextant, the parent read before
+    // Meridian's headers replace it.
     await ctx.session.hook("model.request", async (request) => {
       if (!OWNED_PROVIDERS.has(request.model.providerID)) return
+      const parent = readHeader(request.headers, "x-opencode-parent-session-id") ?? readHeader(request.headers, "x-parent-session-id")
       if (request.model.providerID === CLAUDE_PROVIDER_ID) {
         applyMeridianHeaders(request.headers, {
           sessionID: request.sessionID,
@@ -147,12 +151,25 @@ export default Plugin.define({
           kind: request.kind,
           traits: await resolveTraits(request.agent),
         })
-        return
-      }
-      if (!hasHeader(request.headers, "x-opencode-session")) {
+      } else if (!hasHeader(request.headers, "x-opencode-session")) {
         request.headers["x-opencode-session"] = request.sessionID
       }
+      // A detached one-shot belongs to no Session, so it is logged without one.
+      if (!hasHeader(request.headers, "x-opencode-session")) return
+      request.headers[SESSION_HEADER] = request.sessionID
+      if (parent) request.headers[PARENT_SESSION_HEADER] = parent
     })
+
+    // Retries reuse the model request, so the request ID is set per HTTP attempt.
+    for (const providerID of OWNED_PROVIDERS) {
+      await ctx.session.hook(
+        "http.request",
+        (event) => {
+          event.request = withRequestID(event.request)
+        },
+        { providerID },
+      )
+    }
 
     const report = diagnostics()
     let inFlight = false
@@ -248,6 +265,11 @@ function deadline(ms: number) {
 
 function hasHeader(headers: Record<string, string>, name: string) {
   return Object.keys(headers).some((key) => key.toLowerCase() === name)
+}
+
+function readHeader(headers: Record<string, string>, name: string) {
+  const key = Object.keys(headers).find((key) => key.toLowerCase() === name)
+  return key === undefined ? undefined : headers[key]?.trim() || undefined
 }
 
 /** Resolves an agent's mode from the running catalog, or `undefined` if it is unavailable. */

@@ -31,6 +31,14 @@ _Avoid_: calling it a "Plugin" unqualified
 An Upstream's own usage allowance for our subscription (e.g. Claude 5h/7d windows plus per-model weekly windows like 7d Fable, OpenCode Go rolling/weekly/monthly), set by the vendor. Not the Gateway's self-imposed budgets or rate limits.
 _Avoid_: budget, rate limit (those are Gateway governance)
 
-**Quota Service**:
-The standalone service that polls each Upstream's **Quota**, keeps its history, and projects exhaustion.
-_Avoid_: quota plugin
+**Telemetry Hub**:
+Sextant, the standalone service that keeps history the Gateway and Upstreams don't: each Upstream's **Quota** with projected exhaustion, and every request joined across the Gateway and Meridian.
+_Avoid_: Quota Service (its old name), quota plugin
+
+**Session**:
+A client's conversation, identified by the client's own session ID (an OpenCode session). A subagent runs in its own Session, linked to the Session that spawned it. Not Meridian's internal Claude Code session.
+_Avoid_: conversation, thread
+
+**Cache Miss**:
+A request that reads less from the prompt cache than the previous request in its **Session** left there. Distinct from the Gateway's own response cache.
+_Avoid_: cache bust

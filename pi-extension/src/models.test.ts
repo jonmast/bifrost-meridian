@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { ProviderStreams } from "@earendil-works/pi-ai"
-import { withRequestHeaders, withRequestPayload } from "./models.js"
+import { withRequestHeaders, withRequestIDs, withRequestPayload } from "./models.js"
 
 /** Builds a fake `ProviderStreams` whose stream/streamSimple capture the options they receive. */
 function fakeStreams(capture: { stream?: unknown; streamSimple?: unknown }): ProviderStreams {
@@ -36,6 +36,27 @@ describe("withRequestHeaders", () => {
       { path: "stream", headers: { "x-meridian-agent": "pi" } },
       { path: "streamSimple", headers: { "x-meridian-agent": "pi" } },
     ])
+  })
+})
+
+describe("withRequestIDs", () => {
+  test("gives each fetch a request ID of its own, so a retry isn't logged under its first attempt's", async () => {
+    const ids: Array<string | null> = []
+    const streams = fakeStreams({
+      // Stands in for pi-ai retrying: two fetches for one stream call.
+      stream: async (_m, _c, options) => {
+        await options!.fetch!("http://gateway/v1/messages")
+        await options!.fetch!("http://gateway/v1/messages")
+      },
+    })
+    const callerFetch = async (_input: unknown, init?: RequestInit) => {
+      ids.push(new Headers(init?.headers).get("x-request-id"))
+      return new Response(null, { status: 204 })
+    }
+    await withRequestIDs(streams).stream({} as never, {} as never, { fetch: callerFetch as never })
+    expect(ids).toHaveLength(2)
+    expect(ids[0]).not.toBeNull()
+    expect(ids[0]).not.toBe(ids[1])
   })
 })
 

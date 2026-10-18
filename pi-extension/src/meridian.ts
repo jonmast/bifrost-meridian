@@ -11,6 +11,8 @@
  * supply them.
  */
 
+import { PARENT_SESSION_HEADER, SESSION_HEADER } from "@jonmast/bifrost-client-shared/telemetry"
+
 export const MERIDIAN_AGENT = "pi"
 /** pi-subagents hides the child's agent name, so every child shares this one. */
 export const SUBAGENT_SOURCE = "subagent-pi"
@@ -68,26 +70,45 @@ const IDENTITY_HEADERS = [
   "x-meridian-opencode-turn",
 ]
 
+/**
+ * The session a subagent's request was spawned from: the current session, for
+ * an in-process child. A runner process never sees its parent's session ID.
+ */
+export function parentSessionId(identity: RequestIdentity): string | undefined {
+  if (identity.childProcess || identity.sessionId === undefined) return undefined
+  return classifyRequest(identity) === "subagent" ? identity.primarySessionId : undefined
+}
+
 /** Returns `headers` with Meridian's identity for one Claude request applied. */
 export function claudeHeaders(
   headers: Headers | undefined,
   identity: RequestIdentity,
 ): Headers {
-  const next = withoutHeaders(headers, IDENTITY_HEADERS)
+  const next = withoutHeaders(headers, [...IDENTITY_HEADERS, ...LOG_HEADERS])
   next["x-meridian-agent"] = MERIDIAN_AGENT
   if (identity.sessionId !== undefined) next["x-session-affinity"] = identity.sessionId
   const kind = classifyRequest(identity)
   if (kind === "subagent") next["x-meridian-source"] = SUBAGENT_SOURCE
   if (kind === "compaction") next["x-meridian-source"] = COMPACTION_SOURCE
-  return next
+  return withLogHeaders(next, identity)
 }
 
 /** Returns `headers` with the session headers opencode.ai routes Go requests by. */
-export function goHeaders(headers: Headers | undefined, sessionId: string | undefined): Headers {
-  const next = withoutHeaders(headers, ["x-opencode-session", "x-opencode-client"])
+export function goHeaders(headers: Headers | undefined, identity: RequestIdentity): Headers {
+  const next = withoutHeaders(headers, ["x-opencode-session", "x-opencode-client", ...LOG_HEADERS])
   next["x-opencode-client"] = MERIDIAN_AGENT
-  if (sessionId !== undefined) next["x-opencode-session"] = sessionId
-  return next
+  if (identity.sessionId !== undefined) next["x-opencode-session"] = identity.sessionId
+  return withLogHeaders(next, identity)
+}
+
+/** The Gateway-only headers naming a request's Session and its parent for Sextant. */
+const LOG_HEADERS = [SESSION_HEADER, PARENT_SESSION_HEADER]
+
+function withLogHeaders(headers: Headers, identity: RequestIdentity): Headers {
+  if (identity.sessionId !== undefined) headers[SESSION_HEADER] = identity.sessionId
+  const parent = parentSessionId(identity)
+  if (parent !== undefined) headers[PARENT_SESSION_HEADER] = parent
+  return headers
 }
 
 function withoutHeaders(headers: Headers | undefined, names: string[]): Headers {

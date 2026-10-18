@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Api, Model, Provider } from "@earendil-works/pi-ai"
 import { createModels, InMemoryCredentialStore } from "@earendil-works/pi-ai/compat"
+import { PARENT_SESSION_HEADER, REQUEST_ID_HEADER, SESSION_HEADER } from "@jonmast/bifrost-client-shared/telemetry"
 import { eventually, quotaBody, stubQuota } from "@jonmast/bifrost-client-shared/testing"
 import { CATALOG_FILE, createBifrostExtension, OPTIONS_FILE, PROVIDER_ID } from "./index.js"
 
@@ -305,6 +306,23 @@ describe("Pi extension", () => {
     expect(compaction!.headers.get("x-meridian-source")).toBe("subagent-compaction")
     expect(child!.headers.get("x-session-affinity")).toBe("ses_child")
     expect(child!.headers.get("x-meridian-source")).toBe("subagent-pi")
+    expect(child!.headers.get(PARENT_SESSION_HEADER)).toBe("ses_parent")
+    expect(compaction!.headers.get(PARENT_SESSION_HEADER)).toBeNull()
+  })
+
+  test("gives every Claude and Go request to the Gateway its own request ID", async () => {
+    const { gateway, agentDir, options } = setup()
+    const pi = await load({ agentDir, options })
+    await pi.startSession("ses_parent")
+
+    await send(pi, "claude-sonnet-4-6", { sessionId: "ses_parent" })
+    await send(pi, "claude-sonnet-4-6", { sessionId: "ses_parent" })
+    await send(pi, "opencode-go/glm-5.3", { sessionId: "ses_parent" })
+    const sent = [...gateway.requests("/anthropic_passthrough/v1/messages"), ...gateway.requests("/v1/chat/completions")]
+    const ids = sent.map((request) => request.headers.get(REQUEST_ID_HEADER))
+    expect(ids).toHaveLength(3)
+    expect(ids.every((id) => /^[0-9a-f-]{36}$/.test(id ?? ""))).toBe(true)
+    expect(new Set(ids).size).toBe(3)
   })
 
   test("sends the chosen effort on Claude requests with mid-conversation effort switching", async () => {
@@ -362,6 +380,7 @@ describe("Pi extension", () => {
     expect(request!.body.reasoning_effort).toBe("high")
     expect(request!.headers.get("authorization")).toBe(`Bearer ${VIRTUAL_KEY}`)
     expect(request!.headers.get("x-opencode-session")).toBe("ses_parent")
+    expect(request!.headers.get(SESSION_HEADER)).toBe("ses_parent")
     expect(request!.headers.get("x-meridian-agent")).toBeNull()
   })
 

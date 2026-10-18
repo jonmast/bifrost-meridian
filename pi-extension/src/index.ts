@@ -22,7 +22,16 @@ import {
   type QuotaBody,
 } from "@jonmast/bifrost-client-shared/quota"
 import { claudeHeaders, effortPayload, goHeaders, SUBAGENT_CHILD_ENV } from "./meridian.js"
-import { CLAUDE_API, claudeModel, GO_API, goModel, PROVIDER_ID, withRequestHeaders, withRequestPayload } from "./models.js"
+import {
+  CLAUDE_API,
+  claudeModel,
+  GO_API,
+  goModel,
+  PROVIDER_ID,
+  withRequestHeaders,
+  withRequestIDs,
+  withRequestPayload,
+} from "./models.js"
 import { readOptions, type ExtensionOptions } from "./options.js"
 
 export { PROVIDER_ID } from "./models.js"
@@ -64,7 +73,7 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
     let primarySessionId: string | undefined
 
     const claudeStreams = withRequestPayload(
-      withRequestHeaders(anthropicMessagesApi(), (headers, request) =>
+      withRequestHeaders(withRequestIDs(anthropicMessagesApi()), (headers, request) =>
         claudeHeaders(headers, {
           sessionId: request.sessionId,
           primarySessionId,
@@ -74,8 +83,8 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
       ),
       effortPayload,
     )
-    const goStreams = withRequestHeaders(openAICompletionsApi(), (headers, request) =>
-      goHeaders(headers, request.sessionId),
+    const goStreams = withRequestHeaders(withRequestIDs(openAICompletionsApi()), (headers, request) =>
+      goHeaders(headers, { sessionId: request.sessionId, primarySessionId, childProcess }),
     )
     // Registered even with no models, so `/login bifrost` works before the
     // first discovery.
