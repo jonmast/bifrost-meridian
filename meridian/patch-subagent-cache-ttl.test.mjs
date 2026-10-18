@@ -6,12 +6,13 @@ import { join } from "node:path"
 import { test } from "node:test"
 import { patchDist, patchSource } from "./patch-subagent-cache-ttl.mjs"
 
-// The lines around the anchor in Meridian 1.77.1's bundled dist/cli-*.js.
+// The lines around the anchor in Meridian 1.83.1's bundled dist/cli-*.js.
 const BUNDLE = `
         const isSubagentRequest = declaredAgentMode === "subagent" || requestSource?.startsWith("subagent-") === true;
         const agentMode = isSubagentRequest ? "subagent" : declaredAgentMode;
         const requestedModel = typeof body.model === "string" ? body.model : "sonnet";
-        const envOverrides = explicitModelPin(requestedModel);
+        const benchSessionKey = adapter.getSessionId(c, body) || undefined;
+        const envOverrides = requestMeta.auxiliaryRequest ? { ...explicitModelPin(requestedModel), FORCE_PROMPT_CACHING_5M: "1" } : explicitModelPin(requestedModel);
         const extractedClientWorkingDirectory = adapter.extractClientWorkingDirectory?.(body);
 `
 
@@ -20,10 +21,10 @@ function explicitModelPin(requestedModel) {
 }
 
 // Evaluates the patched envOverrides line for one request.
-function envOverridesFor(source, isSubagentRequest, requestedModel) {
+function envOverridesFor(source, isSubagentRequest, requestedModel, auxiliaryRequest = false) {
   const line = source.split("\n").find((l) => l.includes("const envOverrides ="))
-  return new Function("isSubagentRequest", "requestedModel", "explicitModelPin", `${line}\nreturn envOverrides`)(
-    isSubagentRequest, requestedModel, explicitModelPin,
+  return new Function("isSubagentRequest", "requestedModel", "explicitModelPin", "requestMeta", `${line}\nreturn envOverrides`)(
+    isSubagentRequest, requestedModel, explicitModelPin, { auxiliaryRequest },
   )
 }
 
@@ -51,6 +52,13 @@ test("main-thread requests are unchanged", () => {
   const patched = patchSource(BUNDLE)
   assert.equal(envOverridesFor(patched, false, "sonnet"), undefined)
   assert.deepEqual(envOverridesFor(patched, false, "claude-sonnet-4-5"), { ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-4-5" })
+})
+
+test("auxiliary requests keep Meridian's own 5m caching, subagent or not", () => {
+  const patched = patchSource(BUNDLE)
+  for (const isSubagentRequest of [false, true]) {
+    assert.deepEqual(envOverridesFor(patched, isSubagentRequest, "sonnet", true), { FORCE_PROMPT_CACHING_5M: "1" })
+  }
 })
 
 test("returns null when the anchor is absent", () => {

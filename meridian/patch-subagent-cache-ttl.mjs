@@ -12,51 +12,29 @@
 import { readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
-// v1.80.0 and earlier: const envOverrides = explicitModelPin(requestedModel);
-// v1.83.1+: const envOverrides = requestMeta.auxiliaryRequest ? { ...explicitModelPin(requestedModel), FORCE_PROMPT_CACHING_5M: "1" } : explicitModelPin(requestedModel);
-const ANCHOR_OLD = "const envOverrides = explicitModelPin(requestedModel);"
-const PATCHED_OLD =
-  'const envOverrides = isSubagentRequest ? { ...explicitModelPin(requestedModel), CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" } : explicitModelPin(requestedModel);'
-const SUBAGENT_DECL_OLD = "const isSubagentRequest = "
-
-const ANCHOR_NEW = 'const envOverrides = requestMeta.auxiliaryRequest ? { ...explicitModelPin(requestedModel), FORCE_PROMPT_CACHING_5M: "1" } : explicitModelPin(requestedModel);'
-const PATCHED_NEW =
-  'const envOverrides = requestMeta.auxiliaryRequest ? { ...explicitModelPin(requestedModel), FORCE_PROMPT_CACHING_5M: "1", CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" } : explicitModelPin(requestedModel);'
-
-let ANCHOR, PATCHED, SUBAGENT_DECL
+// Meridian 1.83.1 already forces a 5m cache for auxiliary (title/summary)
+// requests; that branch is kept as is, and subagents get their own.
+const ANCHOR =
+  'const envOverrides = requestMeta.auxiliaryRequest ? { ...explicitModelPin(requestedModel), FORCE_PROMPT_CACHING_5M: "1" } : explicitModelPin(requestedModel);'
+const PATCHED =
+  'const envOverrides = requestMeta.auxiliaryRequest ? { ...explicitModelPin(requestedModel), FORCE_PROMPT_CACHING_5M: "1" } : isSubagentRequest ? { ...explicitModelPin(requestedModel), CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" } : explicitModelPin(requestedModel);'
+// The patched line reads it, so it must be declared earlier in the same bundle.
+const SUBAGENT_DECL = "const isSubagentRequest = "
 
 function count(source, needle) {
   return source.split(needle).length - 1
 }
 
-// Returns the patched source, or null if it doesn't contain either anchor.
+// Returns the patched source, or null if it doesn't contain the anchor.
 export function patchSource(source) {
-  // Try new anchor first (v1.83.1+)
-  let n = count(source, ANCHOR_NEW)
-  if (n === 1) {
-    ANCHOR = ANCHOR_NEW
-    PATCHED = PATCHED_NEW
-    const at = source.indexOf(ANCHOR_NEW)
-    return source.slice(0, at) + PATCHED_NEW + source.slice(at + ANCHOR_NEW.length)
+  const n = count(source, ANCHOR)
+  if (n === 0) return null
+  if (n > 1) throw new Error(`anchor found ${n} times in one bundle, want 1`)
+  const at = source.indexOf(ANCHOR)
+  if (count(source.slice(0, at), SUBAGENT_DECL) !== 1) {
+    throw new Error("isSubagentRequest is not declared once before the anchor")
   }
-  if (n > 1) throw new Error(`new anchor found ${n} times in one bundle, want 1`)
-
-  // Try old anchor (v1.80.0 and earlier)
-  n = count(source, ANCHOR_OLD)
-  if (n === 1) {
-    ANCHOR = ANCHOR_OLD
-    PATCHED = PATCHED_OLD
-    SUBAGENT_DECL = SUBAGENT_DECL_OLD
-    const at = source.indexOf(ANCHOR_OLD)
-    if (count(source.slice(0, at), SUBAGENT_DECL_OLD) !== 1) {
-      throw new Error("isSubagentRequest is not declared once before the anchor")
-    }
-    return source.slice(0, at) + PATCHED_OLD + source.slice(at + ANCHOR_OLD.length)
-  }
-  if (n > 1) throw new Error(`old anchor found ${n} times in one bundle, want 1`)
-
-  // No anchor found
-  return null
+  return source.slice(0, at) + PATCHED + source.slice(at + ANCHOR.length)
 }
 
 // Patches the one .js bundle in dir that has the anchor; returns its path.
@@ -68,7 +46,7 @@ export function patchDist(dir) {
     const patched = patchSource(readFileSync(path, "utf8"))
     if (patched !== null) hits.push({ path, patched })
   }
-  if (hits.length === 0) throw new Error(`anchor not found in ${dir}/*.js (tried v1.80.0 and v1.83.1+ formats)`)
+  if (hits.length === 0) throw new Error(`anchor not found in ${dir}/*.js: ${ANCHOR}`)
   if (hits.length > 1) throw new Error(`anchor found in ${hits.length} bundles, want 1: ${hits.map((h) => h.path).join(", ")}`)
   writeFileSync(hits[0].path, hits[0].patched)
   return hits[0].path
