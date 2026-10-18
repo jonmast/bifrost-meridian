@@ -25,12 +25,24 @@ import (
 // opencode.ai's. Only Quota polls count: it has no telemetry and answers 404.
 type countingMeridian struct {
 	hits     atomic.Int64
-	delay    time.Duration
 	goFormat bool
 	mu       sync.Mutex
 	failing  bool
 	util     float64
 	body     string
+	gate     chan struct{}
+}
+
+// hold makes polls wait inside the stub until release is called, or until
+// the test ends, so a failing test can't leave a handler stuck.
+func (m *countingMeridian) hold(t *testing.T) (release func()) {
+	gate := make(chan struct{})
+	m.mu.Lock()
+	m.gate = gate
+	m.mu.Unlock()
+	release = sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+	return release
 }
 
 func (m *countingMeridian) set(failing bool, util float64) {
@@ -52,7 +64,12 @@ func (m *countingMeridian) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.hits.Add(1)
-	time.Sleep(m.delay)
+	m.mu.Lock()
+	gate := m.gate
+	m.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
 	m.mu.Lock()
 	failing, util, body := m.failing, m.util, m.body
 	m.mu.Unlock()
@@ -79,6 +96,8 @@ type schedHarness struct {
 	clock  *steppedClock
 	stub   *countingMeridian // Meridian
 	goStub *countingMeridian // opencode.ai
+	// handling counts API requests that have reached the service's handler.
+	handling atomic.Int64
 }
 
 var t0 = time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
@@ -111,14 +130,19 @@ func startScheduledBoth(t *testing.T, stub, goStub *countingMeridian) *schedHarn
 	}
 	done := make(chan struct{})
 	go func() { svc.Run(ctx); close(done) }()
-	api := httptest.NewServer(svc.Handler())
+	h := &schedHarness{clock: clock, stub: stub, goStub: goStub}
+	handler := svc.Handler()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.handling.Add(1)
+		handler.ServeHTTP(w, r)
+	}))
+	h.api = api
 	t.Cleanup(func() {
 		api.Close()
 		cancel()
 		<-done
 		svc.Close()
 	})
-	h := &schedHarness{api: api, clock: clock, stub: stub, goStub: goStub}
 	(&harness{api: api}).eventuallyAll(t, func(ups map[string]upstream) bool {
 		c, g := ups["claude"], ups["opencode-go"]
 		return (hasWindows(c) || c.LastError != nil) && (len(g.Windows) == 3 || g.LastError != nil)
@@ -179,11 +203,15 @@ func (h *schedHarness) refresh(t *testing.T, query string) (refreshBody, []byte)
 }
 
 func TestConcurrentRefreshesShareOnePoll(t *testing.T) {
-	h := startScheduled(t, &countingMeridian{util: 0.1, delay: 200 * time.Millisecond})
+	h := startScheduled(t, &countingMeridian{util: 0.1})
 	h.clock.Advance(time.Minute)
 	h.stub.set(false, 0.2)
 
+	// Both polls stay in flight until every request has reached the handler,
+	// so none can arrive after a poll ends and be skipped instead of joining.
+	releaseMeridian, releaseGo := h.stub.hold(t), h.goStub.hold(t)
 	const n = 10
+	before := h.handling.Load()
 	bodies := make([][]byte, n)
 	var wg sync.WaitGroup
 	for i := range n {
@@ -197,6 +225,17 @@ func TestConcurrentRefreshesShareOnePoll(t *testing.T) {
 			bodies[i], _ = io.ReadAll(resp.Body)
 		})
 	}
+	deadline := time.Now().Add(10 * time.Second)
+	for h.handling.Load()-before < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d refreshes reached the handler", h.handling.Load()-before, n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// Reaching the handler isn't yet joining the poll; give them time to.
+	h.settle()
+	releaseMeridian()
+	releaseGo()
 	wg.Wait()
 
 	h.assertHits(t, 2)

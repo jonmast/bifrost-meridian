@@ -64,6 +64,7 @@ func find(objs []map[string]any, kind, name string) map[string]any {
 }
 
 func TestChartRendersMeridian(t *testing.T) {
+	t.Parallel()
 	objs := renderManifests(t)
 
 	for _, o := range objs {

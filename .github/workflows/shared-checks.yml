@@ -2,6 +2,10 @@ name: Shared checks
 
 # Reusable checks run by ci.yml and release.yml.
 # Publishes nothing.
+#
+# Independent jobs run in parallel, so the checks take as long as the slowest
+# job (the Gateway's, which ends with E2E). Each job builds at most one image,
+# which keeps it within the runner's disk.
 on:
   workflow_call:
 
@@ -9,31 +13,14 @@ permissions:
   contents: read
 
 jobs:
-  checks:
+  # Test steps run scripts/check.sh parts, so local runs match CI.
+  unit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
 
-      # ubuntu-latest ships toolchains these jobs never touch (the Android SDK
-      # alone is ~10 GB). Without this, building the Gateway and Meridian images
-      # back to back fills the runner's disk and the Meridian build fails with
-      # "no space left on device".
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
-            /usr/local/.ghcup /usr/local/share/boost
-          df -h /
-
-      - name: Read Bifrost version
-        id: bifrost
-        run: |
-          version=$(scripts/bifrost-version.sh)
-          echo "Bifrost submodule at transports/v$version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
-      # Test steps run scripts/check.sh parts, so local runs match CI.
       - name: Test Bifrost bump tag selection
         run: scripts/check.sh bifrost-tags
 
@@ -57,6 +44,20 @@ jobs:
       - name: Test Meridian retention sweep and patch
         run: scripts/check.sh node
 
+  gateway:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Read Bifrost version
+        id: bifrost
+        run: |
+          version=$(scripts/bifrost-version.sh)
+          echo "Bifrost submodule at transports/v$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       - uses: docker/setup-buildx-action@v3
 
       - name: Build Gateway image
@@ -74,6 +75,39 @@ jobs:
       - name: Smoke test Plugins
         run: scripts/smoke-test.sh bifrost-meridian:ci
 
+      # The Meridian and Quota Service images are only named in the rendered
+      # chart; only the Gateway image has to be present.
+      - name: Check umbrella chart
+        env:
+          QUOTA_IMAGE: ghcr.io/jonmast/quota-service:ci
+          MERIDIAN_IMAGE: ghcr.io/jonmast/meridian:ci
+        run: |
+          set -eu
+          curl -fsSL https://get.helm.sh/helm-v3.18.4-linux-amd64.tar.gz | tar -xz -C /tmp linux-amd64/helm
+          curl -fsSL https://github.com/yannh/kubeconform/releases/download/v0.7.0/kubeconform-linux-amd64.tar.gz | tar -xz -C /tmp kubeconform
+          export PATH="/tmp/linux-amd64:/tmp:$PATH"
+          yq --version | grep -q mikefarah || { echo "check-chart.sh needs mikefarah yq v4"; exit 1; }
+          scripts/check-chart.sh bifrost-meridian:ci charts/bifrost-meridian/ci/plugins-values.yaml
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: e2e/go.mod
+          cache-dependency-path: e2e/go.sum
+
+      - name: E2E tests
+        env:
+          E2E_IMAGE: bifrost-meridian:ci
+        run: |
+          export PATH="/tmp/linux-amd64:$PATH"  # helm from the chart check step
+          scripts/check.sh e2e
+
+  meridian:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
       # Fails if the patch anchor is gone, e.g. on a Renovate Meridian bump.
       - name: Build Meridian image
         uses: docker/build-push-action@v6
@@ -89,20 +123,21 @@ jobs:
       - name: Smoke test Meridian
         run: scripts/smoke-test-meridian.sh ghcr.io/jonmast/meridian:ci
 
-      - name: Check umbrella chart
-        env:
-          QUOTA_IMAGE: ghcr.io/jonmast/quota-service:ci
-          MERIDIAN_IMAGE: ghcr.io/jonmast/meridian:ci
-        run: |
-          set -eu
-          curl -fsSL https://get.helm.sh/helm-v3.18.4-linux-amd64.tar.gz | tar -xz -C /tmp linux-amd64/helm
-          curl -fsSL https://github.com/yannh/kubeconform/releases/download/v0.7.0/kubeconform-linux-amd64.tar.gz | tar -xz -C /tmp kubeconform
-          export PATH="/tmp/linux-amd64:/tmp:$PATH"
-          yq --version | grep -q mikefarah || { echo "check-chart.sh needs mikefarah yq v4"; exit 1; }
-          scripts/check-chart.sh bifrost-meridian:ci charts/bifrost-meridian/ci/plugins-values.yaml
+  quota:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The Quota Service is its own module, outside go.work.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: quota-service/go.mod
+          cache-dependency-path: quota-service/go.sum
 
       - name: Test Quota Service
         run: scripts/check.sh quota
+
+      - uses: docker/setup-buildx-action@v3
 
       - name: Build Quota Service image
         uses: docker/build-push-action@v6
@@ -113,10 +148,3 @@ jobs:
           tags: ghcr.io/jonmast/quota-service:ci
           cache-from: type=gha,scope=quota-service
           cache-to: type=gha,mode=max,scope=quota-service
-
-      - name: E2E tests
-        env:
-          E2E_IMAGE: bifrost-meridian:ci
-        run: |
-          export PATH="/tmp/linux-amd64:$PATH"  # helm from the chart check step
-          scripts/check.sh e2e

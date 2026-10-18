@@ -23,6 +23,7 @@ var opencodeHeaders = map[string]string{
 const opencodeUserAgent = "opencode/1.14.0 ai-sdk/provider-utils/3.0.0 runtime/bun/1.3.13"
 
 func TestChartDefaultsWireOpenCodeGo(t *testing.T) {
+	t.Parallel()
 	r, err := renderChart(ChartDir(), []string{filepath.Join(ChartDir(), "ci", "site-values.yaml")})
 	if err != nil {
 		t.Fatal(err)
@@ -75,6 +76,7 @@ func TestChartDefaultsWireOpenCodeGo(t *testing.T) {
 }
 
 func TestOpenCodeGoHeadersReachUpstream(t *testing.T) {
+	t.Parallel()
 	gw := Start(t, Options{
 		Upstreams: []string{"anthropic"},
 		Values:    []string{"testdata/opencode-go-values.yaml.tmpl"},

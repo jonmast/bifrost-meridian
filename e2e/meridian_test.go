@@ -13,6 +13,7 @@ import (
 // ID the Client Plugins send, and groups and links Sessions by the Session and
 // parent they send as Gateway-only headers (ADR 0005).
 func TestPassthroughLogJoinsMeridianByRequestID(t *testing.T) {
+	t.Parallel()
 	gw := Start(t, Options{
 		Upstreams: []string{"meridian"},
 		Handlers: map[string]http.Handler{"meridian": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -83,6 +84,7 @@ func TestPassthroughLogJoinsMeridianByRequestID(t *testing.T) {
 }
 
 func TestClaudePassthroughReachesMeridianWithBareHeaders(t *testing.T) {
+	t.Parallel()
 	gw := Start(t, Options{
 		Upstreams: []string{"meridian"},
 	})

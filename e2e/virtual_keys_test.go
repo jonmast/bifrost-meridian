@@ -12,6 +12,7 @@ import (
 // Virtual Keys guard every inference route, integration and passthrough alike,
 // are never forwarded to the Upstream, and live in the DB across restarts.
 func TestVirtualKeyEnforcement(t *testing.T) {
+	t.Parallel()
 	gw := Start(t, Options{
 		Upstreams: []string{"openai", "anthropic"},
 		Values:    []string{"testdata/virtual-keys-values.yaml.tmpl"},
