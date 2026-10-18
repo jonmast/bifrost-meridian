@@ -33,8 +33,8 @@ const panelDocument = `<!doctype html>
 <meta name="color-scheme" content="light dark">
 <title>Sextant · Session Cache</title>
 <style>
-:root{--bg:#f4f1e9;--surface:#fffdf7;--ink:#20201d;--muted:#68665f;--line:#d8d2c4;--accent:#164e63;--ok:#26734d;--bad:#a9362a;--neutral:#8a8578;--shadow:0 18px 60px rgba(49,43,32,.12);font-family:"Iowan Old Style","Palatino Linotype",Palatino,serif;color:var(--ink);background:var(--bg)}
-@media(prefers-color-scheme:dark){:root{--bg:#171815;--surface:#22231f;--ink:#eeeadd;--muted:#aaa79e;--line:#41423b;--accent:#6fc0d2;--ok:#76c89a;--bad:#f28d7c;--neutral:#77746a;--shadow:0 18px 60px rgba(0,0,0,.28)}}
+:root{--bg:#f4f1e9;--surface:#fffdf7;--ink:#20201d;--muted:#68665f;--line:#d8d2c4;--accent:#164e63;--ok:#26734d;--warn:#9a5b00;--bad:#a9362a;--neutral:#8a8578;--shadow:0 18px 60px rgba(49,43,32,.12);font-family:"Iowan Old Style","Palatino Linotype",Palatino,serif;color:var(--ink);background:var(--bg)}
+@media(prefers-color-scheme:dark){:root{--bg:#171815;--surface:#22231f;--ink:#eeeadd;--muted:#aaa79e;--line:#41423b;--accent:#6fc0d2;--ok:#76c89a;--warn:#e8b45a;--bad:#f28d7c;--neutral:#77746a;--shadow:0 18px 60px rgba(0,0,0,.28)}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);min-height:100vh}button{font:inherit}
 .shell{max-width:1080px;margin:auto;padding:28px}
 .mast{margin-bottom:20px}.eyebrow{font:700 11px/1.2 ui-monospace,monospace;letter-spacing:.16em;text-transform:uppercase;color:var(--accent)}
@@ -61,6 +61,7 @@ a{color:var(--accent)}
 .spawn{color:var(--muted);margin-right:4px}
 .expiry{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.92em}
 .expiry.warm{color:var(--ok);font-weight:700}
+.expiry.cooling{color:var(--warn);font-weight:700}
 .expiry.cold{color:var(--bad);font-weight:700;text-decoration:line-through}
 .expiry.unknown{color:var(--muted);font-style:italic}
 .expiry.none{color:var(--muted)}
@@ -114,13 +115,16 @@ function fmtTTL(seconds){const total=Number(seconds)||0;return total>0&&total%36
 function fmtRemaining(ms){const total=Math.max(0,Math.round(ms/1000)),h=Math.floor(total/3600),m=Math.floor(total%3600/60),s=total%60;if(h>0)return h+"h "+String(m).padStart(2,"0")+"m";if(m>0)return m+"m "+String(s).padStart(2,"0")+"s";return s+"s"}
 // The prompt cache TTL refreshes on every read, so a Session's expiry is its
 // newest request plus that request's TTL. Three states stay visually distinct:
-// an unknown TTL must never render as expired or as a zero countdown.
+// an unknown TTL must never render as expired or as a zero countdown. A warm
+// Session in the last tenth of its TTL is Cooling, as in the OpenCode widget.
+const COOLING_FRACTION=0.1;
 function expiryState(expiry){const source=expiry&&expiry.ttl_source;
 if(source==="none")return{cls:"none",label:"no cache",title:"The newest request neither read nor wrote a prompt cache"};
 if(source!=="write"&&source!=="inherited")return{cls:"unknown",label:"unknown",title:"No cache write with a known TTL was recorded for this Session, so its expiry is unknown"};
 const at=new Date(expiry.expires_at);if(isNaN(at))return{cls:"unknown",label:"unknown",title:"No expiry timestamp was served for this Session"};
 const ttl=fmtTTL(expiry.ttl_seconds)+" TTL, "+(source==="write"?"written by the newest request":"inherited from the last write"),left=at.getTime()-Date.now();
 if(left<=0)return{cls:"cold",label:"expired",title:"Cold since "+fmtTime(expiry.expires_at)+" ("+ttl+")"};
+if(left<expiry.ttl_seconds*1000*COOLING_FRACTION)return{cls:"cooling",label:fmtRemaining(left),title:"Cooling: cold at "+fmtTime(expiry.expires_at)+" ("+ttl+")"};
 return{cls:"warm",label:fmtRemaining(left),title:"Warm until "+fmtTime(expiry.expires_at)+" ("+ttl+")"}}
 // Recomputed from the served timestamp on every tick, so the countdown keeps
 // counting down instead of freezing at the value it had at first render.
