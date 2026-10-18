@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { refreshQuota, renderQuota, verdictChanges, verdictsOf } from "./quota.js"
+import { refreshQuota, renderQuota, verdictChanges, verdictsOf, verdictTracker } from "./quota.js"
 import { QUOTA_NOW as NOW, quotaBody as body, stubQuota } from "./testing.js"
 
 const cleanups: Array<() => unknown> = []
@@ -28,6 +28,48 @@ describe("verdictChanges", () => {
       { upstream: "claude", window: "5h", from: "on_track", to: "will_exhaust" },
     ])
     expect(verdictChanges(new Map(), after)).toEqual([])
+  })
+})
+
+describe("verdictTracker", () => {
+  const reading = (verdict: string, projected?: number) => {
+    const b = body({ claude5h: verdict })
+    b.upstreams.claude!.windows["5h"]!.projected_used_percent = projected
+    return b
+  }
+  const observeAll = (...readings: ReturnType<typeof reading>[]) => {
+    const tracker = verdictTracker()
+    return readings.flatMap((r) => tracker.observe(tracker.ticket(), r).map((c) => `${c.from} → ${c.to}`))
+  }
+
+  test("reports escalations at once", () => {
+    expect(observeAll(reading("on_track", 80), reading("tight", 90), reading("will_exhaust", 100.5))).toEqual([
+      "on_track → tight",
+      "tight → will_exhaust",
+    ])
+  })
+
+  test("holds a verdict while the projection hovers just below its floor", () => {
+    expect(
+      observeAll(
+        reading("tight", 95),
+        reading("will_exhaust", 100.5),
+        reading("tight", 99.5),
+        reading("will_exhaust", 101),
+        reading("tight", 96),
+      ),
+    ).toEqual(["tight → will_exhaust"])
+  })
+
+  test("reports an easing once the projection clears the margin", () => {
+    expect(observeAll(reading("will_exhaust", 120), reading("tight", 94), reading("on_track", 86), reading("on_track", 84))).toEqual([
+      "will_exhaust → tight",
+      "tight → on_track",
+    ])
+  })
+
+  test("falls back to the raw verdict without a projection", () => {
+    expect(observeAll(reading("tight"), reading("on_track"))).toEqual(["tight → on_track"])
   })
 })
 

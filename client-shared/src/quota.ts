@@ -12,6 +12,8 @@ export type QuotaWindow = {
   projected_exhaustion: string | null
   verdict: string | null
   confidence: string | null
+  /** The utilization projected at reset that `verdict` is based on. */
+  projected_used_percent?: number | null
   /** Not served yet; arrives with the CPA seed import (#37). */
   seeded?: boolean
 }
@@ -92,11 +94,47 @@ export function verdictChanges(previous: Verdicts, next: Verdicts): VerdictChang
   return changes
 }
 
+/** Verdicts from least to most severe. */
+const VERDICT_ORDER = ["on_track", "tight", "will_exhaust"]
+/** Projected percent at which each verdict starts (quota-service `verdictFor`). */
+const VERDICT_FLOOR: Record<string, number> = { tight: 90, will_exhaust: 100 }
+/** How far below a verdict's floor the projection must fall before an easing is reported. */
+export const VERDICT_HYSTERESIS = 5
+
 /**
- * Remembers the last verdict of every window and reports changes. Readings are
- * observed in the order they were requested, so a slow poll can't flip a
- * verdict back after a newer command reading: take a ticket before each
- * request and observe its reading with it.
+ * The verdict to report for a window. Escalations are reported at once; an
+ * easing only once the projection has fallen `VERDICT_HYSTERESIS` points
+ * below the current verdict's floor, so a projection hovering on a boundary
+ * doesn't announce every crossing.
+ */
+export function settleVerdict(previous: string | undefined, next: string, projected: number | null | undefined): string {
+  if (previous === undefined || typeof projected !== "number" || !Number.isFinite(projected)) return next
+  const from = VERDICT_ORDER.indexOf(previous)
+  const to = VERDICT_ORDER.indexOf(next)
+  if (from < 0 || to < 0 || to >= from) return next
+  const floor = VERDICT_FLOOR[previous]
+  if (floor === undefined || projected < floor - VERDICT_HYSTERESIS) return next
+  return previous
+}
+
+function settledVerdictsOf(body: QuotaBody, previous: Verdicts | undefined): Verdicts {
+  const verdicts: Verdicts = new Map()
+  for (const [upstream, info] of Object.entries(body.upstreams)) {
+    for (const [window, w] of Object.entries(info?.windows ?? {})) {
+      if (typeof w?.verdict !== "string" || !w.verdict) continue
+      const key = `${upstream}/${window}`
+      verdicts.set(key, settleVerdict(previous?.get(key), w.verdict, w.projected_used_percent))
+    }
+  }
+  return verdicts
+}
+
+/**
+ * Remembers the last reported verdict of every window and reports changes,
+ * with hysteresis on easings (see `settleVerdict`). Readings are observed in
+ * the order they were requested, so a slow poll can't flip a verdict back
+ * after a newer command reading: take a ticket before each request and
+ * observe its reading with it.
  */
 export function verdictTracker() {
   let seen: Verdicts | undefined
@@ -107,7 +145,7 @@ export function verdictTracker() {
     observe: (ticket: number, body: QuotaBody): VerdictChange[] => {
       if (ticket < observed) return []
       observed = ticket
-      const next = verdictsOf(body)
+      const next = settledVerdictsOf(body, seen)
       const changes = seen ? verdictChanges(seen, next) : []
       // Windows missing from this reading keep their last verdict.
       seen = new Map([...(seen ?? []), ...next])
