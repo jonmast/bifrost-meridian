@@ -28,6 +28,35 @@ export type CacheState = "warm" | "cooling" | "cold" | "unknown" | "none"
 /** A Warm Session in the last tenth of its TTL is Cooling, as in Sextant's panel. */
 export const COOLING_FRACTION = 0.1
 
+/**
+ * How far apart the client's and Sextant's ends of one request may be, across
+ * two clocks and Sextant's latency-derived end, and still be the same request.
+ */
+const SAME_REQUEST_MS = 10_000
+
+const MISS_CAUSES: Record<string, string> = {
+  model_switch: "Model switch",
+  compaction: "Compaction",
+  expired: "Expired",
+  unknown: "Unknown",
+}
+
+/** A step's prompt cache tokens, as OpenCode reports them. */
+export type StepTokens = { read: number; write: number }
+
+/** The client's newest step in a Session. */
+export type LocalStep = {
+  endMs: number
+  /** Against the step before it; unset when the client saw no step before it. */
+  missed?: boolean
+  written: number
+}
+
+/** Sextant's Cache Miss rule: reading less than the previous request left in the cache. */
+export function stepMissed(prev: StepTokens, step: StepTokens): boolean {
+  return step.read < prev.read + prev.write
+}
+
 /** `null` when Sextant has no request recorded for the Session. */
 export async function getSessionCache(input: {
   quotaURL: string
@@ -42,28 +71,55 @@ export async function getSessionCache(input: {
 }
 
 /**
- * The widget for a Session. `lastEndMs` is when its newest step ended as the
- * client saw it, which may be newer than Sextant's newest request; the TTL
- * comes from Sextant only, since the client can't tell 5m from 1h writes.
+ * The widget for a Session. `step` is its newest step as the client saw it,
+ * which may be newer than Sextant's newest request. The TTL comes from Sextant
+ * only, since the client can't tell 5m from 1h writes, and so does the Miss
+ * Cause; a miss Sextant hasn't copied yet shows without one.
  */
 export function cacheWidget(input: {
   cache?: SessionCache | null
-  lastEndMs?: number
+  step?: LocalStep
   now: number
-}): { state: CacheState; text: string } {
-  const sextantEnd = input.cache ? Date.parse(input.cache.last_request.ended_at) : undefined
-  const ends = [sextantEnd, input.lastEndMs].filter((end): end is number => end !== undefined && Number.isFinite(end))
+}): { state: CacheState; text: string; miss?: string } {
+  const { cache, step } = input
+  const sextantEnd = cache ? Date.parse(cache.last_request.ended_at) : undefined
+  const ends = [sextantEnd, step?.endMs].filter((end): end is number => end !== undefined && Number.isFinite(end))
   if (ends.length === 0) return { state: "none", text: "cache —" }
   const end = Math.max(...ends)
-  const expiry = input.cache?.cache_expiry
-  if (expiry?.ttl_source === "none" && end === sextantEnd) return { state: "none", text: "cache —" }
+  // Sextant's newest request is the newest one, or the client's step itself.
+  const current = sextantEnd !== undefined && (!step || sextantEnd >= step.endMs - SAME_REQUEST_MS)
+  const miss = current
+    ? cache?.last_request.classification === "miss"
+      ? missLabel(cache.last_request.miss_cause, cache.last_request.cache_write_tokens)
+      : undefined
+    : step?.missed
+      ? missLabel(undefined, step.written)
+      : undefined
+  const expiry = cache?.cache_expiry
+  if (expiry?.ttl_source === "none" && current) return { state: "none", text: "cache —", miss }
 
   const elapsed = Math.max(0, input.now - end)
   const known = expiry && (expiry.ttl_source === "write" || expiry.ttl_source === "inherited") && expiry.ttl_seconds > 0
-  if (!known) return { state: "unknown", text: `cache ${formatDuration(elapsed)} / ?` }
+  if (!known) return { state: "unknown", text: `cache ${formatDuration(elapsed)} / ?`, miss }
   const ttl = expiry.ttl_seconds * 1000
   const state = elapsed >= ttl ? "cold" : elapsed >= ttl * (1 - COOLING_FRACTION) ? "cooling" : "warm"
-  return { state, text: `cache ${formatDuration(elapsed)} / ${formatTTL(expiry.ttl_seconds)}` }
+  return { state, text: `cache ${formatDuration(elapsed)} / ${formatTTL(expiry.ttl_seconds)}`, miss }
+}
+
+function missLabel(cause: string | undefined, written: number): string {
+  return ["miss", cause && (MISS_CAUSES[cause] ?? cause), formatTokens(written)].filter(Boolean).join(" ")
+}
+
+/** `900`, `4.2k`, `84k`, `1.3M`. */
+function formatTokens(n: number): string {
+  if (n < 1000) return String(n)
+  if (n < 10_000) return `${trimZero((n / 1000).toFixed(1))}k`
+  if (n < 1_000_000) return `${Math.round(n / 1000)}k`
+  return `${trimZero((n / 1_000_000).toFixed(1))}M`
+}
+
+function trimZero(fixed: string): string {
+  return fixed.replace(/\.0$/, "")
 }
 
 /** Sextant's panel format: `1h 07m`, `12m 04s`, `9s`. */

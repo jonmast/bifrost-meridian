@@ -9,16 +9,21 @@ afterEach(async () => {
   for (const c of cleanups.splice(0)) await c()
 })
 
-/** Sextant's `/v1/cache/{id}`: `ses_warm` ended 12 minutes ago at a 1h TTL; anything else is unknown. */
+/**
+ * Sextant's `/v1/cache/{id}`: `ses_warm` hit 12 minutes ago at a 1h TTL,
+ * `ses_miss` missed then as Expired; anything else is unknown.
+ */
 function stubSextant() {
   const server = Bun.serve({
     port: 0,
     fetch(request) {
-      if (new URL(request.url).pathname !== "/v1/cache/ses_warm") return Response.json({}, { status: 404 })
+      const id = new URL(request.url).pathname.replace("/v1/cache/", "")
+      if (id !== "ses_warm" && id !== "ses_miss") return Response.json({}, { status: 404 })
       const ended = Date.now() - 12 * min
+      const miss = id === "ses_miss" ? { classification: "miss", miss_cause: "expired" } : { classification: "hit" }
       return Response.json({
         cache_expiry: { expires_at: new Date(ended + 60 * min).toISOString(), ttl_seconds: 3600, ttl_source: "write", expired: false },
-        last_request: { at: new Date(ended - 1000).toISOString(), ended_at: new Date(ended).toISOString(), classification: "hit", cache_write_tokens: 0 },
+        last_request: { at: new Date(ended - 1000).toISOString(), ended_at: new Date(ended).toISOString(), cache_write_tokens: 84_000, ...miss },
       })
     },
   })
@@ -45,7 +50,9 @@ function fakeContext() {
     },
     ui: { slot: (claim: any) => (claims.push(claim), () => {}) },
   }
-  return { ctx: ctx as any, claims, step: (sessionID: string) => onStep?.({ created: Date.now(), data: { sessionID } }) }
+  const step = (sessionID: string, cache = { read: 0, write: 0 }) =>
+    onStep?.({ created: Date.now(), data: { sessionID, tokens: { input: 0, output: 0, reasoning: 0, cache } } })
+  return { ctx: ctx as any, claims, step }
 }
 
 async function mount(quotaURL: string, sessionID?: string) {
@@ -72,6 +79,18 @@ test("a Session Sextant doesn't know counts from its last step over an unknown p
   await view.waitForFrame((frame) => frame.includes("cache —"))
   step("ses_new")
   await view.waitForFrame((frame) => /cache [01]s \/ \?/.test(frame))
+})
+
+test("shows Sextant's Miss Cause, then a newer local miss without one, cleared by a hit", async () => {
+  const { view, step } = await mount(stubSextant(), "ses_miss")
+  await view.waitForFrame((frame) => /cache 1[12]m \d\ds \/ 1h · miss Expired 84k/.test(frame))
+
+  step("ses_miss", { read: 0, write: 20_000 })
+  await view.waitForFrame((frame) => /cache [01]s \/ 1h/.test(frame) && !frame.includes("miss"))
+  step("ses_miss", { read: 8000, write: 12_000 })
+  await view.waitForFrame((frame) => /cache [01]s \/ 1h · miss 12k/.test(frame))
+  step("ses_miss", { read: 20_000, write: 100 })
+  await view.waitForFrame((frame) => /cache [01]s \/ 1h/.test(frame) && !frame.includes("miss"))
 })
 
 test("renders nothing outside a Session", async () => {
