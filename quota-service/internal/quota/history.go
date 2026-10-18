@@ -72,10 +72,16 @@ func (s *store) history(ctx context.Context, upstream, window string, since time
 	})
 }
 
-// prune deletes samples observed before cutoff.
+// prune deletes samples observed and requests started before cutoff. A
+// request only Meridian has reported goes by when Meridian saw it.
 func (s *store) prune(ctx context.Context, cutoff time.Time) (int64, error) {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM samples WHERE observed_at < $1`, cutoff)
-	return tag.RowsAffected(), err
+	samples, err := s.pool.Exec(ctx, `DELETE FROM samples WHERE observed_at < $1`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	requests, err := s.pool.Exec(ctx, `DELETE FROM requests WHERE at < $1
+		OR (at IS NULL AND coalesce(meridian_at, cache_miss_alert_at) < $1)`, cutoff)
+	return samples.RowsAffected() + requests.RowsAffected(), err
 }
 
 // pruneDaily deletes samples older than retention at startup and then every
@@ -92,10 +98,10 @@ func (s *Service) pruneDaily(ctx context.Context) {
 		n, err := s.store.prune(ctx, now.Add(-retention))
 		if err != nil {
 			if ctx.Err() == nil {
-				s.log.Error("prune samples", "error", err)
+				s.log.Error("prune", "error", err)
 			}
 		} else {
-			s.log.Info("pruned samples", "deleted", n)
+			s.log.Info("pruned samples and requests", "deleted", n)
 		}
 		next = now.Add(pruneEvery)
 	}

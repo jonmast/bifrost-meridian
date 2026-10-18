@@ -8,8 +8,10 @@
 #   - the otel plugin traces to Phoenix as the chart intends
 #   - Virtual Keys are enforced and none are rendered into config.json
 #   - the bifrost-inference and bifrost-ui Ingresses route as intended
-#   - the Quota Service runs $QUOTA_IMAGE (default: the chart's) and its
-#     Ingress serves quota.homelab.jonmast.com over TLS with no middleware
+#   - the Gateway and Sextant share the setup token from bifrost-setup-token
+#   - Sextant runs $QUOTA_IMAGE (default: the chart's), reads the Gateway, and
+#     serves quota.homelab.jonmast.com over TLS: /v1/quota and /healthz with no
+#     middleware, everything else behind forward-auth
 #   - both Meridian containers run $MERIDIAN_IMAGE (default: the chart's), our
 #     patched image (ADR 0003)
 # Extra values files (e.g. ones enabling Plugins) may follow the image.
@@ -23,7 +25,7 @@ repo=${image%:*}
 tag=${image##*:}
 root=$(cd "$(dirname "$0")/.." && pwd)
 chart="$root/charts/bifrost-meridian"
-secret_names="bifrost-secrets bifrost-postgres-credentials postgres-superuser bifrost-phoenix-key meridian-api-key meridian-claude-token quota-postgres-credentials"
+secret_names="bifrost-secrets bifrost-postgres-credentials postgres-superuser bifrost-phoenix-key meridian-api-key meridian-claude-token quota-postgres-credentials bifrost-setup-token"
 quota_image=${QUOTA_IMAGE:-}
 meridian_image=${MERIDIAN_IMAGE:-}
 
@@ -157,34 +159,60 @@ for name in bifrost-inference bifrost-ui; do
 	[ -z "$other" ] || fail "$name routes to '$other', want the Gateway Service '$svc'"
 done
 
-# Quota Service: image, fixed Secret names, and an Ingress with TLS and no auth.
+# The setup token: config.json reads it from the env, filled from bifrost-setup-token.
+got=$(echo "$config" | yq -p json '.setup_token')
+[ "$got" = "env.BIFROST_SETUP_TOKEN" ] || fail "config.json setup_token is '$got', want env.BIFROST_SETUP_TOKEN"
+got=$(yq ea -N "$deploy | .spec.template.spec.containers[] | select(.name == \"bifrost\") | .env[] | select(.name == \"BIFROST_SETUP_TOKEN\") | .valueFrom.secretKeyRef.name" "$out")
+[ "$got" = "bifrost-setup-token" ] || fail "Gateway BIFROST_SETUP_TOKEN comes from '$got', want Secret bifrost-setup-token"
+
+# Sextant: image, fixed Secret names, the Gateway it reads, and two Ingresses
+# on one TLS host: Quota and /healthz open, everything else behind forward-auth.
 quota='select(.metadata.labels["app.kubernetes.io/name"] == "quota-service")'
 for kind in Deployment Service Ingress; do
-	[ -n "$(yq ea -N "$quota | select(.kind == \"$kind\") | .metadata.name" "$out")" ] || fail "no Quota Service $kind rendered"
+	[ -n "$(yq ea -N "$quota | select(.kind == \"$kind\") | .metadata.name" "$out")" ] || fail "no Sextant $kind rendered"
 done
 qc="$quota | select(.kind == \"Deployment\") | .spec.template.spec.containers[0]"
 got=$(yq ea -N "$qc | .image" "$out")
-[ -z "$quota_image" ] || [ "$got" = "$quota_image" ] || fail "Quota Service image is '$got', want '$quota_image'"
-case "$got" in ghcr.io/jonmast/quota-service:*) ;; *) fail "Quota Service image is '$got'" ;; esac
-for pair in MERIDIAN_API_KEY:meridian-api-key OPENCODE_GO_API_KEY:bifrost-secrets PGUSER:quota-postgres-credentials PGPASSWORD:quota-postgres-credentials; do
+[ -z "$quota_image" ] || [ "$got" = "$quota_image" ] || fail "Sextant image is '$got', want '$quota_image'"
+case "$got" in ghcr.io/jonmast/quota-service:*) ;; *) fail "Sextant image is '$got'" ;; esac
+for pair in MERIDIAN_API_KEY:meridian-api-key OPENCODE_GO_API_KEY:bifrost-secrets BIFROST_SETUP_TOKEN:bifrost-setup-token PGUSER:quota-postgres-credentials PGPASSWORD:quota-postgres-credentials; do
 	var=${pair%%:*}
 	want=${pair#*:}
 	got=$(yq ea -N "$qc | .env[] | select(.name == \"$var\") | .valueFrom.secretKeyRef.name" "$out")
-	[ "$got" = "$want" ] || fail "Quota Service $var comes from '$got', want Secret $want"
+	[ "$got" = "$want" ] || fail "Sextant $var comes from '$got', want Secret $want"
 done
+port=$(yq ea -N "$deploy | .spec.template.spec.containers[] | select(.name == \"bifrost\") | .ports[] | select(.name == \"http\") | .containerPort" "$out")
+got=$(yq ea -N "$qc | .env[] | select(.name == \"BIFROST_URL\") | .value" "$out")
+[ "$got" = "http://$svc:$port" ] || fail "Sextant BIFROST_URL is '$got', want the Gateway Service http://$svc:$port"
+got=$(yq ea -N "$qc | .env[] | select(.name == \"BIFROST_DASHBOARD_URL\") | .value" "$out")
+want="https://$(ingress bifrost-ui '.spec.rules[].host')"
+[ "$got" = "$want" ] || fail "Sextant BIFROST_DASHBOARD_URL is '$got', want '$want' (routes.host)"
 for probe in livenessProbe readinessProbe; do
 	got=$(yq ea -N "$qc | .$probe.httpGet.path" "$out")
-	[ "$got" = "/healthz" ] || fail "Quota Service $probe path is '$got', want /healthz"
+	[ "$got" = "/healthz" ] || fail "Sextant $probe path is '$got', want /healthz"
 done
-qi="$quota | select(.kind == \"Ingress\")"
-got=$(yq ea -N "$qi | .spec.rules[].host" "$out")
-[ "$got" = "quota.homelab.jonmast.com" ] || fail "Quota Service Ingress host is '$got'"
-got=$(yq ea -N "$qi | .spec.tls[] | select(.hosts[] == \"quota.homelab.jonmast.com\") | .secretName" "$out")
-[ -n "$got" ] || fail "Quota Service Ingress has no TLS for quota.homelab.jonmast.com"
-got=$(yq ea -N "$qi | .metadata.annotations[\"cert-manager.io/cluster-issuer\"]" "$out")
-[ "$got" = "cf-jonmast" ] || fail "Quota Service Ingress cluster-issuer is '$got', want cf-jonmast"
-got=$(yq ea -N "$qi | .metadata.annotations // {} | keys | .[] | select(test(\"middleware|auth\"))" "$out")
-[ -z "$got" ] || fail "Quota Service Ingress has auth/middleware annotations: $got"
+for name in quota-service-app quota-service-ui; do
+	got=$(ingress "$name" '.spec.rules[].host')
+	[ "$got" = "quota.homelab.jonmast.com" ] || fail "$name host is '$got'"
+	got=$(ingress "$name" '.spec.tls[] | select(.hosts[] == "quota.homelab.jonmast.com") | .secretName')
+	[ "$got" = "quota-tls" ] || fail "$name has no TLS Secret quota-tls for quota.homelab.jonmast.com"
+done
+got=$(ingress quota-service-app '.spec.rules[].http.paths[] | .path + ":" + .pathType' | tr '\n' ' ')
+[ "$got" = "/v1/quota:Prefix /healthz:Exact " ] || fail "quota-service-app paths are '$got', want /v1/quota (Prefix) and /healthz (Exact)"
+got=$(ingress quota-service-app '.metadata.annotations // {} | keys | .[] | select(test("middleware|auth"))')
+[ -z "$got" ] || fail "quota-service-app has auth/middleware annotations: $got"
+got=$(ingress quota-service-app '.metadata.annotations["cert-manager.io/cluster-issuer"]')
+[ "$got" = "cf-jonmast" ] || fail "quota-service-app cluster-issuer is '$got', want cf-jonmast"
+got=$(ingress quota-service-ui '.spec.rules[].http.paths[].path')
+[ "$got" = "/" ] || fail "quota-service-ui paths are '$got', want '/'"
+got=$(ingress quota-service-ui '.metadata.annotations["traefik.ingress.kubernetes.io/router.middlewares"]')
+[ "$got" = "bifrost-tinyauth@kubernetescrd" ] || fail "quota-service-ui middleware is '$got', want the site value"
+got=$(ingress quota-service-ui '.metadata.annotations["cert-manager.io/cluster-issuer"]')
+[ "$got" = "null" ] || fail "quota-service-ui also requests the certificate (issuer '$got'); only quota-service-app should"
+if helm template bifrost-meridian "$chart" -n bifrost "$@" \
+	--set 'quota-service.ingress.ui.annotations.traefik\.ingress\.kubernetes\.io/router\.middlewares=' >/dev/null 2>&1; then
+	fail "chart renders Sextant's UI Ingress without a forward-auth middleware"
+fi
 
 # Meridian: the app and retention containers both run our patched image.
 mc='select(.kind == "Deployment" and .metadata.labels["app.kubernetes.io/name"] == "meridian") | .spec.template.spec.containers[]'

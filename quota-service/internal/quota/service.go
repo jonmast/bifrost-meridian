@@ -1,5 +1,6 @@
-// Package quota is the Quota Service: it polls Quota from each Upstream,
-// stores samples in Postgres and serves them over HTTP.
+// Package quota is Sextant, the Telemetry Hub: it polls Quota from each
+// Upstream, request logs from the Gateway and per-request telemetry from
+// Meridian, stores them in Postgres and serves them over HTTP.
 package quota
 
 import (
@@ -7,6 +8,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 )
@@ -26,15 +28,20 @@ type Options struct {
 	Location *time.Location
 }
 
-// Service is the Quota Service: poller plus HTTP API over one store.
+// Service is Sextant: pollers plus HTTP API over one store.
 type Service struct {
-	cfg       Config
-	now       Clock
-	log       *slog.Logger
-	store     *store
-	after     func(time.Duration) <-chan time.Time
-	upstreams []*upstream
+	cfg   Config
+	now   Clock
+	log   *slog.Logger
+	store *store
+	after func(time.Duration) <-chan time.Time
+	// quota are the Upstreams' Quota sources, which /v1/quota reports;
+	// telemetry are the rest, which /v1/sessions reports; sources are both.
+	quota     []*source
+	telemetry []*source
+	sources   []*source
 	loc       *time.Location
+	panel     []byte
 
 	mu        sync.Mutex
 	lastError map[string]string
@@ -73,25 +80,33 @@ func New(ctx context.Context, cfg Config, opts Options) (*Service, error) {
 		after:     opts.After,
 		lastError: map[string]string{},
 		loc:       opts.Location,
+		panel:     renderPanel(cfg.BifrostDashboardURL),
 	}
 	meridian := &meridianClient{baseURL: cfg.MeridianURL, apiKey: cfg.MeridianAPIKey, http: opts.HTTPClient}
 	openCodeGo := &openCodeGoClient{baseURL: cfg.OpenCodeGoURL, apiKey: cfg.OpenCodeGoAPIKey, http: opts.HTTPClient}
-	s.upstreams = []*upstream{
-		newUpstream(UpstreamClaude, meridian.fetch),
-		newUpstream(UpstreamOpenCodeGo, openCodeGo.fetch),
+	s.quota = []*source{
+		newSource(UpstreamClaude, s.pollQuota(meridian.fetch)),
+		newSource(UpstreamOpenCodeGo, s.pollQuota(openCodeGo.fetch)),
 	}
+	telemetry := &meridianTelemetryClient{baseURL: cfg.MeridianURL, apiKey: cfg.MeridianAPIKey, http: opts.HTTPClient}
+	s.telemetry = append(s.telemetry, newSource(SourceMeridian, s.pollMeridian(telemetry)))
+	if cfg.BifrostURL != "" {
+		gateway := &gatewayClient{baseURL: cfg.BifrostURL, setupToken: cfg.BifrostSetupToken, http: opts.HTTPClient}
+		s.telemetry = append(s.telemetry, newSource(SourceBifrost, s.pollGateway(gateway)))
+	}
+	s.sources = slices.Concat(s.quota, s.telemetry)
 	return s, nil
 }
 
 // Close releases the database pool.
 func (s *Service) Close() { s.store.close() }
 
-// Run polls each Upstream immediately, then every its own interval (backing
+// Run polls each source immediately, then every its own interval (backing
 // off on failure), and prunes old samples daily, until ctx is done.
 func (s *Service) Run(ctx context.Context) {
 	var wg sync.WaitGroup
-	for _, u := range s.upstreams {
-		wg.Go(func() { s.schedule(ctx, u) })
+	for _, src := range s.sources {
+		wg.Go(func() { s.schedule(ctx, src) })
 	}
 	wg.Go(func() { s.pruneDaily(ctx) })
 	wg.Wait()
@@ -100,9 +115,12 @@ func (s *Service) Run(ctx context.Context) {
 // Handler serves the HTTP API.
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", s.handlePanel)
 	mux.HandleFunc("GET /v1/quota", s.handleQuota)
 	mux.HandleFunc("POST /v1/quota/refresh", s.handleRefresh)
 	mux.HandleFunc("GET /v1/quota/history", s.handleHistory)
+	mux.HandleFunc("GET /v1/sessions", s.handleSessions)
+	mux.HandleFunc("GET /v1/sessions/{id}", s.handleSession)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	return mux
 }
@@ -148,8 +166,8 @@ func (s *Service) buildQuota(ctx context.Context) (quotaResponse, error) {
 	now := s.now()
 
 	resp := quotaResponse{Upstreams: map[string]upstreamView{}}
-	for _, u := range s.upstreams {
-		resp.Upstreams[u.name] = upstreamView{Windows: map[string]windowView{}}
+	for _, src := range s.quota {
+		resp.Upstreams[src.name] = upstreamView{Windows: map[string]windowView{}}
 	}
 	for _, smp := range samples {
 		up, ok := resp.Upstreams[smp.Upstream]

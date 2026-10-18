@@ -18,9 +18,20 @@ const (
 // errSkipped is returned by poll when its skip check declines to poll.
 var errSkipped = errors.New("poll skipped")
 
-// fetchFunc polls one Upstream and returns one sample per window. If some
-// windows lack a utilization it returns the samples it has together with a
-// *missingWindowsError: with at least one sample the poll is degraded, with
+// pollFunc fetches from one source and stores what it got. A *degradedError
+// means it stored some but not all of it: the poll counts as a success for
+// scheduling and is still reported as the source's last error.
+type pollFunc func(ctx context.Context, now time.Time) error
+
+// degradedError wraps why a poll stored only part of what it should have.
+type degradedError struct{ err error }
+
+func (e *degradedError) Error() string { return e.err.Error() }
+func (e *degradedError) Unwrap() error { return e.err }
+
+// fetchFunc polls one Upstream's Quota and returns one sample per window. If
+// some windows lack a utilization it returns the samples it has together with
+// a *missingWindowsError: with at least one sample the poll is degraded, with
 // none it failed.
 type fetchFunc func(ctx context.Context, now time.Time) ([]Sample, error)
 
@@ -47,11 +58,29 @@ func missingWindows(source string, windows []string) error {
 	return &missingWindowsError{source: source, windows: windows}
 }
 
-// upstream is one polled Upstream and its schedule. Fields other than name,
-// fetch and reschedule are guarded by Service.mu.
-type upstream struct {
+// pollQuota turns fetch into a pollFunc that stores the samples it returns.
+func (s *Service) pollQuota(fetch fetchFunc) pollFunc {
+	return func(ctx context.Context, now time.Time) error {
+		samples, err := fetch(ctx, now)
+		var missing *missingWindowsError
+		if err != nil && !(errors.As(err, &missing) && len(samples) > 0) {
+			return err
+		}
+		if err := s.store.insert(ctx, samples); err != nil {
+			return err
+		}
+		if err != nil {
+			return &degradedError{err}
+		}
+		return nil
+	}
+}
+
+// source is one polled source and its schedule. Fields other than name,
+// poll and reschedule are guarded by Service.mu.
+type source struct {
 	name       string
-	fetch      fetchFunc
+	poll       pollFunc
 	reschedule chan struct{}
 
 	nextDue    time.Time
@@ -66,39 +95,39 @@ type pollCall struct {
 	err  error
 }
 
-func newUpstream(name string, fetch fetchFunc) *upstream {
-	return &upstream{name: name, fetch: fetch, reschedule: make(chan struct{}, 1)}
+func newSource(name string, poll pollFunc) *source {
+	return &source{name: name, poll: poll, reschedule: make(chan struct{}, 1)}
 }
 
-// schedule polls u whenever it is due, until ctx is done.
-func (s *Service) schedule(ctx context.Context, u *upstream) {
+// schedule polls src whenever it is due, until ctx is done.
+func (s *Service) schedule(ctx context.Context, src *source) {
 	for ctx.Err() == nil {
 		s.mu.Lock()
-		due := u.nextDue
+		due := src.nextDue
 		s.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return
-		case <-u.reschedule:
+		case <-src.reschedule:
 			continue
 		case <-s.until(due):
 		}
 		s.mu.Lock()
-		stillDue := !s.now().Before(u.nextDue)
+		stillDue := !s.now().Before(src.nextDue)
 		s.mu.Unlock()
 		if stillDue {
-			_ = s.poll(ctx, u, true, nil)
+			_ = s.poll(ctx, src, true, nil)
 		}
 	}
 }
 
-// poll polls u, joining any poll already in flight, and returns its error.
+// poll polls src, joining any poll already in flight, and returns its error.
 // If skip reports true (checked under s.mu), no poll starts and poll returns
 // errSkipped. A poll with scheduled false (a refresh) doesn't count towards
 // backoff when it fails.
-func (s *Service) poll(ctx context.Context, u *upstream, scheduled bool, skip func() bool) error {
+func (s *Service) poll(ctx context.Context, src *source, scheduled bool, skip func() bool) error {
 	s.mu.Lock()
-	if c := u.inflight; c != nil {
+	if c := src.inflight; c != nil {
 		s.mu.Unlock()
 		<-c.done
 		return c.err
@@ -108,54 +137,49 @@ func (s *Service) poll(ctx context.Context, u *upstream, scheduled bool, skip fu
 		return errSkipped
 	}
 	c := &pollCall{done: make(chan struct{})}
-	u.inflight = c
+	src.inflight = c
 	started := s.now()
-	u.lastPollAt = started
+	src.lastPollAt = started
 	s.mu.Unlock()
-	s.runPoll(ctx, u, c, started, scheduled)
+	s.runPoll(ctx, src, c, started, scheduled)
 	return c.err
 }
 
-func (s *Service) runPoll(ctx context.Context, u *upstream, c *pollCall, started time.Time, scheduled bool) {
-	samples, err := u.fetch(ctx, started)
-	var missing *missingWindowsError
-	degraded := errors.As(err, &missing) && len(samples) > 0
-	if err == nil || degraded {
-		if ierr := s.store.insert(ctx, samples); ierr != nil {
-			err, degraded = ierr, false
-		}
-	}
+func (s *Service) runPoll(ctx context.Context, src *source, c *pollCall, started time.Time, scheduled bool) {
+	err := src.poll(ctx, started)
+	var degraded *degradedError
+	errors.As(err, &degraded)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c.err = err
-	u.inflight = nil
+	src.inflight = nil
 	close(c.done)
-	if err != nil && !degraded {
+	if err != nil && degraded == nil {
 		if ctx.Err() != nil {
 			return
 		}
 		if scheduled {
-			u.failures++
-			u.nextDue = started.Add(backoff(s.cfg.interval(u.name), u.failures))
+			src.failures++
+			src.nextDue = started.Add(backoff(s.cfg.interval(src.name), src.failures))
 		}
-		s.log.Error("quota poll failed", "upstream", u.name, "error", err, "next_poll", u.nextDue)
-		s.lastError[u.name] = err.Error()
+		s.log.Error("poll failed", "source", src.name, "error", err, "next_poll", src.nextDue)
+		s.lastError[src.name] = err.Error()
 	} else {
-		u.failures = 0
-		u.nextDue = started.Add(s.cfg.interval(u.name))
-		if degraded {
-			s.log.Warn("quota poll degraded", "upstream", u.name, "windows", len(samples), "error", err)
-			s.lastError[u.name] = err.Error()
+		src.failures = 0
+		src.nextDue = started.Add(s.cfg.interval(src.name))
+		if degraded != nil {
+			s.log.Warn("poll degraded", "source", src.name, "error", err)
+			s.lastError[src.name] = err.Error()
 		} else {
-			s.log.Info("quota polled", "upstream", u.name, "windows", len(samples))
-			delete(s.lastError, u.name)
+			s.log.Info("polled", "source", src.name)
+			delete(s.lastError, src.name)
 		}
 	}
 	if !scheduled {
 		// Wake the scheduler so it waits for the new nextDue.
 		select {
-		case u.reschedule <- struct{}{}:
+		case src.reschedule <- struct{}{}:
 		default:
 		}
 	}

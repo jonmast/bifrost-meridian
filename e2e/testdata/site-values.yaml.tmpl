@@ -34,3 +34,8 @@ bifrost:
         mcpLibraryUrl: {{ .DatasheetURL }}/mcp-library
 routes:
   middleware: e2e-forward-auth@kubernetescrd
+quota-service:
+  ingress:
+    ui:
+      annotations:
+        traefik.ingress.kubernetes.io/router.middlewares: e2e-forward-auth@kubernetescrd
