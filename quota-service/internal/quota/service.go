@@ -24,7 +24,8 @@ type Options struct {
 	After      func(time.Duration) <-chan time.Time
 	HTTPClient *http.Client
 	Logger     *slog.Logger
-	// Location sets the day type and hour for projection profiles; nil means time.Local (TZ).
+	// Location sets the day type and hour for projection profiles and where
+	// the usage summary's default day starts; nil means time.Local (TZ).
 	Location *time.Location
 }
 
@@ -121,6 +122,7 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/quota/history", s.handleHistory)
 	mux.HandleFunc("GET /v1/sessions", s.handleSessions)
 	mux.HandleFunc("GET /v1/sessions/{id}", s.handleSession)
+	mux.HandleFunc("GET /v1/usage/summary", s.handleUsageSummary)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	return mux
 }

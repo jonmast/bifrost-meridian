@@ -26,7 +26,7 @@ Umbrella chart for the stack. It deploys the Gateway, Meridian and Sextant, the 
 - The Gateway's `setup_token` is `env.BIFROST_SETUP_TOKEN`, from the `bifrost-setup-token` Secret. With dashboard auth off, Bifrost's OSS setup lock rejects every management-API call (`/api/*`) without it: the dashboard asks for it on its setup screen, and Sextant sends it to read the Gateway's logs.
 - Sextant: 1 replica of `ghcr.io/jonmast/quota-service:dev` (stamped at release), `/healthz` for liveness and readiness, `TZ=America/New_York`. It reads Quota and telemetry from Meridian (`MERIDIAN_API_KEY` from `meridian-api-key`) and the Gateway's logs from its Service (`BIFROST_URL`, `http://<release>:8080`, with `BIFROST_SETUP_TOKEN` from `bifrost-setup-token`), and links each request to its log on `BIFROST_DASHBOARD_URL` (`https://bifrost.homelab.jonmast.com`). It connects to Postgres database `quota` as the role in `quota-postgres-credentials`; `k8s-conf`'s postgres-init creates that database and role, not this chart.
 - Two Sextant Ingresses on `quota.homelab.jonmast.com`, sharing TLS Secret `quota-tls` (requested from `cf-jonmast` by `quota-service-app` only), split like the Gateway's:
-  - `quota-service-app`: `/v1/quota` (and everything under it) and exactly `/healthz`, with **no auth**, for Clients reading Quota.
+  - `quota-service-app`: `/v1/quota` and `/v1/usage` (and everything under them) and exactly `/healthz`, with **no auth**, for Clients reading Quota and the usage summary.
   - `quota-service-ui`: `/`, behind the forward-auth Middleware in `quota-service.ingress.ui.annotations` (required). This covers the session cache UI and `/v1/sessions`.
 
 ## Site values

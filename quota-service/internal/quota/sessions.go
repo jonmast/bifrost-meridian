@@ -143,6 +143,17 @@ type sourceView struct {
 	LastError *string `json:"last_error"`
 }
 
+// sourceView reports the named telemetry source's health.
+func (s *Service) sourceView(name string) sourceView {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var view sourceView
+	if msg, ok := s.lastError[name]; ok {
+		view.LastError = &msg
+	}
+	return view
+}
+
 type sessionSummary struct {
 	SessionID       string      `json:"session_id"`
 	ParentSessionID string      `json:"parent_session_id,omitempty"`
@@ -205,15 +216,9 @@ func (s *Service) handleSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := sessionListResponse{Sessions: sessions, Sources: map[string]sourceView{}}
-	s.mu.Lock()
 	for _, src := range s.telemetry {
-		var view sourceView
-		if msg, ok := s.lastError[src.name]; ok {
-			view.LastError = &msg
-		}
-		resp.Sources[src.name] = view
+		resp.Sources[src.name] = s.sourceView(src.name)
 	}
-	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, resp)
 }
 
