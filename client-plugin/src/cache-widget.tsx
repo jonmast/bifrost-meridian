@@ -2,8 +2,9 @@ import type { Plugin } from "@opencode/plugin/tui"
 import { TextAttributes } from "@opentui/core"
 import { createEffect, createSignal, on, Show } from "solid-js"
 import {
-  cacheWidget,
+  cacheView,
   getSessionCache,
+  newestStep,
   stepMissed,
   type CacheState,
   type LocalStep,
@@ -18,12 +19,16 @@ type Context = Pick<Plugin.Context, "data" | "theme" | "ui">
 
 /**
  * The cache widget in the prompt footer: the viewed Session's time since its
- * last request over its TTL, coloured by where it stands against its Cache
+ * last request over its TTL, colored by where it stands against its Cache
  * Expiry, and the last request's Cache Miss if it missed. Steps come from
- * OpenCode at once; the TTL and Miss Cause from Sextant's `/v1/cache/{id}`,
- * fetched when a Session is shown and after each step.
+ * OpenCode at once, or from its messages for a Session shown before any step
+ * ended here; the TTL and Miss Cause from Sextant's `/v1/cache/{id}`, fetched
+ * when a Session is shown and after each step.
  */
-export function registerCacheWidget(ctx: Context, options: { quotaURL: string; timeoutMs: number }): () => void {
+export function registerCacheWidget(
+  ctx: Context,
+  options: { quotaURL: string; timeoutMs: number; sextantLagMs?: number },
+): () => void {
   const [now, setNow] = createSignal(Date.now())
   const [steps, setSteps] = createSignal<Record<string, LocalStep>>({})
   const previous = new Map<string, StepTokens>()
@@ -40,6 +45,19 @@ export function registerCacheWidget(ctx: Context, options: { quotaURL: string; t
     }
   }
 
+  const seed = async (sessionID: string) => {
+    if (steps()[sessionID]) return
+    try {
+      await ctx.data.session.message.sync(sessionID)
+    } catch {
+      return
+    }
+    const newest = newestStep(ctx.data.session.message.list(sessionID))
+    if (!newest || disposed || steps()[sessionID]) return
+    previous.set(sessionID, newest.tokens)
+    setSteps((all) => ({ ...all, [sessionID]: newest.step }))
+  }
+
   const stopSteps = ctx.data.on("session.step.ended", (event) => {
     const { sessionID } = event.data
     const tokens = event.data.tokens.cache
@@ -47,33 +65,44 @@ export function registerCacheWidget(ctx: Context, options: { quotaURL: string; t
     previous.set(sessionID, tokens)
     const step = { endMs: event.created, missed: prev && stepMissed(prev, tokens), written: tokens.write }
     setSteps((all) => ({ ...all, [sessionID]: step }))
-    clearTimeout(pending.get(sessionID))
+    // Not restarted by later steps, so an agent loop still refetches.
+    if (pending.has(sessionID)) return
     pending.set(
       sessionID,
       setTimeout(() => {
         pending.delete(sessionID)
         void refresh(sessionID)
-      }, SEXTANT_LAG_MS),
+      }, options.sextantLagMs ?? SEXTANT_LAG_MS),
     )
   })
   const ticker = setInterval(() => setNow(Date.now()), 1000)
 
-  const color = (state: CacheState) => {
+  const style = (state: CacheState) => {
     const { feedback, muted } = ctx.theme.text
-    if (state === "warm") return feedback.success.base
-    if (state === "cooling") return feedback.warning.base
-    if (state === "cold") return feedback.error.base
-    return muted
+    const styles: Record<CacheState, { fg: typeof muted; attributes: number }> = {
+      warm: { fg: feedback.success.base, attributes: TextAttributes.NONE },
+      cooling: { fg: feedback.warning.base, attributes: TextAttributes.NONE },
+      cold: { fg: feedback.error.base, attributes: TextAttributes.STRIKETHROUGH },
+      unknown: { fg: muted, attributes: TextAttributes.ITALIC },
+      none: { fg: muted, attributes: TextAttributes.NONE },
+    }
+    return styles[state]
   }
-  const attributes = (state: CacheState) =>
-    state === "cold" ? TextAttributes.STRIKETHROUGH : state === "unknown" ? TextAttributes.ITALIC : TextAttributes.NONE
 
   const CacheStatus = (props: { sessionID: string }) => {
-    createEffect(on(() => props.sessionID, (sessionID) => void refresh(sessionID)))
-    const view = () => cacheWidget({ cache: caches()[props.sessionID], step: steps()[props.sessionID], now: now() })
+    createEffect(
+      on(
+        () => props.sessionID,
+        (sessionID) => {
+          void refresh(sessionID)
+          void seed(sessionID)
+        },
+      ),
+    )
+    const view = () => cacheView({ cache: caches()[props.sessionID], step: steps()[props.sessionID], now: now() })
     return (
       <box flexDirection="row">
-        <text fg={color(view().state)} attributes={attributes(view().state)}>
+        <text fg={style(view().state).fg} attributes={style(view().state).attributes}>
           {view().text}
         </text>
         <Show when={view().miss}>{(miss) => <text fg={ctx.theme.text.feedback.error.base}>{` · ${miss()}`}</text>}</Show>

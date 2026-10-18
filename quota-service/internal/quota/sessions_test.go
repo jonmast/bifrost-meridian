@@ -443,6 +443,13 @@ func TestCacheMissesGetAMissCause(t *testing.T) {
 			LatencyMS: 1000, Prompt: 4000, Read: 4000},
 		gatewayLog{ID: "u2", At: t0.Add(-1 * time.Hour), Model: "m", Session: "ses_nottl",
 			LatencyMS: 1000, Prompt: 4000},
+		// i2 only reads, so its TTL is inherited from i1's 1h write; i3 comes after it.
+		gatewayLog{ID: "i1", At: t0.Add(-5 * time.Hour), Model: "m", Session: "ses_inherited",
+			LatencyMS: 1000, Prompt: 4000, Write1h: 4000},
+		gatewayLog{ID: "i2", At: t0.Add(-5*time.Hour + 10*time.Minute), Model: "m", Session: "ses_inherited",
+			LatencyMS: 1000, Prompt: 4000, Read: 4000},
+		gatewayLog{ID: "i3", At: t0.Add(-2 * time.Hour), Model: "m", Session: "ses_inherited",
+			LatencyMS: 1000, Prompt: 4000},
 	)
 	h := startHub(t, gw)
 
@@ -459,6 +466,9 @@ func TestCacheMissesGetAMissCause(t *testing.T) {
 	}
 	if got, want := causes("ses_nottl"), []string{"u1:neutral:", "u2:miss:unknown"}; !slices.Equal(got, want) {
 		t.Errorf("ses_nottl = %v, want %v", got, want)
+	}
+	if got, want := causes("ses_inherited"), []string{"i1:neutral:", "i2:hit:", "i3:miss:expired"}; !slices.Equal(got, want) {
+		t.Errorf("ses_inherited = %v, want %v", got, want)
 	}
 }
 

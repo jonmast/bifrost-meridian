@@ -124,7 +124,7 @@ if(source!=="write"&&source!=="inherited")return{cls:"unknown",label:"unknown",t
 const at=new Date(expiry.expires_at);if(isNaN(at))return{cls:"unknown",label:"unknown",title:"No expiry timestamp was served for this Session"};
 const ttl=fmtTTL(expiry.ttl_seconds)+" TTL, "+(source==="write"?"written by the newest request":"inherited from the last write"),left=at.getTime()-Date.now();
 if(left<=0)return{cls:"cold",label:"expired",title:"Cold since "+fmtTime(expiry.expires_at)+" ("+ttl+")"};
-if(left<expiry.ttl_seconds*1000*COOLING_FRACTION)return{cls:"cooling",label:fmtRemaining(left),title:"Cooling: cold at "+fmtTime(expiry.expires_at)+" ("+ttl+")"};
+if(left<expiry.ttl_seconds*1000*COOLING_FRACTION)return{cls:"cooling",label:fmtRemaining(left),title:"Cooling: Cold at "+fmtTime(expiry.expires_at)+" ("+ttl+")"};
 return{cls:"warm",label:fmtRemaining(left),title:"Warm until "+fmtTime(expiry.expires_at)+" ("+ttl+")"}}
 // Recomputed from the served timestamp on every tick, so the countdown keeps
 // counting down instead of freezing at the value it had at first render.

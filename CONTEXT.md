@@ -43,10 +43,6 @@ _Avoid_: conversation, thread
 A request that reads less from the prompt cache than the previous request in its **Session** left there. Distinct from the Gateway's own response cache.
 _Avoid_: cache bust
 
-**Miss Cause**:
-Why a **Cache Miss** happened, as best we can tell: Expired (sent after the previous request's **Cache Expiry**), Compaction (the Session's context was summarized), Model switch (a different model from the previous request), or Unknown. A Compaction miss is still a Cache Miss: the tokens were really re-written.
-_Avoid_: miss reason (clashes with reasoning variants)
-
 **Cache Expiry**:
 The moment a **Session**'s prompt cache goes cold if no further request reads it: its newest request's end plus the TTL that request wrote at (or the TTL of the Session's last write). Before it the Session is **Warm**, after it **Cold**. It is a prediction; whether the next request actually hits is told by **Cache Miss**.
 _Avoid_: cache TTL (that's the setting, not the moment), cache countdown
@@ -56,3 +52,7 @@ Which side of its **Cache Expiry** a Session is on now. A Session with no known 
 
 **Cooling**:
 **Warm**, but in the last tenth of its TTL before its **Cache Expiry**: the next request soon stops being a cheap cache read.
+
+**Miss Cause**:
+Why a **Cache Miss** happened, as best we can tell, taking the first that fits: Model switch (a different model from the previous request), Compaction (inferred: the context shrank below half the previous request's, as when it was summarized), Expired (sent after the previous request's **Cache Expiry**), or Unknown. A Compaction miss is still a Cache Miss: the tokens were really re-written.
+_Avoid_: miss reason (clashes with reasoning variants)

@@ -1,28 +1,35 @@
 /**
  * Sextant's per-Session cache view (`GET /v1/cache/{id}`) and the cache
  * widget's state: the time since the Session's last request over its TTL,
- * against its Cache Expiry. Nothing here is on the request path.
+ * against its Cache Expiry.
  */
+
+/** `none`: the newest request used no cache; `unknown`: cache reads, but no write with a known TTL. */
+export type TTLSource = "write" | "inherited" | "none" | "unknown"
+export type Classification = "hit" | "miss" | "neutral"
+export type MissCause = "model_switch" | "compaction" | "expired" | "unknown"
 
 /** `GET /v1/cache/{id}` (quota-service `sessionCacheResponse`). */
 export type SessionCache = {
   cache_expiry: {
     expires_at: string | null
     ttl_seconds: number
-    /** `write`, `inherited`, `none` (newest request used no cache) or `unknown`. */
-    ttl_source: string
+    ttl_source: TTLSource
     expired: boolean
   }
   last_request: {
     at: string
     ended_at: string
-    classification: string
-    miss_cause?: string
+    classification: Classification
+    miss_cause?: MissCause
     cache_write_tokens: number
   }
 }
 
-/** Warm, Cooling and Cold are against a known TTL; unknown and none are not. */
+/**
+ * Warm, Cooling and Cold are against a known TTL; unknown has a last request
+ * but no known TTL; none has no request yet.
+ */
 export type CacheState = "warm" | "cooling" | "cold" | "unknown" | "none"
 
 /** A Warm Session in the last tenth of its TTL is Cooling, as in Sextant's panel. */
@@ -34,7 +41,7 @@ export const COOLING_FRACTION = 0.1
  */
 const SAME_REQUEST_MS = 10_000
 
-const MISS_CAUSES: Record<string, string> = {
+const MISS_CAUSES: Record<MissCause, string> = {
   model_switch: "Model switch",
   compaction: "Compaction",
   expired: "Expired",
@@ -57,6 +64,24 @@ export function stepMissed(prev: StepTokens, step: StepTokens): boolean {
   return step.read < prev.read + prev.write
 }
 
+/** An OpenCode message, as far as the widget reads it: an assistant message is one step. */
+export type StepMessage = { type: string; time: { created: number; completed?: number }; tokens?: { cache: StepTokens } }
+
+/**
+ * A Session's newest completed step among its messages, for when the client
+ * saw no step end (it started after it), and its tokens to judge the next.
+ */
+export function newestStep(messages: readonly StepMessage[]): { step: LocalStep; tokens: StepTokens } | undefined {
+  const done = messages
+    .flatMap((m) => (m.type === "assistant" && m.time.completed !== undefined && m.tokens ? [{ endMs: m.time.completed, tokens: m.tokens.cache }] : []))
+    .sort((a, b) => a.endMs - b.endMs)
+  const last = done.at(-1)
+  if (!last) return undefined
+  const prev = done.at(-2)
+  const missed = prev && stepMissed(prev.tokens, last.tokens)
+  return { step: { endMs: last.endMs, missed, written: last.tokens.write }, tokens: last.tokens }
+}
+
 /** `null` when Sextant has no request recorded for the Session. */
 export async function getSessionCache(input: {
   quotaURL: string
@@ -71,34 +96,35 @@ export async function getSessionCache(input: {
 }
 
 /**
- * The widget for a Session. `step` is its newest step as the client saw it,
- * which may be newer than Sextant's newest request. The TTL comes from Sextant
- * only, since the client can't tell 5m from 1h writes, and so does the Miss
- * Cause; a miss Sextant hasn't copied yet shows without one.
+ * The widget's view of a Session. `step` is its newest step as the client saw
+ * it, which may be newer than Sextant's newest request. The TTL comes from
+ * Sextant only, since the client can't tell 5m from 1h writes, and so does the
+ * Miss Cause; a miss Sextant hasn't copied yet shows without one. A Session
+ * whose newest request used no cache (not a Claude Session) has no known TTL.
  */
-export function cacheWidget(input: {
+export function cacheView(input: {
   cache?: SessionCache | null
   step?: LocalStep
   now: number
 }): { state: CacheState; text: string; miss?: string } {
   const { cache, step } = input
-  const sextantEnd = cache ? Date.parse(cache.last_request.ended_at) : undefined
+  const last = cache?.last_request
+  const sextantEnd = last ? Date.parse(last.ended_at) : undefined
   const ends = [sextantEnd, step?.endMs].filter((end): end is number => end !== undefined && Number.isFinite(end))
   if (ends.length === 0) return { state: "none", text: "cache —" }
   const end = Math.max(...ends)
-  // Sextant's newest request is the newest one, or the client's step itself.
-  const current = sextantEnd !== undefined && (!step || sextantEnd >= step.endMs - SAME_REQUEST_MS)
-  const miss = current
-    ? cache?.last_request.classification === "miss"
-      ? missLabel(cache.last_request.miss_cause, cache.last_request.cache_write_tokens)
-      : undefined
-    : step?.missed
-      ? missLabel(undefined, step.written)
-      : undefined
-  const expiry = cache?.cache_expiry
-  if (expiry?.ttl_source === "none" && current) return { state: "none", text: "cache —", miss }
+
+  // Sextant's newest request is newer than the client's step, or is that step.
+  const sextantHasNewest = sextantEnd !== undefined && (!step || sextantEnd >= step.endMs - SAME_REQUEST_MS)
+  let miss: string | undefined
+  if (last && sextantHasNewest) {
+    if (last.classification === "miss") miss = missLabel(last.miss_cause, last.cache_write_tokens)
+  } else if (step?.missed) {
+    miss = missLabel(undefined, step.written)
+  }
 
   const elapsed = Math.max(0, input.now - end)
+  const expiry = cache?.cache_expiry
   const known = expiry && (expiry.ttl_source === "write" || expiry.ttl_source === "inherited") && expiry.ttl_seconds > 0
   if (!known) return { state: "unknown", text: `cache ${formatDuration(elapsed)} / ?`, miss }
   const ttl = expiry.ttl_seconds * 1000
@@ -106,8 +132,8 @@ export function cacheWidget(input: {
   return { state, text: `cache ${formatDuration(elapsed)} / ${formatTTL(expiry.ttl_seconds)}`, miss }
 }
 
-function missLabel(cause: string | undefined, written: number): string {
-  return ["miss", cause && (MISS_CAUSES[cause] ?? cause), formatTokens(written)].filter(Boolean).join(" ")
+function missLabel(cause: MissCause | undefined, written: number): string {
+  return ["miss", cause && MISS_CAUSES[cause], formatTokens(written)].filter(Boolean).join(" ")
 }
 
 /** `900`, `4.2k`, `84k`, `1.3M`. */

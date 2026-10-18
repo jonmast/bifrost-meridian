@@ -14,10 +14,12 @@ afterEach(async () => {
  * `ses_miss` missed then as Expired; anything else is unknown.
  */
 function stubSextant() {
+  const calls: string[] = []
   const server = Bun.serve({
     port: 0,
     fetch(request) {
       const id = new URL(request.url).pathname.replace("/v1/cache/", "")
+      calls.push(id)
       if (id !== "ses_warm" && id !== "ses_miss") return Response.json({}, { status: 404 })
       const ended = Date.now() - 12 * min
       const miss = id === "ses_miss" ? { classification: "miss", miss_cause: "expired" } : { classification: "hit" }
@@ -28,10 +30,13 @@ function stubSextant() {
     },
   })
   cleanups.push(() => server.stop(true))
-  return `http://127.0.0.1:${server.port}`
+  return { url: `http://127.0.0.1:${server.port}`, calls }
 }
 
-function fakeContext() {
+type Message = { type: string; time: { created: number; completed?: number }; tokens?: { cache: { read: number; write: number } } }
+
+/** `messages` are OpenCode's, per Session, as `data.session.message` lists them once synced. */
+function fakeContext(messages: Record<string, Message[]>) {
   const claims: Array<{ append?: string; render: (input: any) => any }> = []
   let onStep: ((event: any) => void) | undefined
   const color = (hex: string) => RGBA.fromHex(hex)
@@ -41,6 +46,7 @@ function fakeContext() {
         if (type === "session.step.ended") onStep = handler
         return () => {}
       },
+      session: { message: { sync: async () => {}, list: (sessionID: string) => messages[sessionID] ?? [] } },
     },
     theme: {
       text: {
@@ -55,9 +61,13 @@ function fakeContext() {
   return { ctx: ctx as any, claims, step }
 }
 
-async function mount(quotaURL: string, sessionID?: string) {
-  const fake = fakeContext()
-  cleanups.push(registerCacheWidget(fake.ctx, { quotaURL, timeoutMs: 2000 }))
+async function mount(
+  quotaURL: string,
+  sessionID?: string,
+  opts: { messages?: Record<string, Message[]>; sextantLagMs?: number } = {},
+) {
+  const fake = fakeContext(opts.messages ?? {})
+  cleanups.push(registerCacheWidget(fake.ctx, { quotaURL, timeoutMs: 2000, sextantLagMs: opts.sextantLagMs }))
   const claim = fake.claims.find((c) => c.append === "prompt.footer.status")
   if (!claim) throw new Error("cache widget not in prompt.footer.status")
   const view = await testRender(() => claim.render({ sessionID, mode: "normal", showDetails: false }), { width: 40, height: 1 })
@@ -66,7 +76,7 @@ async function mount(quotaURL: string, sessionID?: string) {
 }
 
 test("shows the viewed Session's time since its last request over Sextant's TTL", async () => {
-  const { view, step } = await mount(stubSextant(), "ses_warm")
+  const { view, step } = await mount(stubSextant().url, "ses_warm")
   await view.waitForFrame((frame) => /cache 1[12]m \d\ds \/ 1h/.test(frame))
 
   // A step that just ended restarts the count without waiting for Sextant.
@@ -75,14 +85,14 @@ test("shows the viewed Session's time since its last request over Sextant's TTL"
 })
 
 test("a Session Sextant doesn't know counts from its last step over an unknown period", async () => {
-  const { view, step } = await mount(stubSextant(), "ses_new")
+  const { view, step } = await mount(stubSextant().url, "ses_new")
   await view.waitForFrame((frame) => frame.includes("cache —"))
   step("ses_new")
   await view.waitForFrame((frame) => /cache [01]s \/ \?/.test(frame))
 })
 
 test("shows Sextant's Miss Cause, then a newer local miss without one, cleared by a hit", async () => {
-  const { view, step } = await mount(stubSextant(), "ses_miss")
+  const { view, step } = await mount(stubSextant().url, "ses_miss")
   await view.waitForFrame((frame) => /cache 1[12]m \d\ds \/ 1h · miss Expired 84k/.test(frame))
 
   step("ses_miss", { read: 0, write: 20_000 })
@@ -93,8 +103,32 @@ test("shows Sextant's Miss Cause, then a newer local miss without one, cleared b
   await view.waitForFrame((frame) => /cache [01]s \/ 1h/.test(frame) && !frame.includes("miss"))
 })
 
+test("a Session shown before any step ended here starts from its newest message", async () => {
+  const ended = Date.now() - 2 * min
+  const assistant = (completed: number, read: number, write: number) => ({ type: "assistant", time: { created: completed, completed }, tokens: { cache: { read, write } } })
+  const messages = { ses_new: [assistant(ended - min, 8000, 1000), assistant(ended, 4000, 12_000)] }
+  const { view, step } = await mount(stubSextant().url, "ses_new", { messages })
+  await view.waitForFrame((frame) => /cache 2m \d\ds \/ \? · miss 12k/.test(frame))
+
+  // The first step here is judged against that message.
+  step("ses_new", { read: 15_000, write: 0 })
+  await view.waitForFrame((frame) => /cache [01]s \/ \? · miss 0/.test(frame))
+})
+
+test("an agent loop still refetches from Sextant while steps keep coming", async () => {
+  const sextant = stubSextant()
+  const { step } = await mount(sextant.url, "ses_warm", { sextantLagMs: 100 })
+  for (let i = 0; i < 10; i++) {
+    step("ses_warm")
+    await Bun.sleep(40)
+  }
+  await Bun.sleep(150)
+  // Once when shown, then at least every 100ms of the 400ms loop.
+  expect(sextant.calls.length).toBeGreaterThanOrEqual(4)
+})
+
 test("renders nothing outside a Session", async () => {
-  const { view } = await mount(stubSextant())
+  const { view } = await mount(stubSextant().url)
   await view.renderOnce()
   expect(view.captureCharFrame().trim()).toBe("")
 })
