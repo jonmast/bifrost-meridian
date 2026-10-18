@@ -7,7 +7,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// The profile seed is a day type × hour shape imported from CPA (import-cpa)
+// The profile seed is a day type × hour shape imported from CPA Manager Plus (import-cpa)
 // that stands in for native history after cutover and fades out as native
 // distinct days accumulate.
 

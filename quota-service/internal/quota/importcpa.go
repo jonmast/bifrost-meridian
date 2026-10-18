@@ -11,13 +11,15 @@ import (
 	"sort"
 	"time"
 
-	_ "modernc.org/sqlite" // CPA's usage database
+	_ "modernc.org/sqlite" // CPA Manager Plus's usage database
 )
 
-// cpaProviders maps CPA usage_buckets providers to Upstreams; others are ignored.
+// cpaProviders maps CPA Manager Plus providers to Upstreams; others are
+// ignored. opencode-go also appears under its old OpenAI-compatible name.
 var cpaProviders = map[string]string{
-	"claude":      UpstreamClaude,
-	"opencode-go": UpstreamOpenCodeGo,
+	"claude":                        UpstreamClaude,
+	"opencode-go":                   UpstreamOpenCodeGo,
+	"openai-compatible-opencode go": UpstreamOpenCodeGo,
 }
 
 type cpaUsage struct {
@@ -26,15 +28,17 @@ type cpaUsage struct {
 	days    int
 }
 
-// ImportCPA runs the import-cpa subcommand: it reads CPA's usage_buckets from
-// a SQLite file, collapses each mapped provider into a day type × hour shape
-// normalized to 1 per day type, and replaces that Upstream's profile_seed
-// rows. Providers under the 20-record floor are skipped. It prints each shape.
+// ImportCPA runs the import-cpa subcommand: it reads the successful requests
+// in CPA Manager Plus's usage_events from a SQLite file, collapses each mapped
+// provider into a day type × hour shape normalized to 1 per day type, and
+// replaces that Upstream's profile_seed rows. Upstreams under the 20-record
+// floor are skipped. It prints each shape.
 func ImportCPA(ctx context.Context, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("import-cpa", flag.ContinueOnError)
 	fs.SetOutput(stdout)
-	sqlitePath := fs.String("sqlite", "", "path to CPA's SQLite database")
+	sqlitePath := fs.String("sqlite", "", "path to CPA Manager Plus's usage.sqlite")
 	dsn := fs.String("dsn", "", "Quota Service Postgres DSN")
+	tz := fs.String("tz", "", "time zone for day type and hour (default: local, as the service uses TZ)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -42,8 +46,15 @@ func ImportCPA(ctx context.Context, args []string, stdout io.Writer) error {
 		fs.Usage()
 		return errors.New("import-cpa: --sqlite and --dsn are required")
 	}
+	loc := time.Local
+	if *tz != "" {
+		var err error
+		if loc, err = time.LoadLocation(*tz); err != nil {
+			return fmt.Errorf("import-cpa: --tz: %w", err)
+		}
+	}
 
-	usage, err := readCPAUsage(ctx, *sqlitePath)
+	usage, ignored, err := readCPAUsage(ctx, *sqlitePath, loc)
 	if err != nil {
 		return err
 	}
@@ -57,90 +68,88 @@ func ImportCPA(ctx context.Context, args []string, stdout io.Writer) error {
 		return err
 	}
 
-	providers := make([]string, 0, len(usage))
-	for p := range usage {
-		providers = append(providers, p)
+	for _, provider := range ignored {
+		fmt.Fprintf(stdout, "%s: ignored (not an Upstream)\n", provider)
 	}
-	sort.Strings(providers)
+	upstreams := make([]string, 0, len(usage))
+	for upstream := range usage {
+		upstreams = append(upstreams, upstream)
+	}
+	sort.Strings(upstreams)
 	importedAt := time.Now()
-	for _, provider := range providers {
-		u := usage[provider]
-		upstream, ok := cpaProviders[provider]
-		if !ok {
-			fmt.Fprintf(stdout, "%s: ignored (not an Upstream)\n", provider)
-			continue
-		}
+	for _, upstream := range upstreams {
+		u := usage[upstream]
 		if u.records < projectionMinRecords {
-			fmt.Fprintf(stdout, "%s: skipped, %d records (under %d); stays uniform\n", provider, u.records, projectionMinRecords)
+			fmt.Fprintf(stdout, "%s: skipped, %d records (under %d); stays uniform\n", upstream, u.records, projectionMinRecords)
 			continue
 		}
 		if !u.hasTokens() {
-			fmt.Fprintf(stdout, "%s: skipped, no token counts; stays uniform\n", provider)
+			fmt.Fprintf(stdout, "%s: skipped, no token counts; stays uniform\n", upstream)
 			continue
 		}
 		seed := normalizeSeed(u)
 		if err := st.replaceSeed(ctx, upstream, seed, importedAt); err != nil {
 			return fmt.Errorf("write %s seed: %w", upstream, err)
 		}
-		printSeed(stdout, provider, upstream, u, seed)
+		printSeed(stdout, upstream, u, seed)
 	}
 	return nil
 }
 
-func readCPAUsage(ctx context.Context, path string) (map[string]*cpaUsage, error) {
+// readCPAUsage sums successful requests per Upstream, bucketed by day type and
+// hour in loc. A request's weight is what CPA counted: input (cache excluded),
+// output and reasoning tokens. It also returns the providers it ignored.
+func readCPAUsage(ctx context.Context, path string, loc *time.Location) (map[string]*cpaUsage, []string, error) {
 	db, err := sql.Open("sqlite", "file:"+(&url.URL{Path: path}).EscapedPath()+"?mode=ro")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer db.Close()
 
-	usage := map[string]*cpaUsage{}
-	get := func(provider string) *cpaUsage {
-		if usage[provider] == nil {
-			usage[provider] = &cpaUsage{}
-		}
-		return usage[provider]
-	}
-
-	rows, err := db.QueryContext(ctx, `SELECT provider, SUM(records_seen), COUNT(DISTINCT date) FROM usage_buckets GROUP BY provider`)
+	rows, err := db.QueryContext(ctx, `SELECT provider, timestamp_ms,
+		COALESCE(normalized_uncached_input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(reasoning_tokens, 0)
+		FROM usage_events WHERE failed = 0`)
 	if err != nil {
-		return nil, fmt.Errorf("read CPA usage_buckets: %w", err)
-	}
-	for rows.Next() {
-		var provider string
-		var records int64
-		var days int
-		if err := rows.Scan(&provider, &records, &days); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		u := get(provider)
-		u.records, u.days = records, days
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	rows, err = db.QueryContext(ctx, `SELECT provider, day_type, hour, SUM(token_sum) FROM usage_buckets GROUP BY provider, day_type, hour`)
-	if err != nil {
-		return nil, fmt.Errorf("read CPA usage_buckets: %w", err)
+		return nil, nil, fmt.Errorf("read CPA usage_events: %w", err)
 	}
 	defer rows.Close()
+
+	usage := map[string]*cpaUsage{}
+	dates := map[string]map[string]bool{}
+	ignored := map[string]bool{}
 	for rows.Next() {
-		var provider, dayType string
-		var hour int
-		var tokens float64
-		if err := rows.Scan(&provider, &dayType, &hour, &tokens); err != nil {
-			return nil, err
+		var provider string
+		var ms, tokens int64
+		if err := rows.Scan(&provider, &ms, &tokens); err != nil {
+			return nil, nil, err
 		}
-		d, ok := dayTypeIndex(dayType)
-		if !ok || hour < 0 || hour > 23 {
+		upstream, ok := cpaProviders[provider]
+		if !ok {
+			ignored[provider] = true
 			continue
 		}
-		get(provider).tokens[d][hour] += tokens
+		if usage[upstream] == nil {
+			usage[upstream] = &cpaUsage{}
+			dates[upstream] = map[string]bool{}
+		}
+		local := time.UnixMilli(ms).In(loc)
+		u := usage[upstream]
+		u.tokens[dayTypeIndexOf(local)][local.Hour()] += float64(max(tokens, 0))
+		u.records++
+		dates[upstream][local.Format(time.DateOnly)] = true
 	}
-	return usage, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	for upstream, u := range usage {
+		u.days = len(dates[upstream])
+	}
+	names := make([]string, 0, len(ignored))
+	for provider := range ignored {
+		names = append(names, provider)
+	}
+	sort.Strings(names)
+	return usage, names, nil
 }
 
 func (u *cpaUsage) hasTokens() bool {
@@ -174,8 +183,8 @@ func normalizeSeed(u *cpaUsage) *seedProfile {
 	return seed
 }
 
-func printSeed(w io.Writer, provider, upstream string, u *cpaUsage, seed *seedProfile) {
-	fmt.Fprintf(w, "%s -> %s: %d records over %d days\n", provider, upstream, u.records, u.days)
+func printSeed(w io.Writer, upstream string, u *cpaUsage, seed *seedProfile) {
+	fmt.Fprintf(w, "%s: %d records over %d days\n", upstream, u.records, u.days)
 	fmt.Fprintf(w, "hour  %-8s %-8s\n", dayTypeNames[0], dayTypeNames[1])
 	for h := range 24 {
 		fmt.Fprintf(w, "%02d    %.4f   %.4f\n", h, seed.weights[0][h], seed.weights[1][h])

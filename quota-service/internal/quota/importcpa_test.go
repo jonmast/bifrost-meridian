@@ -17,56 +17,62 @@ import (
 	"github.com/jonmast/bifrost-meridian/quota-service/internal/quota"
 )
 
-// writeCPAFixture writes a small CPA-shaped usage database:
-//   - claude: 30 days, two auth indexes, weekday tokens rising with the hour
-//     (hour h carries h+1 units), weekend flat
-//   - opencode-go: 5 records, under the floor
+// writeCPAFixture writes a small CPA Manager Plus usage database (UTC days):
+//   - claude: 30 days, two successful requests an hour, weekday tokens rising
+//     with the hour (hour h carries 100*(h+1)), weekend flat at 100; the
+//     tokens are split across uncached input, output and reasoning, with
+//     cached tokens and a huge failed request on top that must not count
+//   - opencode-go: 5 records split across its old and new provider names,
+//     under the floor
 //   - codex: plenty of records, not an Upstream
 func writeCPAFixture(t *testing.T) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "cpa.db")
+	path := filepath.Join(t.TempDir(), "usage.sqlite")
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE usage_buckets (
-		provider TEXT NOT NULL, auth_index TEXT NOT NULL, day_type TEXT NOT NULL, hour INTEGER NOT NULL,
-		date TEXT NOT NULL, token_sum INTEGER NOT NULL DEFAULT 0, records_seen INTEGER NOT NULL DEFAULT 0,
-		records_tokened INTEGER NOT NULL DEFAULT 0,
-		PRIMARY KEY(provider, auth_index, day_type, hour, date))`); err != nil {
+	if _, err := db.Exec(`CREATE TABLE usage_events (
+		id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT, timestamp_ms INTEGER NOT NULL,
+		failed INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER, cached_tokens INTEGER,
+		normalized_uncached_input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER)`); err != nil {
 		t.Fatal(err)
 	}
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	insert := func(provider, auth, dayType string, hour int, date string, tokens, seen int) {
-		if _, err := tx.Exec(`INSERT INTO usage_buckets VALUES (?,?,?,?,?,?,?,?)`,
-			provider, auth, dayType, hour, date, tokens, seen, seen); err != nil {
+	insert := func(provider string, at time.Time, failed int, uncached, output, reasoning int) {
+		if _, err := tx.Exec(`INSERT INTO usage_events
+			(provider, timestamp_ms, failed, input_tokens, cached_tokens, normalized_uncached_input_tokens, output_tokens, reasoning_tokens)
+			VALUES (?,?,?,?,?,?,?,?)`,
+			provider, at.UnixMilli(), failed, uncached+5000, 5000, uncached, output, reasoning); err != nil {
 			t.Fatal(err)
 		}
 	}
 	first := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
 	for d := range 30 {
-		date := first.AddDate(0, 0, d)
-		dayType := "weekday"
-		if wd := date.Weekday(); wd == time.Saturday || wd == time.Sunday {
-			dayType = "weekend"
-		}
+		day := first.AddDate(0, 0, d)
+		weekend := day.Weekday() == time.Saturday || day.Weekday() == time.Sunday
 		for h := range 24 {
 			tokens := 100
-			if dayType == "weekday" {
+			if !weekend {
 				tokens = 100 * (h + 1)
 			}
-			// Split across auth indexes; the import sums them.
-			insert("claude", "a", dayType, h, date.Format(time.DateOnly), tokens/4, 1)
-			insert("claude", "b", dayType, h, date.Format(time.DateOnly), tokens-tokens/4, 1)
-			insert("codex", "c", dayType, h, date.Format(time.DateOnly), 500, 3)
+			at := day.Add(time.Duration(h)*time.Hour + 30*time.Minute)
+			insert("claude", at, 0, tokens/4, tokens-tokens/4-3, 3)
+			insert("claude", at.Add(time.Minute), 0, 0, 0, tokens)
+			insert("claude", at.Add(2*time.Minute), 1, 1_000_000, 1_000_000, 1_000_000)
+			insert("codex", at, 0, 500, 0, 0)
 		}
 	}
 	for h := range 5 {
-		insert("opencode-go", "g", "weekday", 9+h, "2026-07-01", 1000, 1)
+		provider := "opencode-go"
+		if h < 3 {
+			provider = "openai-compatible-opencode go"
+		}
+		insert(provider, first.Add(time.Duration(9+h)*time.Hour), 0, 1000, 0, 0)
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
@@ -77,7 +83,7 @@ func writeCPAFixture(t *testing.T) string {
 func importCPA(t *testing.T, sqlitePath, dsn string) string {
 	t.Helper()
 	var out bytes.Buffer
-	if err := quota.ImportCPA(context.Background(), []string{"--sqlite", sqlitePath, "--dsn", dsn}, &out); err != nil {
+	if err := quota.ImportCPA(context.Background(), []string{"--sqlite", sqlitePath, "--dsn", dsn, "--tz", "UTC"}, &out); err != nil {
 		t.Fatalf("import-cpa: %v\n%s", err, out.String())
 	}
 	return out.String()
@@ -117,7 +123,7 @@ func TestImportCPAPrintsShapeAndSeedsOnlyEligibleUpstreams(t *testing.T) {
 
 	out := importCPA(t, fixture, dsn)
 	for _, want := range []string{
-		"claude -> claude: 1440 records over 30 days",
+		"claude: 1440 records over 30 days",
 		"00    0.0033   0.0417", // weekday 1/300, weekend 1/24
 		"23    0.0800   0.0417", // weekday 24/300
 		"opencode-go: skipped, 5 records (under 20)",
@@ -137,6 +143,14 @@ func TestImportCPAPrintsShapeAndSeedsOnlyEligibleUpstreams(t *testing.T) {
 	}
 	if got := seedRows(t, dsn); len(got) != 1 || got["claude"] != 48 {
 		t.Fatalf("seed rows after re-run = %v, want only claude with 48", got)
+	}
+}
+
+func TestImportCPARejectsUnknownTimeZone(t *testing.T) {
+	var out bytes.Buffer
+	args := []string{"--sqlite", "x.db", "--dsn", "x", "--tz", "Mars/Olympus"}
+	if err := quota.ImportCPA(context.Background(), args, &out); err == nil {
+		t.Fatal("want an error for an unknown time zone")
 	}
 }
 
