@@ -12,11 +12,24 @@ import (
 )
 
 type projectedWindow struct {
-	Utilization         float64    `json:"utilization"`
-	ResetsAt            *time.Time `json:"resets_at"`
-	ProjectedExhaustion *time.Time `json:"projected_exhaustion"`
-	Verdict             *string    `json:"verdict"`
-	Confidence          *string    `json:"confidence"`
+	Utilization           float64    `json:"utilization"`
+	ResetsAt              *time.Time `json:"resets_at"`
+	ProjectedExhaustion   *time.Time `json:"projected_exhaustion"`
+	Verdict               *string    `json:"verdict"`
+	Confidence            *string    `json:"confidence"`
+	ElapsedFraction       *float64   `json:"elapsed_fraction"`
+	ExpectedFraction      *float64   `json:"expected_fraction"`
+	ProjectedUsedPercent  *float64   `json:"projected_used_percent"`
+	NaiveProjectedPercent *float64   `json:"naive_projected_percent"`
+	Basis                 *string    `json:"basis"`
+	WindowSeconds         *int64     `json:"window_seconds"`
+}
+
+// unprojected reports whether every projection field of w is null.
+func unprojected(w projectedWindow) bool {
+	return w.ProjectedExhaustion == nil && w.Verdict == nil && w.Confidence == nil &&
+		w.ElapsedFraction == nil && w.ExpectedFraction == nil && w.ProjectedUsedPercent == nil &&
+		w.NaiveProjectedPercent == nil && w.Basis == nil && w.WindowSeconds == nil
 }
 
 func (h *harness) projections(t *testing.T) map[string]projectedWindow {
@@ -77,6 +90,13 @@ func str(p *string) string {
 	return *p
 }
 
+func num[T int64 | float64](p *T) string {
+	if p == nil {
+		return "<nil>"
+	}
+	return fmt.Sprint(*p)
+}
+
 func TestProjectionVerdicts(t *testing.T) {
 	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
 	reset5h := now.Add(150 * time.Minute) // half the 5h window elapsed
@@ -98,6 +118,13 @@ func TestProjectionVerdicts(t *testing.T) {
 	}
 	if !fast.ProjectedExhaustion.Before(reset5h) {
 		t.Fatalf("5h projected_exhaustion %v not before resets_at %v", fast.ProjectedExhaustion, reset5h)
+	}
+	// Uniform basis: the expected pace is the clock, so 80% at half time projects to 160% either way.
+	if str(fast.Basis) != "uniform" || num(fast.ElapsedFraction) != "0.5" || num(fast.ExpectedFraction) != "0.5" ||
+		num(fast.ProjectedUsedPercent) != "160" || num(fast.NaiveProjectedPercent) != "160" || num(fast.WindowSeconds) != "18000" {
+		t.Fatalf("5h basis %s, elapsed %s, expected %s, projected %s, naive %s, window_seconds %s; want uniform, 0.5, 0.5, 160, 160, 18000",
+			str(fast.Basis), num(fast.ElapsedFraction), num(fast.ExpectedFraction),
+			num(fast.ProjectedUsedPercent), num(fast.NaiveProjectedPercent), num(fast.WindowSeconds))
 	}
 	if str(slow.Verdict) != "on_track" || str(slow.Confidence) != "low" || slow.ProjectedExhaustion != nil {
 		t.Fatalf("7d = verdict %s, confidence %s, exhaustion %v; want on_track, low, null", str(slow.Verdict), str(slow.Confidence), slow.ProjectedExhaustion)
@@ -128,6 +155,9 @@ func TestProjectionConfidenceGradesByDistinctDays(t *testing.T) {
 			if got.Verdict == nil {
 				t.Fatal("verdict missing")
 			}
+			if str(got.Basis) != "profile" {
+				t.Fatalf("%d prior days: basis = %s, want profile", tc.priorDays, str(got.Basis))
+			}
 		})
 	}
 }
@@ -149,8 +179,13 @@ func TestProjectionUnderTwentySamplesIsLowConfidence(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := h.projections(t)["7d"]; str(got.Confidence) != "low" {
+	got := h.projections(t)["7d"]
+	if str(got.Confidence) != "low" {
 		t.Fatalf("confidence = %s, want low under 20 samples", str(got.Confidence))
+	}
+	if str(got.Basis) != "uniform" || got.ExpectedFraction == nil || num(got.ExpectedFraction) != num(got.ElapsedFraction) {
+		t.Fatalf("basis = %s, expected %s, elapsed %s; want uniform with expected = elapsed under 20 samples",
+			str(got.Basis), num(got.ExpectedFraction), num(got.ElapsedFraction))
 	}
 }
 
@@ -175,11 +210,49 @@ func TestProjectionForOpenCodeGoWindows(t *testing.T) {
 	if want := now.Add(21 * time.Hour); weekly.ProjectedExhaustion == nil || !weekly.ProjectedExhaustion.Equal(want) {
 		t.Fatalf("weekly projected_exhaustion = %v, want %v", weekly.ProjectedExhaustion, want)
 	}
-	if monthly := windows["monthly"]; str(monthly.Verdict) != "on_track" || monthly.ProjectedExhaustion != nil {
+	if num(weekly.WindowSeconds) != "604800" {
+		t.Fatalf("weekly window_seconds = %s, want 604800", num(weekly.WindowSeconds))
+	}
+	monthly := windows["monthly"]
+	if str(monthly.Verdict) != "on_track" || monthly.ProjectedExhaustion != nil {
 		t.Fatalf("monthly verdict = %s, exhaustion = %v; want on_track, null", str(monthly.Verdict), monthly.ProjectedExhaustion)
 	}
+	// The cycle is Aug 15 – Sep 15: 31 days, not a fixed 30.
+	if num(monthly.WindowSeconds) != "2678400" {
+		t.Fatalf("monthly window_seconds = %s, want 2678400", num(monthly.WindowSeconds))
+	}
 	// rolling is a sliding window: never projected.
-	if rolling := windows["rolling"]; rolling.Verdict != nil || rolling.Confidence != nil || rolling.ProjectedExhaustion != nil {
+	if rolling := windows["rolling"]; !unprojected(rolling) {
 		t.Fatalf("rolling = %+v, want no projection", rolling)
+	}
+}
+
+func TestProjectionInRefreshBody(t *testing.T) {
+	h := startScheduled(t, &countingMeridian{util: 0.1})
+	h.clock.Advance(time.Minute)
+	now := h.clock.Now()
+	// 5h half elapsed at 80%; 7d has no resets_at, so it has no cycle to project.
+	h.stub.setBody(fmt.Sprintf(`{"buckets":[
+		{"type":"five_hour","utilization":0.8,"resetsAt":%d},
+		{"type":"seven_day","utilization":0.2,"resetsAt":null}]}`, now.Add(150*time.Minute).UnixMilli()))
+
+	_, raw := h.refresh(t, "?upstream=claude")
+	var body struct {
+		Upstreams map[string]struct {
+			Windows map[string]projectedWindow `json:"windows"`
+		} `json:"upstreams"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	windows := body.Upstreams["claude"].Windows
+	fast := windows["5h"]
+	if str(fast.Verdict) != "will_exhaust" || str(fast.Basis) != "uniform" || num(fast.ElapsedFraction) != "0.5" ||
+		num(fast.ProjectedUsedPercent) != "160" || num(fast.WindowSeconds) != "18000" {
+		t.Fatalf("5h verdict %s, basis %s, elapsed %s, projected %s, window_seconds %s; want will_exhaust, uniform, 0.5, 160, 18000",
+			str(fast.Verdict), str(fast.Basis), num(fast.ElapsedFraction), num(fast.ProjectedUsedPercent), num(fast.WindowSeconds))
+	}
+	if slow := windows["7d"]; !unprojected(slow) {
+		t.Fatalf("7d without resets_at = %+v, want no projection", slow)
 	}
 }

@@ -34,9 +34,8 @@ func (s *store) samplesSince(ctx context.Context, since time.Time) (map[string][
 	return series, nil
 }
 
-// attachProjections fills projected_exhaustion, verdict and confidence on
-// every projectable window, building each window's profile from its own
-// sample history at query time.
+// attachProjections fills the projection fields on every projectable window,
+// building each window's profile from its own sample history at query time.
 func (s *Service) attachProjections(ctx context.Context, resp *quotaResponse, now time.Time) error {
 	series, err := s.store.samplesSince(ctx, now.Add(-profileHistory))
 	if err != nil {
@@ -57,6 +56,12 @@ func (s *Service) attachProjections(ctx context.Context, resp *quotaResponse, no
 			w.ProjectedExhaustion = p.ProjectedExhaustionAt
 			w.Verdict = &p.Verdict
 			w.Confidence = &p.Confidence
+			w.ElapsedFraction = &p.ElapsedFraction
+			w.ExpectedFraction = &p.ExpectedFraction
+			w.ProjectedUsedPercent = &p.ProjectedUsedPercent
+			w.NaiveProjectedPercent = &p.NaiveProjectedPercent
+			w.Basis = &p.Basis
+			w.WindowSeconds = &p.WindowSeconds
 			up.Windows[id] = w
 		}
 	}

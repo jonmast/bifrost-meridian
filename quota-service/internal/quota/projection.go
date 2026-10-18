@@ -96,6 +96,7 @@ type windowProjection struct {
 	Verdict               string
 	Confidence            string
 	Basis                 string
+	WindowSeconds         int64
 }
 
 func dayTypeIndexOf(local time.Time) int {
@@ -319,6 +320,7 @@ func computeWindowProjection(window string, used float64, resetsAt *time.Time, p
 		Verdict:               verdictFor(projected),
 		Confidence:            confidence,
 		Basis:                 basis,
+		WindowSeconds:         int64(resetAt.Sub(start) / time.Second),
 	}
 	if projected > 100 && used > 0 {
 		// Consumption is modeled as proportional to the expected-consumption
