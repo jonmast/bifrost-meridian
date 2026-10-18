@@ -270,7 +270,59 @@ func (s *Service) handleSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := sessionDetailResponse{SessionID: id, ParentSessionID: parent, Children: children, Requests: make([]requestDetail, len(rows))}
+	resp := describeSession(rows, s.now())
+	resp.SessionID, resp.ParentSessionID, resp.Children = id, parent, children
+	writeJSON(w, http.StatusOK, resp)
+}
+
+type sessionCacheResponse struct {
+	CacheExpiry cacheExpiry  `json:"cache_expiry"`
+	LastRequest cacheRequest `json:"last_request"`
+}
+
+// cacheRequest is the newest request as the Session cache route serves it.
+type cacheRequest struct {
+	At               time.Time `json:"at"`
+	EndedAt          time.Time `json:"ended_at"`
+	Classification   string    `json:"classification"`
+	MissCause        string    `json:"miss_cause,omitempty"`
+	CacheWriteTokens int64     `json:"cache_write_tokens"`
+}
+
+// handleSessionCache serves GET /v1/cache/{id}: a Session's Cache Expiry and
+// how its newest request fared, for Clients. Unlike /v1/sessions it is served
+// without auth (ADR 0006), so it carries nothing else: no other Session, no
+// Meridian telemetry, no request IDs or models.
+func (s *Service) handleSessionCache(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rows, _, err := s.store.sessionRows(r.Context(), id)
+	if err != nil {
+		s.log.Error("read session cache", "session", id, "error", err)
+		http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if len(rows) == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no requests recorded for session " + id})
+		return
+	}
+	d := describeSession(rows, s.now())
+	newest, req := rows[len(rows)-1], d.Requests[len(d.Requests)-1]
+	writeJSON(w, http.StatusOK, sessionCacheResponse{
+		CacheExpiry: d.CacheExpiry,
+		LastRequest: cacheRequest{
+			At:               newest.At.UTC(),
+			EndedAt:          newest.end().UTC(),
+			Classification:   req.Classification,
+			MissCause:        req.MissCause,
+			CacheWriteTokens: req.CacheWriteTokens,
+		},
+	})
+}
+
+// describeSession classifies a Session's rows, oldest first and non-empty,
+// leaving its identity and lineage to the caller.
+func describeSession(rows []sessionRow, now time.Time) sessionDetailResponse {
+	resp := sessionDetailResponse{Requests: make([]requestDetail, len(rows))}
 	var read, context int64
 	var lastWrite *sessionRow
 	for i, row := range rows {
@@ -307,8 +359,8 @@ func (s *Service) handleSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	resp.CacheHitRate = cacheHitRate(read, context)
-	resp.CacheExpiry = deriveCacheExpiry(rows[len(rows)-1], lastWrite, s.now())
-	writeJSON(w, http.StatusOK, resp)
+	resp.CacheExpiry = deriveCacheExpiry(rows[len(rows)-1], lastWrite, now)
+	return resp
 }
 
 // Sessions are built from completed requests only: one still in progress

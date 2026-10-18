@@ -122,6 +122,7 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/quota/history", s.handleHistory)
 	mux.HandleFunc("GET /v1/sessions", s.handleSessions)
 	mux.HandleFunc("GET /v1/sessions/{id}", s.handleSession)
+	mux.HandleFunc("GET /v1/cache/{id}", s.handleSessionCache)
 	mux.HandleFunc("GET /v1/usage/summary", s.handleUsageSummary)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	return mux

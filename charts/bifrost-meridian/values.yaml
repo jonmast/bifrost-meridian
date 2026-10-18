@@ -407,7 +407,8 @@ quota-service:
         http:
           port: *port
   # Two Ingresses on one host, like the Gateway's routes. `app` serves Quota,
-  # the usage summary and /healthz with no auth; `ui` serves everything else
+  # the usage summary, the per-Session cache view (ADR 0006) and /healthz with
+  # no auth; `ui` serves everything else
   # (the session cache UI, /v1/sessions) behind forward-auth. Traefik ranks
   # longer rules first.
   ingress:
@@ -424,6 +425,8 @@ quota-service:
                 identifier: app
                 port: http
             - path: /v1/usage
+              service: *backend
+            - path: /v1/cache
               service: *backend
             - path: /healthz
               pathType: Exact

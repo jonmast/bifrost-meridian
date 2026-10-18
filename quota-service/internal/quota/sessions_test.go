@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -459,6 +460,39 @@ func TestCacheMissesGetAMissCause(t *testing.T) {
 	if got, want := causes("ses_nottl"), []string{"u1:neutral:", "u2:miss:unknown"}; !slices.Equal(got, want) {
 		t.Errorf("ses_nottl = %v, want %v", got, want)
 	}
+}
+
+func TestSessionCacheServesOnlyTheNewestRequest(t *testing.T) {
+	gw := &fakeGateway{}
+	gw.put(
+		gatewayLog{ID: "r1", At: t0.Add(-3 * time.Hour), Model: "m", Session: "ses_c",
+			LatencyMS: 1000, Prompt: 8000, Write1h: 8000},
+		gatewayLog{ID: "r2", At: t0.Add(-10 * time.Minute), Model: "m", Session: "ses_c",
+			LatencyMS: 2000, Prompt: 9000, Write1h: 9000},
+	)
+	h := startHub(t, gw)
+
+	var raw map[string]json.RawMessage
+	getJSON(t, h.api.URL+"/v1/cache/ses_c", http.StatusOK, &raw)
+	if len(raw) != 2 || raw["cache_expiry"] == nil || raw["last_request"] == nil {
+		t.Errorf("keys = %v, want only cache_expiry and last_request", slices.Collect(maps.Keys(raw)))
+	}
+	var got struct {
+		CacheExpiry cacheExpiry    `json:"cache_expiry"`
+		LastRequest map[string]any `json:"last_request"`
+	}
+	getJSON(t, h.api.URL+"/v1/cache/ses_c", http.StatusOK, &got)
+	if got.CacheExpiry.TTLSource != "write" || got.CacheExpiry.TTLSeconds != 3600 {
+		t.Errorf("cache_expiry = %+v, want a 1h write", got.CacheExpiry)
+	}
+	want := map[string]any{
+		"at": t0.Add(-10 * time.Minute).UTC().Format(time.RFC3339Nano), "ended_at": t0.Add(-10*time.Minute + 2*time.Second).UTC().Format(time.RFC3339Nano),
+		"classification": "miss", "miss_cause": "expired", "cache_write_tokens": float64(9000),
+	}
+	if !maps.Equal(got.LastRequest, want) {
+		t.Errorf("last_request = %v, want %v", got.LastRequest, want)
+	}
+	getJSON(t, h.api.URL+"/v1/cache/ses_nope", http.StatusNotFound, nil)
 }
 
 func TestSubagentSessionsAreLinkedNotFolded(t *testing.T) {

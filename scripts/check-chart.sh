@@ -10,8 +10,8 @@
 #   - the bifrost-inference and bifrost-ui Ingresses route as intended
 #   - the Gateway and Sextant share the setup token from bifrost-setup-token
 #   - Sextant runs $QUOTA_IMAGE (default: the chart's), reads the Gateway, and
-#     serves quota.homelab.jonmast.com over TLS: /v1/quota, /v1/usage and
-#     /healthz with no middleware, everything else behind forward-auth
+#     serves quota.homelab.jonmast.com over TLS: /v1/quota, /v1/usage,
+#     /v1/cache and /healthz with no middleware, everything else behind forward-auth
 #   - both Meridian containers run $MERIDIAN_IMAGE (default: the chart's), our
 #     patched image (ADR 0003)
 # Extra values files (e.g. ones enabling Plugins) may follow the image.
@@ -198,7 +198,7 @@ for name in quota-service-app quota-service-ui; do
 	[ "$got" = "quota-tls" ] || fail "$name has no TLS Secret quota-tls for quota.homelab.jonmast.com"
 done
 got=$(ingress quota-service-app '.spec.rules[].http.paths[] | .path + ":" + .pathType' | tr '\n' ' ')
-[ "$got" = "/v1/quota:Prefix /v1/usage:Prefix /healthz:Exact " ] || fail "quota-service-app paths are '$got', want /v1/quota and /v1/usage (Prefix) and /healthz (Exact)"
+[ "$got" = "/v1/quota:Prefix /v1/usage:Prefix /v1/cache:Prefix /healthz:Exact " ] || fail "quota-service-app paths are '$got', want /v1/quota, /v1/usage and /v1/cache (Prefix) and /healthz (Exact)"
 got=$(ingress quota-service-app '.metadata.annotations // {} | keys | .[] | select(test("middleware|auth"))')
 [ -z "$got" ] || fail "quota-service-app has auth/middleware annotations: $got"
 got=$(ingress quota-service-app '.metadata.annotations["cert-manager.io/cluster-issuer"]')
