@@ -81,6 +81,9 @@ func (l gatewayLog) json() map[string]any {
 // fakeGateway serves the Gateway's GET /api/logs: start_time (inclusive),
 // order=asc, limit and offset, behind the setup token.
 type fakeGateway struct {
+	// fail, if set, is the HTTP status every poll gets instead of logs.
+	fail int
+
 	mu      sync.Mutex
 	logs    []gatewayLog
 	queries []url.Values
@@ -116,6 +119,10 @@ func (g *fakeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	logs := slices.Clone(g.logs)
 	g.mu.Unlock()
 
+	if g.fail != 0 {
+		http.Error(w, "gateway down", g.fail)
+		return
+	}
 	if q.Get("order") != "asc" {
 		http.Error(w, "test stub only serves order=asc", http.StatusBadRequest)
 		return
