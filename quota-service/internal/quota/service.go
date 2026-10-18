@@ -131,9 +131,15 @@ type windowView struct {
 	FetchedAt   time.Time  `json:"fetched_at"`
 	Stale       bool       `json:"stale"`
 
-	ProjectedExhaustion *time.Time `json:"projected_exhaustion"`
-	Verdict             *string    `json:"verdict"`
-	Confidence          *string    `json:"confidence"`
+	ProjectedExhaustion   *time.Time `json:"projected_exhaustion"`
+	Verdict               *string    `json:"verdict"`
+	Confidence            *string    `json:"confidence"`
+	ElapsedFraction       *float64   `json:"elapsed_fraction"`
+	ExpectedFraction      *float64   `json:"expected_fraction"`
+	ProjectedUsedPercent  *float64   `json:"projected_used_percent"`
+	NaiveProjectedPercent *float64   `json:"naive_projected_percent"`
+	Basis                 *string    `json:"basis"`
+	WindowSeconds         *int64     `json:"window_seconds"`
 	// Seeded is true while the imported CPA seed still weighs in the profile.
 	Seeded bool `json:"seeded,omitempty"`
 }
