@@ -16,6 +16,7 @@ const (
 )
 
 func TestCanaryPluginRunsInRequestPath(t *testing.T) {
+	t.Parallel()
 	gw := Start(t, Options{
 		Upstreams: []string{"openai"},
 		Values:    []string{"testdata/canary-values.yaml.tmpl"},
