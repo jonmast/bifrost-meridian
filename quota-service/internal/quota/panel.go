@@ -54,7 +54,7 @@ a{color:var(--accent)}
 .detail-head{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:12px}
 .legend{display:flex;gap:16px;flex-wrap:wrap;font-size:13px;color:var(--muted);margin:0 0 10px}
 .legend span{display:inline-flex;align-items:center;gap:6px}.swatch{width:12px;height:12px;border-radius:3px;display:inline-block}
-.swatch.hit{background:var(--ok)}.swatch.miss{background:var(--bad)}.swatch.neutral{background:var(--neutral)}
+.swatch.hit{background:var(--ok)}.swatch.miss{background:var(--bad)}.swatch.neutral{background:var(--neutral)}.swatch.failed{background:var(--warn)}
 .linkish{border:0;background:none;padding:0;color:var(--accent);text-decoration:underline;cursor:pointer;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.92em}
 .linkish:focus-visible{outline:3px solid color-mix(in srgb,var(--accent),transparent 55%);outline-offset:2px}
 .lineage{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin:0 0 12px}
@@ -67,7 +67,7 @@ a{color:var(--accent)}
 .expiry.none{color:var(--muted)}
 .chart{display:flex;align-items:flex-end;gap:2px;height:260px;padding:16px 8px 8px;border:1px solid var(--line);border-radius:12px;background:var(--bg);overflow-x:auto}
 .bar{position:relative;flex:1 0 5px;max-width:36px;min-height:3px;border:0;padding:0;cursor:pointer;border-radius:3px 3px 0 0;background:var(--ok)}
-.bar.miss{background:var(--bad)}.bar.neutral{background:var(--neutral)}
+.bar.miss{background:var(--bad)}.bar.neutral{background:var(--neutral)}.bar.failed{background:var(--warn)}
 .bar.alerted::after,.swatch.alert{content:"";position:absolute;left:50%;top:-10px;width:6px;height:6px;margin-left:-3px;border-radius:50%;background:var(--ink)}
 .swatch.alert{position:static;margin:0;width:8px;height:8px}
 .alerts{color:var(--bad);font-weight:700;margin-left:6px}
@@ -91,9 +91,9 @@ dl.breakdown dt{color:var(--muted)}dl.breakdown dd{margin:0;font-family:ui-monos
 <div class="card">
 <div class="detail-head"><button class="button" type="button" id="back-button">&#8592; Sessions</button><h2 id="detail-title" style="margin:0"></h2><span id="detail-chr" class="hint"></span><span id="detail-expiry" class="expiry"></span></div>
 <p id="detail-lineage" class="lineage hint" hidden></p>
-<p class="legend"><span><span class="swatch hit"></span>cache hit</span><span><span class="swatch miss"></span>cache miss</span><span><span class="swatch neutral"></span>Session start</span><span><span class="swatch alert"></span>Meridian cache_miss alert</span></p>
+<p class="legend"><span><span class="swatch hit"></span>cache hit</span><span><span class="swatch miss"></span>cache miss</span><span><span class="swatch neutral"></span>Session start</span><span><span class="swatch failed"></span>failed (not counted for cache)</span><span><span class="swatch alert"></span>Meridian cache_miss alert</span></p>
 <div id="chart" class="chart" role="list" aria-label="Requests in order; bar height is context tokens"></div>
-<p class="hint">One bar per completed request, in order. Height = context tokens (input + cache read + cache write). A sudden drop in height is compaction; red is a Cache Miss.</p>
+<p class="hint">One bar per completed request, in order. Height = context tokens (input + cache read + cache write). A sudden drop in height is compaction; red is a Cache Miss. Amber failed in Meridian (a 429, say) and is skipped for the cache.</p>
 </div>
 <div class="card"><h2>Request detail</h2><p id="bar-hint" class="hint">Click a bar to inspect its token breakdown.</p><dl id="bar-detail" class="breakdown"></dl></div>
 </section>

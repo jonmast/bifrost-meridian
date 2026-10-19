@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -289,6 +290,52 @@ func TestMeridianRouteHopsKeepTheAnsweringHop(t *testing.T) {
 	got := h.detail(t, "ses_a").Requests[0].Meridian
 	if got == nil || *got.ProfileID != "pro" || *got.Status != 200 {
 		t.Errorf("r1 meridian = %+v, want the answering hop on pro", got)
+	}
+}
+
+func TestRequestsMeridianFailedDontCountForTheCache(t *testing.T) {
+	gw := &fakeGateway{}
+	// The Gateway logs a passthrough stream Meridian answered with a 429 as a
+	// success with no tokens; it's shown, but must not read as a Cache Miss.
+	gw.put(
+		gatewayLog{ID: "r1", At: t0.Add(-30 * time.Minute), Model: "m", Session: "ses_a",
+			LatencyMS: 3000, Prompt: 10000, Write1h: 10000},
+		gatewayLog{ID: "r2", At: t0.Add(-20 * time.Minute), Model: "m", Session: "ses_a", LatencyMS: 3000},
+		gatewayLog{ID: "r3", At: t0.Add(-10 * time.Minute), Model: "m", Session: "ses_a",
+			LatencyMS: 3000, Prompt: 12000, Read: 10000, Write1h: 2000},
+	)
+	m := &fakeMeridian{}
+	m.record(
+		metric("r1", t0.Add(-30*time.Minute+3*time.Second), nil),
+		metric("r2", t0.Add(-20*time.Minute+3*time.Second), map[string]any{"status": 429, "error": "rate_limit_error"}),
+		metric("r3", t0.Add(-10*time.Minute+3*time.Second), nil),
+	)
+	h := startMeridianHub(t, gw, m)
+
+	if got := requestCounts(h.sessions(t)); got["ses_a"] != 2 {
+		t.Errorf("request counts = %v, want ses_a with r1 and r3", got)
+	}
+	var got []string
+	for _, r := range h.detail(t, "ses_a").Requests {
+		got = append(got, r.RequestID+":"+r.Classification)
+	}
+	if want := []string{"r1:neutral", "r2:failed", "r3:hit"}; !slices.Equal(got, want) {
+		t.Errorf("classifications = %v, want %v", got, want)
+	}
+
+	// A failed newest request leaves the cache as the last counted one left it.
+	gw.put(gatewayLog{ID: "r4", At: t0.Add(-5 * time.Minute), Model: "m", Session: "ses_a", LatencyMS: 3000})
+	m.record(metric("r4", t0.Add(-5*time.Minute+3*time.Second), map[string]any{"status": 429, "error": "rate_limit_error"}))
+	h.advanceAll(t)
+	var c struct {
+		LastRequest struct {
+			Classification   string `json:"classification"`
+			CacheWriteTokens int64  `json:"cache_write_tokens"`
+		} `json:"last_request"`
+	}
+	getJSON(t, h.api.URL+"/v1/cache/ses_a", http.StatusOK, &c)
+	if c.LastRequest.Classification != "hit" || c.LastRequest.CacheWriteTokens != 2000 {
+		t.Errorf("last_request = %+v, want r3's hit", c.LastRequest)
 	}
 }
 

@@ -74,6 +74,23 @@ func TestUsageSummaryTotalsCompletedGatewayRequestsSinceSince(t *testing.T) {
 	}
 }
 
+func TestUsageSummaryCountsWhatMeridianFailedAsAFailure(t *testing.T) {
+	since := t0.Add(-time.Hour)
+	gw := &fakeGateway{}
+	gw.put(
+		gatewayLog{ID: "r1", At: t0.Add(-30 * time.Minute), Model: "m", Session: "ses_a", Prompt: 100},
+		// The Gateway logged it a success; Meridian answered 429.
+		gatewayLog{ID: "r2", At: t0.Add(-20 * time.Minute), Model: "m", Session: "ses_a"},
+	)
+	m := &fakeMeridian{}
+	m.record(metric("r2", t0.Add(-20*time.Minute+time.Second), map[string]any{"status": 429, "error": "rate_limit_error"}))
+	h := startMeridianHub(t, gw, m)
+
+	if got := h.usage(t, since).Totals; got.Calls != 2 || got.Failures != 1 {
+		t.Errorf("calls, failures = %d, %d; want 2, 1", got.Calls, got.Failures)
+	}
+}
+
 func TestUsageSummaryLast30mIgnoresSince(t *testing.T) {
 	gw := &fakeGateway{}
 	gw.put(

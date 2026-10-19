@@ -3,6 +3,7 @@ package quota
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -15,6 +16,7 @@ const (
 	classificationHit     = "hit"
 	classificationMiss    = "miss"
 	classificationNeutral = "neutral"
+	classificationFailed  = "failed" // Meridian failed it: no tokens, no bearing on the cache
 )
 
 // Miss Causes, inferred in this order for a Cache Miss: switching model or
@@ -105,6 +107,12 @@ func (r sessionRow) ttl() time.Duration {
 		return 5 * time.Minute
 	}
 	return 0
+}
+
+// failed says whether Meridian failed the row, which the Gateway logs as a
+// success with no tokens when it was a passthrough stream (a 429, say).
+func (r sessionRow) failed() bool {
+	return r.Meridian != nil && r.Meridian.Status != nil && *r.Meridian.Status >= 400
 }
 
 // end is when the row's response finished, which is when its cache entry was
@@ -301,6 +309,7 @@ func (s *Service) handleSessionCache(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "database unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	rows = slices.DeleteFunc(rows, sessionRow.failed)
 	if len(rows) == 0 {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no requests recorded for session " + id})
 		return
@@ -320,19 +329,22 @@ func (s *Service) handleSessionCache(w http.ResponseWriter, r *http.Request) {
 }
 
 // describeSession classifies a Session's rows, oldest first and non-empty,
-// leaving its identity and lineage to the caller.
+// leaving its identity and lineage to the caller. Failed rows are listed but
+// skipped: each other row is classified against the last one that wasn't.
 func describeSession(rows []sessionRow, now time.Time) sessionDetailResponse {
 	resp := sessionDetailResponse{Requests: make([]requestDetail, len(rows))}
 	var read, context int64
-	var lastWrite *sessionRow
+	var prev, lastWrite *sessionRow
 	for i, row := range rows {
 		classification, missCause := classificationNeutral, ""
-		if i > 0 {
-			prev := rows[i-1]
+		switch {
+		case row.failed():
+			classification = classificationFailed
+		case prev != nil:
 			classification = classificationHit
 			if row.Read < prev.Read+prev.Write {
 				classification = classificationMiss
-				missCause = deriveMissCause(row, prev, lastWrite)
+				missCause = deriveMissCause(row, *prev, lastWrite)
 			}
 		}
 		resp.Requests[i] = requestDetail{
@@ -352,6 +364,10 @@ func describeSession(rows []sessionRow, now time.Time) sessionDetailResponse {
 			Meridian:           row.Meridian,
 			CacheMissAlert:     row.CacheMissAlert,
 		}
+		if row.failed() {
+			continue
+		}
+		prev = &rows[i]
 		read += row.Read
 		context += row.Prompt
 		if row.ttl() > 0 {
@@ -359,12 +375,22 @@ func describeSession(rows []sessionRow, now time.Time) sessionDetailResponse {
 		}
 	}
 	resp.CacheHitRate = cacheHitRate(read, context)
-	resp.CacheExpiry = deriveCacheExpiry(rows[len(rows)-1], lastWrite, now)
+	resp.CacheExpiry = cacheExpiry{TTLSource: ttlSourceNone}
+	if prev != nil {
+		resp.CacheExpiry = deriveCacheExpiry(*prev, lastWrite, now)
+	}
 	return resp
 }
 
 // Sessions are built from completed requests only: one still in progress
 // has no token counts yet, and a failed one says nothing about the cache.
+// The Gateway logs a passthrough stream Meridian failed (a 429, say) as a
+// success with no tokens, so Meridian's status has the last word.
+const (
+	completed  = `status = 'success' AND coalesce(meridian_status, 200) < 400`
+	completedR = `r.status = 'success' AND coalesce(r.meridian_status, 200) < 400`
+)
+
 const sessionRowColumns = `at, request_id, model, coalesce(latency_ms, 0),
 	coalesce(prompt_tokens, 0), coalesce(output_tokens, 0),
 	coalesce(cache_read_tokens, 0), coalesce(cache_write_tokens, 0),
@@ -410,7 +436,8 @@ func scanDetailRow(row pgx.CollectableRow) (sessionRow, error) {
 
 // sessionRows returns a Session's completed requests in order, each with
 // what Meridian reported about it, and the Session's parent as its newest
-// request names it.
+// request names it. It keeps the ones Meridian failed, for the chart; see
+// sessionRow.failed.
 func (s *store) sessionRows(ctx context.Context, id string) ([]sessionRow, string, error) {
 	rows, err := s.pool.Query(ctx, `SELECT `+sessionRowColumns+`, `+meridianColumns+`
 		FROM requests WHERE session_id = $1 AND status = 'success'
@@ -435,7 +462,7 @@ func (s *store) sessionRows(ctx context.Context, id string) ([]sessionRow, strin
 // childSessions returns the Sessions spawned from id, in the order they started.
 func (s *store) childSessions(ctx context.Context, id string) ([]string, error) {
 	rows, err := s.pool.Query(ctx, `SELECT session_id FROM requests
-		WHERE parent_session_id = $1 AND session_id IS NOT NULL AND status = 'success'
+		WHERE parent_session_id = $1 AND session_id IS NOT NULL AND `+completed+`
 		GROUP BY session_id ORDER BY min(at), session_id`, id)
 	if err != nil {
 		return nil, err
@@ -453,7 +480,7 @@ func (s *store) sessions(ctx context.Context, limit int, now time.Time) ([]sessi
 		WITH summary AS (
 			SELECT session_id, count(*) AS requests, count(cache_miss_alert) AS alerts, max(at) AS last_seen,
 				coalesce(sum(cache_read_tokens), 0) AS read, coalesce(sum(prompt_tokens), 0) AS context
-			FROM requests WHERE session_id IS NOT NULL AND status = 'success'
+			FROM requests WHERE session_id IS NOT NULL AND `+completed+`
 			GROUP BY session_id
 			ORDER BY last_seen DESC, session_id
 			LIMIT $1
@@ -464,14 +491,14 @@ func (s *store) sessions(ctx context.Context, limit int, now time.Time) ([]sessi
 		CROSS JOIN LATERAL (
 			SELECT coalesce(parent_session_id, ''), `+sessionRowColumns+`
 			FROM requests r
-			WHERE r.session_id = summary.session_id AND r.status = 'success'
+			WHERE r.session_id = summary.session_id AND `+completedR+`
 			ORDER BY at DESC, request_id DESC LIMIT 1
 		) newest
 		LEFT JOIN LATERAL (
 			SELECT coalesce(r.cache_write_5m_tokens, 0) AS cache_write_5m_tokens,
 				coalesce(r.cache_write_1h_tokens, 0) AS cache_write_1h_tokens
 			FROM requests r
-			WHERE r.session_id = summary.session_id AND r.status = 'success'
+			WHERE r.session_id = summary.session_id AND `+completedR+`
 				AND (r.cache_write_5m_tokens > 0 OR r.cache_write_1h_tokens > 0)
 			ORDER BY at DESC, request_id DESC LIMIT 1
 		) last_write ON true

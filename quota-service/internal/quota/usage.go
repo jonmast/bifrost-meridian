@@ -93,11 +93,12 @@ func (s *Service) handleUsageSummary(w http.ResponseWriter, r *http.Request) {
 }
 
 // usageTotals sums the completed Gateway requests that started at or after
-// since. A request still in progress has no token counts yet.
+// since. A request still in progress has no token counts yet. One Meridian
+// failed is a failure even if the Gateway logged it as a success.
 func (s *store) usageTotals(ctx context.Context, since time.Time) (usageTotals, error) {
 	var t usageTotals
 	err := s.pool.QueryRow(ctx, `
-		SELECT count(*), count(*) FILTER (WHERE status = 'error'),
+		SELECT count(*), count(*) FILTER (WHERE status = 'error' OR meridian_status >= 400),
 			coalesce(sum(prompt_tokens), 0), coalesce(sum(cache_read_tokens), 0),
 			coalesce(sum(cache_write_tokens), 0), coalesce(sum(output_tokens), 0)
 		FROM requests WHERE at >= $1 AND status IN ('success', 'error')`, since).
