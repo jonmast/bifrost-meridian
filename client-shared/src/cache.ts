@@ -101,39 +101,54 @@ export async function getSessionCache(input: {
  * Sextant only, since the client can't tell 5m from 1h writes, and so does the
  * Miss Cause; a miss Sextant hasn't copied yet shows without one. A Session
  * whose newest request used no cache (not a Claude Session) has no known TTL.
+ *
+ * `detail` trims the text for narrow terminals: `compact` drops the `cache`
+ * label and the miss's token count (keeping its cause, or the count without
+ * one); `minimal` shows only the elapsed time's largest unit and a bare
+ * `miss`, leaving the state to the color.
  */
 export function cacheView(input: {
   cache?: SessionCache | null
   step?: LocalStep
   now: number
+  detail?: CacheDetail
 }): { state: CacheState; text: string; miss?: string } {
   const { cache, step } = input
+  const detail = input.detail ?? "full"
+  const label = detail === "full" ? "cache " : ""
   const last = cache?.last_request
   const sextantEnd = last ? Date.parse(last.ended_at) : undefined
   const ends = [sextantEnd, step?.endMs].filter((end): end is number => end !== undefined && Number.isFinite(end))
-  if (ends.length === 0) return { state: "none", text: "cache —" }
+  if (ends.length === 0) return { state: "none", text: detail === "minimal" ? "—" : "cache —" }
   const end = Math.max(...ends)
 
   // Sextant's newest request is newer than the client's step, or is that step.
   const sextantHasNewest = sextantEnd !== undefined && (!step || sextantEnd >= step.endMs - SAME_REQUEST_MS)
   let miss: string | undefined
   if (last && sextantHasNewest) {
-    if (last.classification === "miss") miss = missLabel(last.miss_cause, last.cache_write_tokens)
+    if (last.classification === "miss") miss = missLabel(last.miss_cause, last.cache_write_tokens, detail)
   } else if (step?.missed) {
-    miss = missLabel(undefined, step.written)
+    miss = missLabel(undefined, step.written, detail)
   }
 
   const elapsed = Math.max(0, input.now - end)
+  const since = detail === "minimal" ? formatDurationShort(elapsed) : formatDuration(elapsed)
   const expiry = cache?.cache_expiry
   const known = expiry && (expiry.ttl_source === "write" || expiry.ttl_source === "inherited") && expiry.ttl_seconds > 0
-  if (!known) return { state: "unknown", text: `cache ${formatDuration(elapsed)} / ?`, miss }
+  if (!known) return { state: "unknown", text: detail === "minimal" ? since : `${label}${since} / ?`, miss }
   const ttl = expiry.ttl_seconds * 1000
   const state = elapsed >= ttl ? "cold" : elapsed >= ttl * (1 - COOLING_FRACTION) ? "cooling" : "warm"
-  return { state, text: `cache ${formatDuration(elapsed)} / ${formatTTL(expiry.ttl_seconds)}`, miss }
+  return { state, text: detail === "minimal" ? since : `${label}${since} / ${formatTTL(expiry.ttl_seconds)}`, miss }
 }
 
-function missLabel(cause: MissCause | undefined, written: number): string {
-  return ["miss", cause && MISS_CAUSES[cause], formatTokens(written)].filter(Boolean).join(" ")
+/** How much of the cache view fits: see `cacheView`. */
+export type CacheDetail = "full" | "compact" | "minimal"
+
+function missLabel(cause: MissCause | undefined, written: number, detail: CacheDetail): string {
+  if (detail === "minimal") return "miss"
+  const why = cause && MISS_CAUSES[cause]
+  if (detail === "compact") return `miss ${why ?? formatTokens(written)}`
+  return ["miss", why, formatTokens(written)].filter(Boolean).join(" ")
 }
 
 /** `900`, `4.2k`, `84k`, `1.3M`. */
@@ -157,6 +172,14 @@ function formatDuration(ms: number): string {
   if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`
   if (m > 0) return `${m}m ${String(s).padStart(2, "0")}s`
   return `${s}s`
+}
+
+/** The largest unit only: `1h`, `12m`, `9s`. */
+function formatDurationShort(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000))
+  if (total >= 3600) return `${Math.floor(total / 3600)}h`
+  if (total >= 60) return `${Math.floor(total / 60)}m`
+  return `${total}s`
 }
 
 function formatTTL(seconds: number): string {

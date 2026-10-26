@@ -14,6 +14,9 @@ export type QuotaWindow = {
   confidence: string | null
   /** The utilization projected at reset that `verdict` is based on. */
   projected_used_percent?: number | null
+  /** How far through the window `fetched_at` is, 0–1. */
+  elapsed_fraction?: number | null
+  window_seconds?: number | null
   /** Not served yet; arrives with the CPA seed import (#37). */
   seeded?: boolean
 }
@@ -58,6 +61,26 @@ export async function refreshQuota(input: { quotaURL: string; timeoutMs: number 
   } catch (error) {
     return { body: await getQuota(input), fresh: false, refreshError: errorMessage(error) }
   }
+}
+
+/** `GET /v1/usage/summary`: the Gateway's traffic since the start of today. */
+export type UsageSummary = {
+  since: string
+  totals: {
+    calls: number
+    failures: number
+    total_tokens: number
+    input_tokens: number
+    cache_read_tokens: number
+    cache_write_tokens: number
+    output_tokens: number
+  }
+  last_30m: { rpm: number; tpm: number }
+  top_models: Array<{ model: string; calls: number; tokens: number }>
+}
+
+export async function getUsageSummary(input: { quotaURL: string; timeoutMs: number }): Promise<UsageSummary> {
+  return (await call(`${input.quotaURL}/v1/usage/summary`, "GET", input.timeoutMs)) as UsageSummary
 }
 
 async function call(url: string, method: string, timeoutMs: number): Promise<unknown> {

@@ -134,6 +134,28 @@ describe("cacheView's miss indicator", () => {
   })
 })
 
+describe("cacheView's detail levels", () => {
+  const missed = (cause?: MissCause): SessionCache => {
+    const cache = sessionCache({ seconds: 3600, source: "write" })
+    return { ...cache, last_request: { ...cache.last_request, classification: "miss", miss_cause: cause, cache_write_tokens: 84_000 } }
+  }
+  const now = ENDED + 12 * min + 4000
+
+  test("compact drops the label and the miss's tokens, unless it has no cause", () => {
+    expect(cacheView({ cache: missed("expired"), now, detail: "compact" })).toEqual({ state: "warm", text: "12m 04s / 1h", miss: "miss Expired" })
+    expect(cacheView({ cache: missed(undefined), now, detail: "compact" }).miss).toBe("miss 84k")
+    expect(cacheView({ step: { endMs: ENDED, written: 0 }, now, detail: "compact" }).text).toBe("12m 04s / ?")
+    expect(cacheView({ now, detail: "compact" }).text).toBe("cache —")
+  })
+
+  test("minimal keeps the elapsed time's largest unit and a bare miss", () => {
+    expect(cacheView({ cache: missed("expired"), now, detail: "minimal" })).toEqual({ state: "warm", text: "12m", miss: "miss" })
+    expect(cacheView({ cache: hour, now: ENDED + 67 * min, detail: "minimal" })).toEqual({ state: "cold", text: "1h" })
+    expect(cacheView({ step: { endMs: ENDED, written: 0 }, now: ENDED + 9000, detail: "minimal" }).text).toBe("9s")
+    expect(cacheView({ now, detail: "minimal" }).text).toBe("—")
+  })
+})
+
 describe("getSessionCache", () => {
   test("reads /v1/cache/{id}, null for a Session Sextant doesn't know", async () => {
     const calls: string[] = []

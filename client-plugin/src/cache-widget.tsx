@@ -1,8 +1,10 @@
 import type { Plugin } from "@opencode/plugin/tui"
-import { TextAttributes } from "@opentui/core"
+import { TextAttributes, type MouseEvent } from "@opentui/core"
+import { useTerminalDimensions } from "@opentui/solid"
 import { createEffect, createSignal, on, Show } from "solid-js"
 import {
   cacheView,
+  type CacheDetail,
   getSessionCache,
   newestStep,
   stepMissed,
@@ -14,6 +16,9 @@ import {
 
 /** Sextant copies the Gateway's logs every 30s; refetch once it has the step. */
 const SEXTANT_LAG_MS = 35_000
+/** Terminal widths, in columns, from which the footer has room for each detail level. */
+const FULL_MIN_WIDTH = 120
+const COMPACT_MIN_WIDTH = 90
 
 type Context = Pick<Plugin.Context, "data" | "theme" | "ui">
 
@@ -23,11 +28,12 @@ type Context = Pick<Plugin.Context, "data" | "theme" | "ui">
  * Expiry, and the last request's Cache Miss if it missed. Steps come from
  * OpenCode at once, or from its messages for a Session shown before any step
  * ended here; the TTL and Miss Cause from Sextant's `/v1/cache/{id}`, fetched
- * when a Session is shown and after each step.
+ * when a Session is shown and after each step. It trims to the terminal's
+ * width, and a click runs `onClick` (the Quota dialog).
  */
 export function registerCacheWidget(
   ctx: Context,
-  options: { quotaURL: string; timeoutMs: number; sextantLagMs?: number },
+  options: { quotaURL: string; timeoutMs: number; sextantLagMs?: number; onClick?: () => void },
 ): () => void {
   const [now, setNow] = createSignal(Date.now())
   const [steps, setSteps] = createSignal<Record<string, LocalStep>>({})
@@ -99,9 +105,20 @@ export function registerCacheWidget(
         },
       ),
     )
-    const view = () => cacheView({ cache: caches()[props.sessionID], step: steps()[props.sessionID], now: now() })
+    const dimensions = useTerminalDimensions()
+    const detail = (): CacheDetail =>
+      dimensions().width >= FULL_MIN_WIDTH ? "full" : dimensions().width >= COMPACT_MIN_WIDTH ? "compact" : "minimal"
+    const view = () =>
+      cacheView({ cache: caches()[props.sessionID], step: steps()[props.sessionID], now: now(), detail: detail() })
     return (
-      <box flexDirection="row">
+      <box
+        flexDirection="row"
+        onMouseUp={(event: MouseEvent) => {
+          if (event.button !== 0 || !options.onClick) return
+          event.stopPropagation()
+          options.onClick()
+        }}
+      >
         <text fg={style(view().state).fg} attributes={style(view().state).attributes}>
           {view().text}
         </text>

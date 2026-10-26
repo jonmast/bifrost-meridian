@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
+import { RGBA } from "@opentui/core"
+import { testRender } from "@opentui/solid"
 import serverPlugin, { CLAUDE_PROVIDER_ID } from "./index.js"
 import { eventually, quotaBody as body, stubQuota } from "@jonmast/bifrost-client-shared/testing"
 import clientPluginTui, { QUOTA_COMMAND_ID } from "./tui.js"
@@ -9,14 +11,25 @@ type Toast = { title?: string; message: string; variant?: string }
 
 function fakeTui(options: Record<string, unknown>) {
   const toasts: Toast[] = []
-  const alerts: Array<{ title: string; message: string }> = []
+  const dialogs: Array<() => unknown> = []
   const commands: any[] = []
   // The host's Keymap context only exists inside a mounted render; `setup`
   // runs outside it. Mirror that so calling `keymap.layer` from setup throws
   // the same "Keymap.Provider is missing" the real host does.
   let inSlotRender = false
+  const color = (hex: string) => RGBA.fromHex(hex)
+  const tone = (hex: string) => ({ base: color(hex), muted: color(hex) })
   const ctx = {
     options,
+    theme: {
+      text: {
+        base: color("#ffffff"),
+        muted: color("#888888"),
+        action: { primary: { base: color("#00aaff") } },
+        feedback: { success: tone("#00ff00"), warning: tone("#ffaa00"), error: tone("#ff0000") },
+      },
+      border: { base: color("#444444") },
+    },
     data: { on: () => () => {} },
     keymap: {
       layer: (fn: () => { commands?: readonly any[] }) => {
@@ -26,7 +39,7 @@ function fakeTui(options: Record<string, unknown>) {
     },
     ui: {
       toast: { show: (t: Toast) => void toasts.push(t) },
-      dialog: { alert: async (a: { title: string; message: string }) => void alerts.push(a) },
+      dialog: { show: (render: () => unknown) => void dialogs.push(render), set: () => {} },
       // The host runs slot renders under the Keymap provider; the fake invokes
       // the `app` render immediately so `keymap.layer` runs as it does at
       // runtime. Other slots render JSX, which needs the host's renderer.
@@ -45,13 +58,44 @@ function fakeTui(options: Record<string, unknown>) {
   return {
     ctx,
     toasts,
-    alerts,
+    dialogs,
+    /** The last dialog, rendered as text. */
+    shown: async () => {
+      const render = dialogs.at(-1)
+      if (!render) throw new Error("no dialog shown")
+      const view = await testRender(render as any, { width: 120, height: 40 })
+      cleanups.push(view.dispose)
+      await view.renderOnce()
+      return view.captureCharFrame()
+    },
     run: async () => {
       const command = commands.find((c) => c.id === QUOTA_COMMAND_ID)
       if (!command) throw new Error("Quota command not registered")
       await command.run()
     },
   }
+}
+
+/**
+ * `body()` with its 5h window 30% through, resetting in 2h 30m and running out
+ * in 1h 30m on the real clock the dialog reads.
+ */
+function liveBody(verdicts?: Parameters<typeof body>[0]) {
+  const b = body(verdicts)
+  const fiveHour = b.upstreams.claude!.windows["5h"]!
+  const at = (minutes: number) => new Date(Date.now() + minutes * 60_000 + 20_000).toISOString()
+  fiveHour.resets_at = at(150)
+  fiveHour.projected_exhaustion = at(90)
+  fiveHour.window_seconds = 5 * 3600
+  fiveHour.elapsed_fraction = 0.3
+  fiveHour.projected_used_percent = 112
+  return b
+}
+
+function stub() {
+  const quota = stubQuota()
+  quota.state.body = liveBody()
+  return quota
 }
 
 const cleanups: Array<() => unknown> = []
@@ -66,7 +110,7 @@ async function startTui(tui: ReturnType<typeof fakeTui>) {
 
 describe("Quota command", () => {
   test("registers /quota and shows the refreshed reading", async () => {
-    const quota = stubQuota()
+    const quota = stub()
     cleanups.push(quota.stop)
     const tui = fakeTui({ quotaURL: quota.url, quotaPollMs: 0 })
     await startTui(tui)
@@ -74,17 +118,19 @@ describe("Quota command", () => {
     await tui.run()
 
     expect(quota.calls).toEqual(["POST /v1/quota/refresh"])
-    expect(tui.alerts).toHaveLength(1)
-    const shown = tui.alerts[0]!.message
+    expect(tui.dialogs).toHaveLength(1)
+    const shown = await tui.shown()
     expect(shown).toContain("claude")
-    expect(shown).toContain("5h: 42.5%")
+    expect(shown).toMatch(/5h +█{6}▓{3}░{11} +43% +● on track +resets in 2h 30m/)
+    expect(shown).toContain("deficit 13% · runs out in 1h 30m · →112% at reset")
     expect(shown).toContain("opencode-go")
-    expect(shown).toContain("weekly: 10%")
+    expect(shown).toMatch(/weekly +█{2}░{18} +10%/)
     expect(shown).not.toContain("Not fresh")
+    expect(shown).not.toContain("today")
   })
 
   test("shows stale, last error and not-fresh states", async () => {
-    const quota = stubQuota()
+    const quota = stub()
     quota.state.fresh = false
     cleanups.push(quota.stop)
     const tui = fakeTui({ quotaURL: quota.url, quotaPollMs: 0 })
@@ -92,15 +138,14 @@ describe("Quota command", () => {
 
     await tui.run()
 
-    const shown = tui.alerts[0]!.message
+    const shown = await tui.shown()
     expect(shown).toContain("Not fresh")
     expect(shown).toContain("last error: opencode.ai: HTTP 502")
-    expect(shown).toMatch(/weekly: .*\[stale\]$/m)
-    expect(shown).toMatch(/5h: .*on_track \(high confidence\)/)
+    expect(shown).toMatch(/weekly .*\[stale\]/)
   })
 
   test("still shows the latest data when the refresh fails", async () => {
-    const quota = stubQuota()
+    const quota = stub()
     quota.state.refreshStatus = 500
     cleanups.push(quota.stop)
     const tui = fakeTui({ quotaURL: quota.url, quotaPollMs: 0 })
@@ -109,12 +154,13 @@ describe("Quota command", () => {
     await tui.run()
 
     expect(quota.calls).toEqual(["POST /v1/quota/refresh", "GET /v1/quota"])
-    expect(tui.alerts[0]!.message).toContain("Refresh failed (POST /v1/quota/refresh: HTTP 500)")
-    expect(tui.alerts[0]!.message).toContain("5h: 42.5%")
+    const shown = await tui.shown()
+    expect(shown).toContain("Refresh failed (POST /v1/quota/refresh: HTTP 500)")
+    expect(shown).toMatch(/5h .* 43%/)
   })
 
   test("reports a Quota Service that is down as an error, without throwing", async () => {
-    const quota = stubQuota()
+    const quota = stub()
     quota.state.down = true
     cleanups.push(quota.stop)
     const tui = fakeTui({ quotaURL: quota.url, quotaPollMs: 0 })
@@ -122,11 +168,35 @@ describe("Quota command", () => {
 
     await tui.run()
 
-    expect(tui.alerts).toHaveLength(0)
+    expect(tui.dialogs).toHaveLength(0)
     expect(tui.toasts).toHaveLength(1)
     expect(tui.toasts[0]!.variant).toBe("error")
     expect(tui.toasts[0]!.message).toContain("Quota Service unavailable")
   })
+})
+
+test("adds today's traffic when the Quota Service has it", async () => {
+  const quota = stub()
+  cleanups.push(quota.stop)
+  quota.state.usage = {
+    since: new Date().toISOString(),
+    totals: { calls: 14_737, failures: 35, total_tokens: 507_414_315, input_tokens: 500, cache_read_tokens: 480, cache_write_tokens: 0, output_tokens: 0 },
+    last_30m: { rpm: 24.3, tpm: 1_419_612 },
+    top_models: [
+      { model: "", calls: 8602, tokens: 0 },
+      { model: "claude-opus-5-5", calls: 3015, tokens: 292_608_788 },
+      { model: "deepseek-v4.1-flash", calls: 2959, tokens: 146_000_000 },
+    ],
+  }
+  const tui = fakeTui({ quotaURL: quota.url, quotaPollMs: 0 })
+  await startTui(tui)
+
+  await tui.run()
+
+  const shown = await tui.shown()
+  expect(shown).toMatch(/15k calls +35 failed +507M tokens +96% cache read +24 rpm +1\.4M tpm/)
+  expect(shown).toMatch(/claude-opus-5-5 +█{20} 293M · 3k calls/)
+  expect(shown).toMatch(/deepseek-v4\.1-flash +█{10}░{10} 146M/)
 })
 
 describe("verdict-change toast", () => {

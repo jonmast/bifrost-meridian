@@ -64,13 +64,16 @@ function fakeContext(messages: Record<string, Message[]>) {
 async function mount(
   quotaURL: string,
   sessionID?: string,
-  opts: { messages?: Record<string, Message[]>; sextantLagMs?: number } = {},
+  opts: { messages?: Record<string, Message[]>; sextantLagMs?: number; width?: number; onClick?: () => void } = {},
 ) {
   const fake = fakeContext(opts.messages ?? {})
-  cleanups.push(registerCacheWidget(fake.ctx, { quotaURL, timeoutMs: 2000, sextantLagMs: opts.sextantLagMs }))
+  cleanups.push(registerCacheWidget(fake.ctx, { quotaURL, timeoutMs: 2000, sextantLagMs: opts.sextantLagMs, onClick: opts.onClick }))
   const claim = fake.claims.find((c) => c.append === "prompt.footer.status")
   if (!claim) throw new Error("cache widget not in prompt.footer.status")
-  const view = await testRender(() => claim.render({ sessionID, mode: "normal", showDetails: false }), { width: 40, height: 1 })
+  const view = await testRender(() => claim.render({ sessionID, mode: "normal", showDetails: false }), {
+    width: opts.width ?? 120,
+    height: 1,
+  })
   cleanups.push(view.dispose)
   return { ...fake, view }
 }
@@ -125,6 +128,21 @@ test("an agent loop still refetches from Sextant while steps keep coming", async
   await Bun.sleep(150)
   // Once when shown, then at least every 100ms of the 400ms loop.
   expect(sextant.calls.length).toBeGreaterThanOrEqual(4)
+})
+
+test("trims to the terminal's width", async () => {
+  const compact = await mount(stubSextant().url, "ses_miss", { width: 100 })
+  await compact.view.waitForFrame((frame) => /^1[12]m \d\ds \/ 1h · miss Expired\s*$/.test(frame.trim()))
+  const minimal = await mount(stubSextant().url, "ses_miss", { width: 60 })
+  await minimal.view.waitForFrame((frame) => /^1[12]m · miss$/.test(frame.trim()))
+})
+
+test("a click runs onClick", async () => {
+  let clicks = 0
+  const { view } = await mount(stubSextant().url, "ses_warm", { onClick: () => clicks++ })
+  await view.waitForFrame((frame) => frame.includes("cache 1"))
+  await view.mockMouse.click(2, 0)
+  expect(clicks).toBe(1)
 })
 
 test("renders nothing outside a Session", async () => {

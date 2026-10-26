@@ -3,13 +3,14 @@ import { normalizeGatewayURL } from "@jonmast/bifrost-client-shared/catalog"
 import {
   changeSeverity,
   getQuota,
+  getUsageSummary,
   errorMessage,
   refreshQuota,
-  renderQuota,
   verdictTracker,
   type QuotaBody,
 } from "@jonmast/bifrost-client-shared/quota"
 import { registerCacheWidget } from "./cache-widget.js"
+import { showQuotaDialog } from "./quota-dialog.js"
 
 /** Same default as the server half's `quotaURL`; kept here so the TUI bundle doesn't load it. */
 const DEFAULT_QUOTA_URL = "https://quota.homelab.jonmast.com"
@@ -60,13 +61,29 @@ export const clientPluginTui = {
       }
     }
 
-    const show = async () => {
+    // One dialog at a time: a repeated click or `/quota` while one is loading is dropped.
+    let showing: Promise<void> | undefined
+    const show = () => {
+      showing ??= load().finally(() => {
+        showing = undefined
+      })
+      return showing
+    }
+
+    const load = async () => {
       const ticket = verdicts.ticket()
+      const call = { quotaURL: options.quotaURL, timeoutMs: options.quotaTimeoutMs }
+      // Today's traffic is an extra: without it the dialog still shows the reading.
+      const usage = getUsageSummary(call).then(
+        (value) => value,
+        () => undefined,
+      )
       try {
-        const reading = await refreshQuota({ quotaURL: options.quotaURL, timeoutMs: options.quotaTimeoutMs })
+        const reading = await refreshQuota(call)
+        const today = await usage
         if (disposed) return
         observe(ticket, reading.body)
-        await ctx.ui.dialog.alert({ title: "Quota", message: renderQuota(reading) })
+        showQuotaDialog(ctx, { reading, usage: today, now: new Date() })
       } catch (error) {
         if (disposed) return
         ctx.ui.toast.show({
@@ -103,7 +120,11 @@ export const clientPluginTui = {
       },
     })
 
-    const disposeWidget = registerCacheWidget(ctx, { quotaURL: options.quotaURL, timeoutMs: options.quotaTimeoutMs })
+    const disposeWidget = registerCacheWidget(ctx, {
+      quotaURL: options.quotaURL,
+      timeoutMs: options.quotaTimeoutMs,
+      onClick: () => void show(),
+    })
 
     const dispose = () => {
       disposed = true

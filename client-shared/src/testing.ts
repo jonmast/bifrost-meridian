@@ -1,6 +1,6 @@
 /** Test helpers shared by the Client Plugins' suites. Not bundled into either plugin. */
 
-import type { QuotaBody } from "./quota.js"
+import type { QuotaBody, UsageSummary } from "./quota.js"
 
 export const QUOTA_RESETS = "2026-09-27T15:00:00Z"
 export const QUOTA_NOW = new Date("2026-09-27T12:30:00Z")
@@ -54,12 +54,14 @@ export function stubQuota() {
     refreshStatus: 200,
     down: false,
     hang: false,
+    usage: undefined as UsageSummary | undefined,
   }
   const server = Bun.serve({
     port: 0,
     async fetch(req) {
       const path = new URL(req.url).pathname
-      calls.push(`${req.method} ${path}`)
+      // The dialog's usage call runs beside the refresh, in no fixed order; tests watch the quota calls.
+      if (path !== "/v1/usage/summary") calls.push(`${req.method} ${path}`)
       if (state.hang) await new Promise(() => {})
       if (state.down) return new Response("unavailable", { status: 503 })
       if (req.method === "POST" && path === "/v1/quota/refresh") {
@@ -67,6 +69,9 @@ export function stubQuota() {
         return Response.json({ ...state.body, fresh: state.fresh })
       }
       if (req.method === "GET" && path === "/v1/quota") return Response.json(state.body)
+      if (req.method === "GET" && path === "/v1/usage/summary") {
+        return state.usage ? Response.json(state.usage) : new Response("unavailable", { status: 503 })
+      }
       return new Response("not found", { status: 404 })
     },
   })
