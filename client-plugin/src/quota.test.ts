@@ -184,7 +184,7 @@ test("adds today's traffic when the Quota Service has it", async () => {
     last_30m: { rpm: 24.3, tpm: 1_419_612 },
     top_models: [
       { model: "", calls: 8602, tokens: 0 },
-      { model: "claude-opus-5-5", calls: 3015, tokens: 292_608_788 },
+      { model: "claude-opus-5-5", calls: 3015, tokens: 292_608_788, input_tokens: 290_000_000, cache_read_tokens: 275_500_000 },
       { model: "deepseek-v4.1-flash", calls: 2959, tokens: 146_000_000 },
     ],
   }
@@ -195,8 +195,8 @@ test("adds today's traffic when the Quota Service has it", async () => {
 
   const shown = await tui.shown()
   expect(shown).toMatch(/15k calls +35 failed +507M tokens +96% cache read +24 rpm +1\.4M tpm/)
-  expect(shown).toMatch(/claude-opus-5-5 +█{20} 293M · 3k calls/)
-  expect(shown).toMatch(/deepseek-v4\.1-flash +█{10}░{10} 146M/)
+  expect(shown).toMatch(/claude-opus-5-5 +█{20} 293M · 3k calls · 95% cache read/)
+  expect(shown).toMatch(/deepseek-v4\.1-flash +█{10}░{10} 146M · 3k calls *$/m)
 })
 
 describe("verdict-change toast", () => {

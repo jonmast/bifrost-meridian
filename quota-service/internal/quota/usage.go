@@ -31,9 +31,11 @@ type usageRate struct {
 }
 
 type modelUsage struct {
-	Model  string `json:"model"`
-	Calls  int64  `json:"calls"`
-	Tokens int64  `json:"tokens"`
+	Model           string `json:"model"`
+	Calls           int64  `json:"calls"`
+	Tokens          int64  `json:"tokens"`
+	InputTokens     int64  `json:"input_tokens"`
+	CacheReadTokens int64  `json:"cache_read_tokens"`
 }
 
 type usageSummaryResponse struct {
@@ -112,7 +114,8 @@ func (s *store) usageTotals(ctx context.Context, since time.Time) (usageTotals, 
 func (s *store) topModels(ctx context.Context, since time.Time) ([]modelUsage, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT coalesce(model, ''), count(*) AS calls,
-			coalesce(sum(prompt_tokens), 0) + coalesce(sum(output_tokens), 0) AS tokens
+			coalesce(sum(prompt_tokens), 0) + coalesce(sum(output_tokens), 0) AS tokens,
+			coalesce(sum(prompt_tokens), 0), coalesce(sum(cache_read_tokens), 0)
 		FROM requests WHERE at >= $1 AND status IN ('success', 'error')
 		GROUP BY model ORDER BY calls DESC, tokens DESC, model LIMIT $2`, since, topModelCount)
 	if err != nil {

@@ -76,7 +76,8 @@ export type UsageSummary = {
     output_tokens: number
   }
   last_30m: { rpm: number; tpm: number }
-  top_models: Array<{ model: string; calls: number; tokens: number }>
+  /** `input_tokens` and `cache_read_tokens` are unset from a Quota Service that predates them. */
+  top_models: Array<{ model: string; calls: number; tokens: number; input_tokens?: number; cache_read_tokens?: number }>
 }
 
 export async function getUsageSummary(input: { quotaURL: string; timeoutMs: number }): Promise<UsageSummary> {

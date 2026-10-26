@@ -168,6 +168,7 @@ function Today(props: { theme: Theme; usage: UsageSummary }) {
       <For each={models}>
         {(m) => {
           const filled = Math.max(1, Math.round((m.tokens / top) * MODEL_BAR_WIDTH))
+          const hit = m.input_tokens && m.cache_read_tokens !== undefined ? m.cache_read_tokens / m.input_tokens : undefined
           return (
             <box flexDirection="row">
               <text fg={t.text.base}>{`  ${m.model.padEnd(nameWidth)}  `}</text>
@@ -176,6 +177,9 @@ function Today(props: { theme: Theme; usage: UsageSummary }) {
                 <text fg={t.border.base}>{"░".repeat(MODEL_BAR_WIDTH - filled)}</text>
               </Show>
               <text fg={t.text.muted}>{` ${formatCount(m.tokens)} · ${formatCount(m.calls)} calls`}</text>
+              <Show when={hit !== undefined}>
+                <text fg={t.text.feedback.success.base}>{` · ${Math.round((hit ?? 0) * 100)}% cache read`}</text>
+              </Show>
             </box>
           )
         }}

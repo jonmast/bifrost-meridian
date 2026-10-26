@@ -28,9 +28,11 @@ type usageSummary struct {
 		TPM float64 `json:"tpm"`
 	} `json:"last_30m"`
 	TopModels []struct {
-		Model  string `json:"model"`
-		Calls  int64  `json:"calls"`
-		Tokens int64  `json:"tokens"`
+		Model           string `json:"model"`
+		Calls           int64  `json:"calls"`
+		Tokens          int64  `json:"tokens"`
+		InputTokens     int64  `json:"input_tokens"`
+		CacheReadTokens int64  `json:"cache_read_tokens"`
 	} `json:"top_models"`
 	Sources map[string]struct {
 		LastError *string `json:"last_error"`
@@ -118,7 +120,7 @@ func TestUsageSummaryTopModelsByCallsThenTokens(t *testing.T) {
 	since := t0.Add(-time.Hour)
 	gw := &fakeGateway{}
 	call := func(id, model string, tokens int64, status string) gatewayLog {
-		return gatewayLog{ID: id, At: t0.Add(-10 * time.Minute), Model: model, Prompt: tokens, Status: status}
+		return gatewayLog{ID: id, At: t0.Add(-10 * time.Minute), Model: model, Prompt: tokens, Read: tokens * 4 / 5, Status: status}
 	}
 	gw.put(
 		call("a1", "opus", 10, ""), call("a2", "opus", 10, ""), call("a3", "opus", 10, "error"),
@@ -133,14 +135,14 @@ func TestUsageSummaryTopModelsByCallsThenTokens(t *testing.T) {
 	h := startHub(t, gw)
 
 	type top struct {
-		Model         string
-		Calls, Tokens int64
+		Model                       string
+		Calls, Tokens, Input, Reads int64
 	}
 	var got []top
 	for _, m := range h.usage(t, since).TopModels {
-		got = append(got, top{m.Model, m.Calls, m.Tokens})
+		got = append(got, top{m.Model, m.Calls, m.Tokens, m.InputTokens, m.CacheReadTokens})
 	}
-	want := []top{{"opus", 3, 30}, {"fable", 2, 1000}, {"sonnet", 2, 200}}
+	want := []top{{"opus", 3, 30, 30, 24}, {"fable", 2, 1000, 1000, 800}, {"sonnet", 2, 200, 200, 160}}
 	if !slices.Equal(got, want) {
 		t.Errorf("top_models = %v, want %v", got, want)
 	}
