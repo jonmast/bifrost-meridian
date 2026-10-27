@@ -23,6 +23,10 @@ bifrost:
         network_config:
           base_url: {{ upstream "opencode-go" }}
           allow_private_network: true
+      opencode-jev:
+        network_config:
+          base_url: {{ upstream "opencode-jev" }}
+          allow_private_network: true
       anthropic:
         network_config:
           base_url: {{ upstream "meridian" }}
