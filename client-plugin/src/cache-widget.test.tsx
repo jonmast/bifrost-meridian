@@ -78,32 +78,50 @@ async function mount(
   return { ...fake, view }
 }
 
+type View = Awaited<ReturnType<typeof mount>>["view"]
+
+/**
+ * waitForFrame gives up after a fixed number of render passes, which a slow
+ * runner can spend before the stub Sextant answers; retry until a deadline.
+ */
+async function waitFor(view: View, predicate: (frame: string) => boolean, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    try {
+      return await view.waitForFrame(predicate)
+    } catch (err) {
+      if (Date.now() > deadline) throw err
+      await Bun.sleep(10)
+    }
+  }
+}
+
 test("shows the viewed Session's time since its last request over Sextant's TTL", async () => {
   const { view, step } = await mount(stubSextant().url, "ses_warm")
-  await view.waitForFrame((frame) => /cache 1[12]m \d\ds \/ 1h/.test(frame))
+  await waitFor(view, (frame) => /cache 1[12]m \d\ds \/ 1h/.test(frame))
 
   // A step that just ended restarts the count without waiting for Sextant.
   step("ses_warm")
-  await view.waitForFrame((frame) => /cache [01]s \/ 1h/.test(frame))
+  await waitFor(view, (frame) => /cache [01]s \/ 1h/.test(frame))
 })
 
 test("a Session Sextant doesn't know counts from its last step over an unknown period", async () => {
   const { view, step } = await mount(stubSextant().url, "ses_new")
-  await view.waitForFrame((frame) => frame.includes("cache —"))
+  await waitFor(view, (frame) => frame.includes("cache —"))
   step("ses_new")
-  await view.waitForFrame((frame) => /cache [01]s \/ \?/.test(frame))
+  await waitFor(view, (frame) => /cache [01]s \/ \?/.test(frame))
 })
 
 test("shows Sextant's Miss Cause, then a newer local miss without one, cleared by a hit", async () => {
   const { view, step } = await mount(stubSextant().url, "ses_miss")
-  await view.waitForFrame((frame) => /cache 1[12]m \d\ds \/ 1h · miss Expired 84k/.test(frame))
+  await waitFor(view, (frame) => /cache 1[12]m \d\ds \/ 1h · miss Expired 84k/.test(frame))
 
   step("ses_miss", { read: 0, write: 20_000 })
-  await view.waitForFrame((frame) => /cache [01]s \/ 1h/.test(frame) && !frame.includes("miss"))
+  await waitFor(view, (frame) => /cache [01]s \/ 1h/.test(frame) && !frame.includes("miss"))
   step("ses_miss", { read: 8000, write: 12_000 })
-  await view.waitForFrame((frame) => /cache [01]s \/ 1h · miss 12k/.test(frame))
+  await waitFor(view, (frame) => /cache [01]s \/ 1h · miss 12k/.test(frame))
   step("ses_miss", { read: 20_000, write: 100 })
-  await view.waitForFrame((frame) => /cache [01]s \/ 1h/.test(frame) && !frame.includes("miss"))
+  await waitFor(view, (frame) => /cache [01]s \/ 1h/.test(frame) && !frame.includes("miss"))
 })
 
 test("a Session shown before any step ended here starts from its newest message", async () => {
@@ -111,11 +129,11 @@ test("a Session shown before any step ended here starts from its newest message"
   const assistant = (completed: number, read: number, write: number) => ({ type: "assistant", time: { created: completed, completed }, tokens: { cache: { read, write } } })
   const messages = { ses_new: [assistant(ended - min, 8000, 1000), assistant(ended, 4000, 12_000)] }
   const { view, step } = await mount(stubSextant().url, "ses_new", { messages })
-  await view.waitForFrame((frame) => /cache 2m \d\ds \/ \? · miss 12k/.test(frame))
+  await waitFor(view, (frame) => /cache 2m \d\ds \/ \? · miss 12k/.test(frame))
 
   // The first step here is judged against that message.
   step("ses_new", { read: 15_000, write: 0 })
-  await view.waitForFrame((frame) => /cache [01]s \/ \? · miss 0/.test(frame))
+  await waitFor(view, (frame) => /cache [01]s \/ \? · miss 0/.test(frame))
 })
 
 test("an agent loop still refetches from Sextant while steps keep coming", async () => {
@@ -132,15 +150,15 @@ test("an agent loop still refetches from Sextant while steps keep coming", async
 
 test("trims to the terminal's width", async () => {
   const compact = await mount(stubSextant().url, "ses_miss", { width: 100 })
-  await compact.view.waitForFrame((frame) => /^1[12]m \d\ds \/ 1h · miss Expired\s*$/.test(frame.trim()))
+  await waitFor(compact.view, (frame) => /^1[12]m \d\ds \/ 1h · miss Expired\s*$/.test(frame.trim()))
   const minimal = await mount(stubSextant().url, "ses_miss", { width: 60 })
-  await minimal.view.waitForFrame((frame) => /^1[12]m · miss$/.test(frame.trim()))
+  await waitFor(minimal.view, (frame) => /^1[12]m · miss$/.test(frame.trim()))
 })
 
 test("a click runs onClick", async () => {
   let clicks = 0
   const { view } = await mount(stubSextant().url, "ses_warm", { onClick: () => clicks++ })
-  await view.waitForFrame((frame) => frame.includes("cache 1"))
+  await waitFor(view, (frame) => frame.includes("cache 1"))
   await view.mockMouse.click(2, 0)
   expect(clicks).toBe(1)
 })
