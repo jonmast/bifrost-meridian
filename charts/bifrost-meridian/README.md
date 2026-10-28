@@ -61,6 +61,12 @@ Umbrella chart for the stack. It deploys the Gateway, Meridian and Sextant, the 
 
 `pocket-id` is built into the image and off by default. It runs in Bifrost's pre-auth phase on every inference request: when `Authorization: Bearer` or `x-api-key` carries a Pocket ID access token (a JWT: three dot-separated segments, not starting `sk-bf-`), it checks the RS256 signature against the issuer's JWKS, `iss`, `aud`, `exp`/`nbf` and a `client_id` that appears in the mappings, then swaps the token for the Virtual Key mapped to that user and client: it sets `x-bf-vk` to the key's value and blanks the JWT headers, so Bifrost authenticates, logs and governs the request as for a pasted key and the token never reaches an Upstream. An invalid token gets 401, a valid token with no mapping or with a mapped Virtual Key that is missing or inactive gets 403, and an unreachable issuer or management API gets 503; each rejection is logged with its reason and the token's `sub` and `client_id`, never the token. Requests without a JWT pass through untouched, so pasted Virtual Keys keep working.
 
+The Plugin caches what it learns, so a request with a token it has already checked costs one hash and one map lookup:
+
+- Checked tokens are cached by hash until they expire, up to 4096 of them, so a repeat request makes no call to Pocket ID or the management API.
+- The JWKS is cached and refetched when a token names an unknown `kid`, at most once every 30 seconds. While Pocket ID is down, checked tokens and new tokens signed with cached keys keep working.
+- Virtual Key values are cached by name. When Bifrost refuses a swapped request with 401 or 403, the Plugin drops that value, so a deleted or deactivated key is refused once by Bifrost and then by the Plugin after one refetch. Renaming a mapped key isn't noticed while Bifrost still accepts its value.
+
 | Config | Meaning | Default |
 |---|---|---|
 | `issuer` | Pocket ID URL. Its discovery document (`/.well-known/openid-configuration`) supplies the JWKS; a token's `iss` must equal it exactly. | required |
