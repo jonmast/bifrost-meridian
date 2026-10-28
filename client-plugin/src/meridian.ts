@@ -9,7 +9,8 @@
  * client header to Meridian, so the Client Plugin is the only thing that has to
  * supply them. This mirrors Meridian's own OpenCode plugin
  * (`plugin/meridian-v2.ts`). It drops only the priority attestation, which
- * needs a signing key this deployment does not configure.
+ * needs a signing key this deployment does not configure, and adds
+ * `GENERATE_IDENTITY_HEADERS`, which the stock plugin has no equivalent of.
  */
 
 export type AgentTraits = {
@@ -54,6 +55,15 @@ const MERIDIAN_CONTROL_HEADERS = [
   // A spoofed or stale attestation must never survive this plugin.
   "x-meridian-opencode-turn",
 ]
+
+/**
+ * Default headers for the Claude provider. OpenCode's stateless generate API
+ * (`/api/experimental/generate`) runs no plugin hook, so without these its
+ * requests reach Meridian as a client without its plugin. Meridian keys them
+ * `<session>#generate` on the 200k tier instead. A Session request's own
+ * headers, from `applyMeridianHeaders`, override them.
+ */
+export const GENERATE_IDENTITY_HEADERS = { "x-opencode-agent-mode": "subagent", "x-opencode-agent-name": "generate" }
 
 function safeAgentName(agent: string): string {
   return agent.replace(/[^\x20-\x7E]/g, "").trim() || "unknown"

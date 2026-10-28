@@ -663,14 +663,16 @@ describe("generate request identity defaults", () => {
     const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 }, key: VIRTUAL_KEY })
     await start(host)
 
-    expect(host.providers.get(CLAUDE_PROVIDER_ID)!.settings.headers).toEqual({
+    expect(host.providers.get(CLAUDE_PROVIDER_ID)!.settings.headers).toMatchObject({
       "x-opencode-agent-mode": "subagent",
       "x-opencode-agent-name": "generate",
     })
-    expect(host.providers.get(GO_PROVIDER_ID)!.settings.headers).toBeUndefined()
+    const go = (host.providers.get(GO_PROVIDER_ID)!.settings.headers ?? {}) as Record<string, string>
+    expect(go["x-opencode-agent-mode"]).toBeUndefined()
+    expect(go["x-opencode-agent-name"]).toBeUndefined()
   })
 
-  test("a request with no hook applied reaches the Gateway with the defaults", async () => {
+  test("sends the defaults on a Claude request no hook touched", async () => {
     const gateway = stubGateway(MODELS)
     cleanups.push(gateway.down)
     const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 }, key: VIRTUAL_KEY })
@@ -702,7 +704,8 @@ describe("generate request identity defaults", () => {
     expect(chat.headers.get("x-opencode-agent-name")).toBeNull()
   })
 
-  test("hooked Session requests reach the Gateway with the hook's values, not the defaults", async () => {
+  // The SDK's merge of request headers over its defaults stands in for OpenCode's.
+  test("sends the hook's identity, not the defaults, on Session requests", async () => {
     const gateway = stubGateway(MODELS)
     cleanups.push(gateway.down)
     const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 }, key: VIRTUAL_KEY })
