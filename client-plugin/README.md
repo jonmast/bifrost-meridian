@@ -73,7 +73,9 @@ The access token lasts an hour. OpenCode refreshes it through the plugin wheneve
 
 If Pocket ID refuses the refresh (the login has lapsed or the user was removed from the group), or the Gateway rejects the token with a 401, OpenCode shows a message to sign in with Pocket ID again, not a bare 401. A Virtual Key's 401 is left as it is.
 
-Signing in needs `pocketIDClientID`, the client ID of OpenCode's Pocket ID client. It has no default yet, and without it the sign-in fails with a message naming the option. The device-code login, for SSH sessions with no local browser, is not available yet.
+Signing in needs `pocketIDClientID`, the client ID of OpenCode's Pocket ID client. It has no default yet, and without it the sign-in fails with a message naming the option.
+
+On SSH, where there's no browser to open, pick **Device code** in the sign-in form. OpenCode shows a code and Pocket ID's verification URL; enter the code on any phone or laptop, and the plugin polls Pocket ID until you approve, honouring the interval Pocket ID asks for and backing off when it says `slow_down`. A denied or expired code ends the login with an error. The tokens are the same as a browser login's: the same `resource`, with the same refresh and headers.
 
 ## Store the Virtual Key
 

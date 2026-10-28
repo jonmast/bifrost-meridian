@@ -17,6 +17,7 @@ import {
   LoginRefusedError,
   refreshTokens,
   startBrowserLogin,
+  startDeviceLogin,
   type PocketIDConfig,
   type PocketIDTokens,
 } from "@jonmast/bifrost-client-shared/pocket-id"
@@ -95,6 +96,13 @@ export default Plugin.define({
     /** Pocket ID refused the last refresh; a failed discovery then says to sign in again. */
     let loginRefused = false
 
+    /** A login's tokens as OpenCode's credential; a successful sign-in clears a lapsed-login report. */
+    const signIn = (tokens: Promise<PocketIDTokens>) =>
+      tokens.then((tokens) => {
+        loginRefused = false
+        return toCredential(tokens)
+      })
+
     // Registered first so `opencode auth login` works even when discovery
     // fails for want of a key.
     await ctx.integration.transform((draft) => {
@@ -107,18 +115,41 @@ export default Plugin.define({
       })
       draft.method.update({
         integrationID: INTEGRATION_ID,
-        method: { id: POCKET_ID_METHOD_ID, type: "oauth", label: "Sign in with Pocket ID" },
-        authorize: async () => {
+        method: {
+          id: POCKET_ID_METHOD_ID,
+          type: "oauth",
+          label: "Sign in with Pocket ID",
+          form: [
+            {
+              type: "string",
+              key: "flow",
+              title: "How to sign in",
+              options: [
+                { value: "browser", label: "Browser on this machine" },
+                { value: "device", label: "Device code", description: "For SSH sessions: enter a code on another device" },
+              ],
+              default: "browser",
+            },
+          ],
+        },
+        authorize: async (answer) => {
+          if (answer.flow === "device") {
+            const login = await startDeviceLogin(pocketIDConfig(options))
+            return {
+              mode: "auto",
+              url: login.verificationURIComplete ?? login.verificationURI,
+              instructions: `Enter code ${login.userCode} at ${login.verificationURI} to sign in with Pocket ID.`,
+              expiresAt: login.expiresAt,
+              callback: signIn(login.tokens),
+            }
+          }
           const login = await startBrowserLogin(pocketIDConfig(options))
           return {
             mode: "auto",
             url: login.url,
             instructions: "Approve the sign-in with Pocket ID in your browser.",
             expiresAt: login.expiresAt,
-            callback: login.tokens.then((tokens) => {
-              loginRefused = false
-              return toCredential(tokens)
-            }),
+            callback: signIn(login.tokens),
           }
         },
         // OpenCode calls this when it resolves a credential due within 5

@@ -9,6 +9,7 @@ import {
   LoginRefusedError,
   refreshTokens,
   startBrowserLogin,
+  startDeviceLogin,
   type PocketIDConfig,
   type PocketIDTokens,
 } from "@jonmast/bifrost-client-shared/pocket-id"
@@ -19,7 +20,7 @@ export const SIGN_IN_AGAIN = `Your Pocket ID login has expired or been revoked. 
 /** Pi refreshes a token due within 5 minutes; discovery before a session does the same. */
 const MIN_VALIDITY_MS = 5 * 60_000
 
-/** `signedIn` runs once a browser sign-in completes. */
+/** `signedIn` runs once a Pocket ID sign-in completes, by browser or device code. */
 export function pocketIDAuth(options: ExtensionOptions, signedIn: (credential: OAuthCredential) => void) {
   // Discovery before a session refreshes outside Pi's credential store, so Pi
   // still holds the spent refresh token. Each rotation is kept here, keyed by
@@ -57,13 +58,38 @@ export function pocketIDAuth(options: ExtensionOptions, signedIn: (credential: O
     name: "Pocket ID",
     loginLabel: POCKET_ID_LOGIN_LABEL,
     login: async (interaction) => {
-      const login = await startBrowserLogin(pocketIDConfig(options))
-      interaction.notify({
-        type: "auth_url",
-        url: login.url,
-        instructions: "Approve the sign-in with Pocket ID in your browser.",
+      const config = pocketIDConfig(options)
+      const method = await interaction.prompt({
+        type: "select",
+        message: "How do you want to sign in with Pocket ID?",
+        options: [
+          { id: "browser", label: "Browser on this machine" },
+          { id: "device", label: "Device code", description: "For SSH sessions: enter a code on another device" },
+        ],
       })
-      const credential = toCredential(await login.tokens)
+
+      let tokens: PocketIDTokens
+      if (method === "device") {
+        const login = await startDeviceLogin(config, { signal: interaction.signal })
+        interaction.notify({
+          type: "device_code",
+          userCode: login.userCode,
+          verificationUri: login.verificationURI,
+          intervalSeconds: login.interval,
+          expiresInSeconds: Math.max(0, Math.round((login.expiresAt - Date.now()) / 1000)),
+        })
+        tokens = await login.tokens
+      } else {
+        const login = await startBrowserLogin(config)
+        interaction.notify({
+          type: "auth_url",
+          url: login.url,
+          instructions: "Approve the sign-in with Pocket ID in your browser.",
+        })
+        tokens = await login.tokens
+      }
+
+      const credential = toCredential(tokens)
       // Pi stops waiting on a cancelled login, so it never stores this credential.
       interaction.signal.throwIfAborted()
       signedIn(credential)

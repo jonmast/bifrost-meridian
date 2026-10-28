@@ -2,7 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { Api, AuthEvent, Credential, Model, Provider } from "@earendil-works/pi-ai"
+import type { Api, AuthEvent, AuthPrompt, Credential, Model, Provider } from "@earendil-works/pi-ai"
 import { createModels, InMemoryCredentialStore } from "@earendil-works/pi-ai/compat"
 import { PARENT_SESSION_HEADER, REQUEST_ID_HEADER, SESSION_HEADER } from "@jonmast/bifrost-client-shared/telemetry"
 import { eventually, quotaBody, stubPocketID, stubQuota, type StubPocketID } from "@jonmast/bifrost-client-shared/testing"
@@ -571,16 +571,24 @@ describe("Pocket ID sign-in", () => {
     return agentDir
   }
 
+  /** Asserts `prompt` asks how to sign in and answers with `choice`, as Pi's user would. */
+  function chooseSignInMethod(prompt: AuthPrompt, choice: "browser" | "device"): string {
+    expect(prompt.type).toBe("select")
+    if (prompt.type !== "select") throw new Error("expected the sign-in method select")
+    expect(prompt.options.map((option) => option.id)).toEqual(["browser", "device"])
+    return choice
+  }
+
   /** Runs the provider's browser login; the notify callback acts as the browser, approving the URL. */
   async function signIn(pi: ReturnType<typeof fakePi>, pocketID: StubPocketID) {
     const events: AuthEvent[] = []
+    const prompts: AuthPrompt[] = []
     let approved: Promise<Response> | undefined
-    let prompted = false
     const credential = await pi.provider().auth.oauth!.login({
       signal: new AbortController().signal,
-      prompt: async () => {
-        prompted = true
-        throw new Error("unexpected prompt")
+      prompt: async (prompt) => {
+        prompts.push(prompt)
+        return chooseSignInMethod(prompt, "browser")
       },
       notify: (event) => {
         events.push(event)
@@ -589,7 +597,31 @@ describe("Pocket ID sign-in", () => {
     })
     if (!approved) throw new Error("login never reported an auth_url")
     expect((await approved).status).toBe(200)
-    return { credential, events, prompted: () => prompted }
+    return { credential, events, prompts }
+  }
+
+  /** Runs the provider's device-code login; `actsAsDevice` runs when Pi shows the code. */
+  function deviceLogin(
+    pi: ReturnType<typeof fakePi>,
+    actsAsDevice: (event: { userCode: string }) => void,
+    signal: AbortSignal = new AbortController().signal,
+  ) {
+    const events: AuthEvent[] = []
+    const login = pi.provider().auth.oauth!.login({
+      signal,
+      prompt: async (prompt) => chooseSignInMethod(prompt, "device"),
+      notify: (event) => {
+        events.push(event)
+        if (event.type === "device_code") actsAsDevice(event)
+      },
+    })
+    return { login, events }
+  }
+
+  /** Signs in with a device code; the notify callback approves it, as a phone or laptop would. */
+  async function signInWithDeviceCode(pi: ReturnType<typeof fakePi>, pocketID: StubPocketID) {
+    const { login, events } = deviceLogin(pi, (event) => pocketID.approveDevice(event.userCode))
+    return { credential: await login, events }
   }
 
   const refreshGrants = (pocketID: StubPocketID) =>
@@ -598,9 +630,10 @@ describe("Pocket ID sign-in", () => {
   test("signs in through the browser with PKCE, naming the Gateway as the resource", async () => {
     const { pocketID, agentDir, options } = pocketIDSetup()
     const pi = await load({ agentDir, options })
-    const { credential, events, prompted } = await signIn(pi, pocketID)
+    const { credential, events, prompts } = await signIn(pi, pocketID)
 
-    expect(prompted()).toBe(false)
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0]!.type).toBe("select")
     const authorizeURLs = events.flatMap((event) => (event.type === "auth_url" ? [event.url] : []))
     expect(authorizeURLs).toHaveLength(1)
     const notified = new URL(authorizeURLs[0]!)
@@ -798,9 +831,7 @@ describe("Pocket ID sign-in", () => {
     let approved: Promise<Response> | undefined
     const login = pi.provider().auth.oauth!.login({
       signal: abort.signal,
-      prompt: async () => {
-        throw new Error("unexpected prompt")
-      },
+      prompt: async (prompt) => chooseSignInMethod(prompt, "browser"),
       notify: (event) => {
         if (event.type !== "auth_url") return
         abort.abort()
@@ -814,6 +845,88 @@ describe("Pocket ID sign-in", () => {
     await Bun.sleep(50)
     expect(gateway.requests("/v1/models")).toHaveLength(discoveries)
     expect(gateway.requests("/v1/models").some((r) => pocketID.accepts(r.headers.get("authorization")?.slice(7)))).toBe(false)
+  })
+
+  test("signs in with a device code, naming the Gateway as the resource", async () => {
+    const { pocketID, agentDir, options } = pocketIDSetup()
+    const pi = await load({ agentDir, options })
+    const { credential, events } = await signInWithDeviceCode(pi, pocketID)
+
+    const codes = events.flatMap((event) => (event.type === "device_code" ? [event] : []))
+    expect(codes).toHaveLength(1)
+    expect(codes[0]!.userCode).toMatch(/^[A-Z]{4}-\d{4}$/)
+    expect(codes[0]!.verificationUri).toBe(`${pocketID.issuer}/device`)
+    expect(events.filter((event) => event.type === "auth_url")).toEqual([])
+
+    expect(credential).toMatchObject({ type: "oauth", username: pocketID.username })
+    expect(pocketID.accepts(credential.access)).toBe(true)
+    expect(pocketID.requests.some((request) => request.endpoint === "authorize")).toBe(false)
+    const authorizations = pocketID.requests.filter((request) => request.endpoint === "device")
+    expect(authorizations).toHaveLength(1)
+    expect(authorizations[0]!.params.get("resource")).toBe(pocketID.resource)
+    const polls = pocketID.requests.filter((request) => request.endpoint === "token")
+    expect(polls.length).toBeGreaterThan(0)
+    for (const poll of polls) expect(poll.params.get("resource")).toBe(pocketID.resource)
+  })
+
+  test("fills the model list right after a device-code sign-in", async () => {
+    const { gateway, pocketID, agentDir, options } = pocketIDSetup()
+    gateway.state.accept = (credential) => pocketID.accepts(credential)
+    const pi = await load({ agentDir, options, storedKey: null })
+    expect(pi.models()).toEqual([])
+
+    const { credential } = await signInWithDeviceCode(pi, pocketID)
+    await eventually(() => expect(pi.model("anthropic/claude-sonnet-4-6")).toBeDefined())
+    expect(pi.model("opencode-go/kimi-k2")).toBeDefined()
+    expect(gateway.requests("/v1/models").at(-1)!.headers.get("authorization")).toBe(`Bearer ${credential.access}`)
+  })
+
+  test("refreshes and sends a device-code login like a browser login", async () => {
+    const { gateway, pocketID, agentDir, options } = pocketIDSetup()
+    const pi = await load({ agentDir, options })
+    const { credential } = await signInWithDeviceCode(pi, pocketID)
+
+    const auth = pi.provider().auth.oauth!
+    const expired = { ...credential, expires: Date.now() - 1_000 }
+    const refreshed = await auth.refresh(expired, new AbortController().signal)
+    expect(refreshed.access).not.toBe(credential.access)
+    expect(pocketID.accepts(refreshed.access)).toBe(true)
+    expect(await auth.toAuth(refreshed)).toEqual({ apiKey: refreshed.access })
+    expect(refreshGrants(pocketID)).toHaveLength(1)
+    expect(refreshGrants(pocketID)[0]!.params.get("resource")).toBe(pocketID.resource)
+
+    await send(pi, "anthropic/claude-sonnet-4-6", {}, { credential })
+    await send(pi, "opencode-go/glm-5.3", {}, { credential })
+    const claude = gateway.requests("/anthropic_passthrough/v1/messages").at(-1)!
+    const go = gateway.requests("/v1/chat/completions").at(-1)!
+    expect(claude.headers.get("x-api-key")).toBe(credential.access)
+    expect(go.headers.get("authorization")).toBe(`Bearer ${credential.access}`)
+  })
+
+  test("ends a denied device-code login with a clear error", async () => {
+    const { pocketID, agentDir, options } = pocketIDSetup()
+    const pi = await load({ agentDir, options })
+    const { login } = deviceLogin(pi, (event) => pocketID.denyDevice(event.userCode))
+    await expect(login).rejects.toThrow(/denied/)
+  })
+
+  test("ends an expired device-code login with a clear error", async () => {
+    const { pocketID, agentDir, options } = pocketIDSetup()
+    const pi = await load({ agentDir, options })
+    const { login } = deviceLogin(pi, (event) => pocketID.expireDevice(event.userCode))
+    await expect(login).rejects.toThrow(/expired/)
+  })
+
+  test("stops polling when Pi cancels a device-code login", async () => {
+    const { pocketID, agentDir, options } = pocketIDSetup()
+    const pi = await load({ agentDir, options })
+    const abort = new AbortController()
+    const { login } = deviceLogin(pi, () => abort.abort(), abort.signal)
+
+    await expect(login).rejects.toThrow(/cancelled/)
+    const polls = pocketID.requests.filter((request) => request.endpoint === "token").length
+    await Bun.sleep(50)
+    expect(pocketID.requests.filter((request) => request.endpoint === "token")).toHaveLength(polls)
   })
 
   test("discovers with BIFROST_API_KEY when no credential is stored", async () => {

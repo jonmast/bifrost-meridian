@@ -93,18 +93,28 @@ export async function eventually<T>(check: () => T, timeoutMs = 2_000): Promise<
   }
 }
 
+type DeviceStatus = "pending" | "approved" | "denied" | "expired" | "used"
+
 export type StubPocketID = {
   /** `http://127.0.0.1:<port>` */
   issuer: string
   clientID: string
   resource: string
   username: string
-  /** Every authorize and token request, in order: `params` is the query (authorize) or the form body (token). */
-  requests: Array<{ endpoint: "authorize" | "token"; params: URLSearchParams }>
+  /** Every authorize, device authorization and token request, in order: `params` is the query (authorize) or the form body (device and token). */
+  requests: Array<{ endpoint: "authorize" | "device" | "token"; params: URLSearchParams }>
   /** Access tokens issued so far, in order. */
   issued: string[]
   /** Acts as the browser: GETs `authorizeURL` on the stub, which approves and redirects to the loopback callback; follows that redirect, optionally replacing `state`, and returns the callback's response. */
   approve(authorizeURL: string, override?: { state?: string }): Promise<Response>
+  /** Approves the device login waiting with this user code; an unknown code throws. */
+  approveDevice(userCode: string): void
+  /** Denies the device login waiting with this user code; an unknown code throws. */
+  denyDevice(userCode: string): void
+  /** Expires the device login waiting with this user code; an unknown code throws. */
+  expireDevice(userCode: string): void
+  /** The next `times` (default 1) device-code polls are answered with 400 slow_down. */
+  slowDown(times?: number): void
   /** From now on every refresh is refused with 400 invalid_grant. */
   revoke(): void
   /** Whether a token is a live access token issued by this stub. */
@@ -113,16 +123,22 @@ export type StubPocketID = {
 }
 
 /** An in-process Pocket ID for sign-in tests. */
-export function stubPocketID(options: { expiresIn?: number } = {}): StubPocketID {
+export function stubPocketID(
+  options: { expiresIn?: number; deviceInterval?: number; deviceExpiresIn?: number } = {},
+): StubPocketID {
   const clientID = "bifrost-test-client"
   const resource = "https://gateway.test"
   const username = "jonmast"
   const expiresIn = options.expiresIn ?? 3600
+  const deviceInterval = options.deviceInterval ?? 0.01
+  const deviceExpiresIn = options.deviceExpiresIn ?? 300
   const requests: StubPocketID["requests"] = []
   const issued: string[] = []
   const codes = new Map<string, { challenge: string; redirectURI: string; resource: string; used: boolean }>()
   const refreshTokens = new Map<string, { used: boolean }>()
+  const devices = new Map<string, { userCode: string; resource: string; status: DeviceStatus }>()
   let revoked = false
+  let slowDowns = 0
   let counter = 0
 
   const server = Bun.serve({
@@ -134,6 +150,7 @@ export function stubPocketID(options: { expiresIn?: number } = {}): StubPocketID
           issuer,
           authorization_endpoint: `${issuer}/authorize`,
           token_endpoint: `${issuer}/api/oidc/token`,
+          device_authorization_endpoint: `${issuer}/api/oidc/device/authorize`,
         })
       }
 
@@ -160,6 +177,25 @@ export function stubPocketID(options: { expiresIn?: number } = {}): StubPocketID
         return new Response(null, { status: 302, headers: { Location: location.toString() } })
       }
 
+      if (req.method === "POST" && url.pathname === "/api/oidc/device/authorize") {
+        const params = new URLSearchParams(await req.text())
+        requests.push({ endpoint: "device", params })
+        if (params.get("client_id") !== clientID) return invalidGrant(401, "invalid_client")
+
+        let userCode = randomUserCode()
+        while ([...devices.values()].some((entry) => entry.userCode === userCode)) userCode = randomUserCode()
+        const deviceCode = `device-${crypto.randomUUID()}`
+        devices.set(deviceCode, { userCode, resource: params.get("resource") ?? "", status: "pending" })
+        return Response.json({
+          device_code: deviceCode,
+          user_code: userCode,
+          verification_uri: `${issuer}/device`,
+          verification_uri_complete: `${issuer}/device?user_code=${encodeURIComponent(userCode)}`,
+          expires_in: deviceExpiresIn,
+          interval: deviceInterval,
+        })
+      }
+
       if (req.method === "POST" && url.pathname === "/api/oidc/token") {
         const params = new URLSearchParams(await req.text())
         requests.push({ endpoint: "token", params })
@@ -182,6 +218,24 @@ export function stubPocketID(options: { expiresIn?: number } = {}): StubPocketID
           return Response.json(issueTokens())
         }
 
+        if (grant === "urn:ietf:params:oauth:grant-type:device_code") {
+          const entry = devices.get(params.get("device_code") ?? "")
+          if (!entry) return invalidGrant(400, "invalid_grant")
+          if (slowDowns > 0) {
+            slowDowns -= 1
+            return invalidGrant(400, "slow_down")
+          }
+          if (entry.status === "pending") return invalidGrant(400, "authorization_pending")
+          if (entry.status === "denied") return invalidGrant(400, "access_denied")
+          if (entry.status === "expired") return invalidGrant(400, "expired_token")
+          if (entry.status === "approved") {
+            if (params.get("resource") !== entry.resource) return invalidGrant(400, "invalid_grant")
+            entry.status = "used"
+            return Response.json(issueTokens())
+          }
+          return invalidGrant(400, "invalid_grant")
+        }
+
         if (grant === "refresh_token") {
           const entry = refreshTokens.get(params.get("refresh_token") ?? "")
           if (revoked || !entry || entry.used) return invalidGrant(400, "invalid_grant")
@@ -196,6 +250,11 @@ export function stubPocketID(options: { expiresIn?: number } = {}): StubPocketID
     },
   })
   const issuer: string = `http://127.0.0.1:${server.port}`
+
+  function deviceForUserCode(userCode: string) {
+    for (const entry of devices.values()) if (entry.userCode === userCode) return entry
+    throw new Error(`unknown device user code: ${userCode}`)
+  }
 
   function issueTokens() {
     counter += 1
@@ -227,6 +286,18 @@ export function stubPocketID(options: { expiresIn?: number } = {}): StubPocketID
       if (override.state !== undefined) callback.searchParams.set("state", override.state)
       return fetch(callback)
     },
+    approveDevice(userCode) {
+      deviceForUserCode(userCode).status = "approved"
+    },
+    denyDevice(userCode) {
+      deviceForUserCode(userCode).status = "denied"
+    },
+    expireDevice(userCode) {
+      deviceForUserCode(userCode).status = "expired"
+    },
+    slowDown(times = 1) {
+      slowDowns = times
+    },
     revoke() {
       revoked = true
     },
@@ -241,6 +312,14 @@ export function stubPocketID(options: { expiresIn?: number } = {}): StubPocketID
 
 function invalidGrant(status: number, error: string) {
   return Response.json({ error }, { status })
+}
+
+const USER_CODE_LETTERS = "BCDFGHJKLMNPQRSTVWXZ"
+
+function randomUserCode(): string {
+  const pick = (alphabet: string, count: number) =>
+    Array.from(crypto.getRandomValues(new Uint8Array(count)), (byte) => alphabet.charAt(byte % alphabet.length)).join("")
+  return `${pick(USER_CODE_LETTERS, 4)}-${pick("0123456789", 4)}`
 }
 
 function stubJWT(payload: Record<string, unknown>): string {

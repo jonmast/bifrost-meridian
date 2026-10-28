@@ -1,6 +1,7 @@
 /**
  * Pocket ID sign-in shared by the Client Plugins: the OIDC authorization-code
- * flow with PKCE over a loopback callback, plus refresh-token rotation.
+ * flow with PKCE over a loopback callback, the OAuth 2.0 device authorization
+ * grant with polling, and refresh-token rotation.
  */
 
 import { createServer } from "node:http"
@@ -14,6 +15,9 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 10_000
 const DEFAULT_LOGIN_TIMEOUT_MS = 300_000
 /** How long a rotated refresh token's result stays shareable with late callers. */
 const REFRESH_GRACE_MS = 60_000
+const DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+const DEVICE_CODE_EXPIRED = "The Pocket ID device code expired before it was approved; sign in again"
+const DEVICE_LOGIN_CANCELLED = "Pocket ID sign-in was cancelled"
 
 export type PocketIDConfig = {
   /** E.g. `https://id.jonmast.com`; a trailing slash is ignored. */
@@ -51,7 +55,21 @@ export type BrowserLogin = {
   expiresAt: number
 }
 
-type Endpoints = { authorization: string; token: string }
+export type DeviceLogin = {
+  /** The code the user enters at `verificationURI`. */
+  userCode: string
+  verificationURI: string
+  /** `verificationURI` with the code filled in, when Pocket ID reports one. */
+  verificationURIComplete?: string
+  /** Seconds between polls Pocket ID asked for at the start. */
+  interval: number
+  /** When the device code expires, epoch milliseconds. */
+  expiresAt: number
+  /** Resolves once the user approves; rejects when they deny it, the code expires, the signal aborts or a request fails. */
+  tokens: Promise<PocketIDTokens>
+}
+
+type Endpoints = { authorization: string; token: string; deviceAuthorization?: string }
 
 const discoveries = new Map<string, Promise<Endpoints>>()
 const refreshes = new Map<string, Promise<PocketIDTokens>>()
@@ -189,6 +207,113 @@ export async function startBrowserLogin(config: PocketIDConfig): Promise<Browser
   }
 }
 
+/**
+ * Starts an OAuth 2.0 device authorization grant: returns the code to show the
+ * user and polls in the background until they approve it.
+ * `options.sleep` is a test seam for the abortable timer-based sleep.
+ */
+export async function startDeviceLogin(
+  config: PocketIDConfig,
+  options: { signal?: AbortSignal; sleep?: (ms: number, signal?: AbortSignal) => Promise<void> } = {},
+): Promise<DeviceLogin> {
+  const issuer = normalizeIssuer(config.issuer)
+  const endpoints = await discover(issuer, DEFAULT_REQUEST_TIMEOUT_MS)
+  if (!endpoints.deviceAuthorization) throw new Error("Pocket ID does not offer device code sign-in")
+
+  const authorization = await tokenRequest(
+    endpoints.deviceAuthorization,
+    {
+      client_id: config.clientID,
+      scope: "openid profile",
+      resource: config.resource,
+    },
+    DEFAULT_REQUEST_TIMEOUT_MS,
+  )
+  if (!authorization.response.ok) {
+    throw deviceAuthorizationError(authorization.response.status, authorization.body)
+  }
+
+  const { device_code: deviceCode, user_code: userCode, verification_uri: verificationURI } = authorization.body
+  if (
+    typeof deviceCode !== "string" ||
+    deviceCode === "" ||
+    typeof userCode !== "string" ||
+    userCode === "" ||
+    typeof verificationURI !== "string" ||
+    verificationURI === ""
+  ) {
+    throw new Error("Pocket ID returned an incomplete device authorization")
+  }
+
+  const expiresIn = numberField(authorization.body.expires_in) ?? 300
+  const interval = numberField(authorization.body.interval) ?? 5
+  const expiresAt = Date.now() + expiresIn * 1000
+  const complete = authorization.body.verification_uri_complete
+  const verificationURIComplete = typeof complete === "string" && complete !== "" ? complete : undefined
+  const signal = options.signal
+  const sleep = options.sleep ?? abortableSleep
+
+  let resolveTokens!: (tokens: PocketIDTokens) => void
+  let rejectTokens!: (error: Error) => void
+  const tokens = new Promise<PocketIDTokens>((resolve, reject) => {
+    resolveTokens = resolve
+    rejectTokens = reject
+  })
+  void tokens.catch(() => {})
+
+  void (async () => {
+    let pollInterval = interval
+    for (;;) {
+      throwIfCancelled(signal)
+      if (Date.now() + pollInterval * 1000 > expiresAt) throw new Error(DEVICE_CODE_EXPIRED)
+      try {
+        await sleep(pollInterval * 1000, signal)
+      } catch (error) {
+        if (signal?.aborted) throw new Error(DEVICE_LOGIN_CANCELLED)
+        throw error
+      }
+      throwIfCancelled(signal)
+
+      let result: Awaited<ReturnType<typeof tokenRequest>>
+      try {
+        result = await tokenRequest(
+          endpoints.token,
+          {
+            grant_type: DEVICE_CODE_GRANT,
+            device_code: deviceCode,
+            client_id: config.clientID,
+            resource: config.resource,
+          },
+          DEFAULT_REQUEST_TIMEOUT_MS,
+          signal,
+        )
+      } catch (error) {
+        if (signal?.aborted) throw new Error(DEVICE_LOGIN_CANCELLED)
+        throw error
+      }
+      const { response, body } = result
+      if (response.ok) return parseTokens(body)
+      if (body.error === "authorization_pending") continue
+      if (body.error === "slow_down") {
+        pollInterval += 5
+        continue
+      }
+      if (body.error === "access_denied") throw new Error("Pocket ID sign-in was denied")
+      if (body.error === "expired_token") throw new Error(DEVICE_CODE_EXPIRED)
+      throw tokenRequestError(response.status, body)
+    }
+  })().then(resolveTokens, rejectTokens)
+
+  return {
+    userCode,
+    verificationURI,
+    ...(verificationURIComplete !== undefined ? { verificationURIComplete } : {}),
+    interval,
+    expiresAt,
+    tokens,
+  }
+}
+
 /** Exchanges a refresh token for new tokens. Concurrent calls with the same token share one request. */
 export function refreshTokens(config: PocketIDConfig, refreshToken: string): Promise<PocketIDTokens> {
   const issuer = normalizeIssuer(config.issuer)
@@ -257,12 +382,14 @@ async function tokenRequest(
   endpoint: string,
   params: Record<string, string>,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<{ response: Response; body: Record<string, unknown> }> {
+  const timeout = AbortSignal.timeout(timeoutMs)
   const response = await fetch(endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams(params).toString(),
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   })
   const body: unknown = await response.json().catch(() => ({}))
   return { response, body: isRecord(body) ? body : {} }
@@ -271,6 +398,37 @@ async function tokenRequest(
 function tokenRequestError(status: number, body: Record<string, unknown>): Error {
   const detail = oauthDetail(body)
   return new Error(`Pocket ID token request failed with HTTP ${status}${detail ? `: ${detail}` : ""}`)
+}
+
+function deviceAuthorizationError(status: number, body: Record<string, unknown>): Error {
+  const detail = oauthDetail(body)
+  return new Error(`Pocket ID device authorization failed with HTTP ${status}${detail ? `: ${detail}` : ""}`)
+}
+
+/** `value` as a finite, non-negative number of seconds, or undefined. */
+function numberField(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
+}
+
+function throwIfCancelled(signal: AbortSignal | undefined) {
+  if (signal?.aborted) throw new Error(DEVICE_LOGIN_CANCELLED)
+}
+
+/** Sleeps unless `signal` aborts first, in which case it rejects with the cancellation error. */
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  throwIfCancelled(signal)
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout>
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new Error(DEVICE_LOGIN_CANCELLED))
+    }
+    timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
 }
 
 function parseTokens(body: Record<string, unknown>, previousRefresh?: string): PocketIDTokens {
@@ -333,6 +491,7 @@ async function fetchDiscovery(issuer: string, timeoutMs: number): Promise<Endpoi
   const body: unknown = await response.json().catch(() => undefined)
   const authorization = isRecord(body) ? body.authorization_endpoint : undefined
   const token = isRecord(body) ? body.token_endpoint : undefined
+  const deviceAuthorization = isRecord(body) ? body.device_authorization_endpoint : undefined
   const reportedIssuer = isRecord(body) ? body.issuer : undefined
   if (typeof authorization !== "string" || typeof token !== "string") {
     throw new Error("Pocket ID discovery did not report its authorization and token endpoints")
@@ -340,7 +499,11 @@ async function fetchDiscovery(issuer: string, timeoutMs: number): Promise<Endpoi
   if (normalizeIssuer(String(reportedIssuer)) !== issuer) {
     throw new Error("Pocket ID discovery reported a different issuer")
   }
-  return { authorization, token }
+  return {
+    authorization,
+    token,
+    ...(typeof deviceAuthorization === "string" && deviceAuthorization !== "" ? { deviceAuthorization } : {}),
+  }
 }
 
 function normalizeIssuer(issuer: string): string {

@@ -11,6 +11,13 @@ const VIRTUAL_KEY = "sk-bf-test-key"
 // Silence the plugin's transition logging.
 spyOn(console, "warn").mockImplementation(() => {})
 
+/** The user code the plugin put in a device login's instructions. */
+function deviceCode(instructions: string) {
+  const code = instructions.match(/code (\S+) at/)?.[1]
+  if (!code) throw new Error(`no device code in: ${instructions}`)
+  return code
+}
+
 type Seen = { method: string; path: string; headers: Headers; body: unknown }
 
 /**
@@ -317,6 +324,17 @@ function fakeHost(input: { options: Record<string, unknown>; key?: string; stora
       const authorization = await this.pocketID().authorize({})
       expect(authorization.mode).toBe("auto")
       expect((await pocketID.approve(authorization.url)).status).toBe(200)
+      auth.oauth = await authorization.callback
+      auth.key = undefined
+      for (const listener of listeners)
+        listener({ type: "credential.switched", data: { integrationID: INTEGRATION_ID, credentialID: "cred_1" } })
+      return auth.oauth!
+    },
+    /** `opencode auth login`, choosing the device code and approving it on another device. */
+    async signInWithDeviceCode(pocketID: StubPocketID) {
+      const authorization = await this.pocketID().authorize({ flow: "device" })
+      expect(authorization.mode).toBe("auto")
+      pocketID.approveDevice(deviceCode(authorization.instructions))
       auth.oauth = await authorization.callback
       auth.key = undefined
       for (const listener of listeners)
@@ -978,9 +996,20 @@ describe("Pocket ID sign-in", () => {
   test("offers Sign in with Pocket ID next to the Virtual Key", async () => {
     const { host } = signInSetup()
     await start(host)
-    expect(host.integrations[INTEGRATION_ID].methods).toEqual([
-      { type: "key", label: "Virtual Key" },
-      { id: "pocket-id", type: "oauth", label: "Sign in with Pocket ID" },
+    const [key, pocketID] = host.integrations[INTEGRATION_ID].methods
+    expect(key).toEqual({ type: "key", label: "Virtual Key" })
+    expect(pocketID).toMatchObject({ id: "pocket-id", type: "oauth", label: "Sign in with Pocket ID" })
+    expect(pocketID.form).toEqual([
+      {
+        type: "string",
+        key: "flow",
+        title: "How to sign in",
+        options: [
+          { value: "browser", label: "Browser on this machine" },
+          { value: "device", label: "Device code", description: "For SSH sessions: enter a code on another device" },
+        ],
+        default: "browser",
+      },
     ])
   })
 
@@ -1002,6 +1031,56 @@ describe("Pocket ID sign-in", () => {
     expect(new URL(authorize.get("redirect_uri")!).hostname).toBe("127.0.0.1")
     expect(pocketID.requests.map((r) => r.endpoint)).toEqual(["authorize", "token"])
     for (const request of pocketID.requests) expect(request.params.get("resource")).toBe(pocketID.resource)
+  })
+
+  test("signs in with a device code", async () => {
+    const { pocketID, host } = signInSetup()
+    await start(host)
+
+    const authorization = await host.pocketID().authorize({ flow: "device" })
+    expect(authorization.mode).toBe("auto")
+    const code = deviceCode(authorization.instructions)
+    expect(authorization.instructions).toContain(code)
+    expect(authorization.instructions).toContain(`${pocketID.issuer}/device`)
+    expect(authorization.url).toBe(`${pocketID.issuer}/device?user_code=${encodeURIComponent(code)}`)
+
+    // The callback waits for the approval, not for the authorize call.
+    const pending = Symbol("pending")
+    const early = await Promise.race([
+      authorization.callback.then(
+        () => "resolved",
+        (error: Error) => error,
+      ),
+      Bun.sleep(50).then(() => pending),
+    ])
+    expect(early).toBe(pending)
+
+    pocketID.approveDevice(code)
+    const credential = await authorization.callback
+    expect(credential).toMatchObject({ type: "oauth", methodID: "pocket-id" })
+    expect(pocketID.accepts(credential.access)).toBe(true)
+    expect(host.pocketID().label(credential)).toBe(pocketID.username)
+
+    const deviceRequests = pocketID.requests.filter((r) => r.endpoint === "device" || r.endpoint === "token")
+    expect(deviceRequests.length).toBeGreaterThan(1)
+    for (const request of deviceRequests) expect(request.params.get("resource")).toBe(pocketID.resource)
+    expect(pocketID.requests.some((r) => r.endpoint === "authorize")).toBe(false)
+  })
+
+  test("ends a denied device-code login with a clear error", async () => {
+    const { pocketID, host } = signInSetup()
+    await start(host)
+    const authorization = await host.pocketID().authorize({ flow: "device" })
+    pocketID.denyDevice(deviceCode(authorization.instructions))
+    await expect(authorization.callback).rejects.toThrow(/denied/)
+  })
+
+  test("ends an expired device-code login with a clear error", async () => {
+    const { pocketID, host } = signInSetup()
+    await start(host)
+    const authorization = await host.pocketID().authorize({ flow: "device" })
+    pocketID.expireDevice(deviceCode(authorization.instructions))
+    await expect(authorization.callback).rejects.toThrow(/expired/)
   })
 
   test("refuses a callback whose state does not match", async () => {
@@ -1067,6 +1146,26 @@ describe("Pocket ID sign-in", () => {
         `Bearer ${refreshed.access}`,
       ),
     )
+
+    const refreshes = pocketID.requests.filter((r) => r.params.get("grant_type") === "refresh_token")
+    expect(refreshes).toHaveLength(1)
+    expect(refreshes[0]!.params.get("resource")).toBe(pocketID.resource)
+  })
+
+  test("refreshes and sends a device-code login like a browser login", async () => {
+    const { pocketID, gateway, host } = signInSetup()
+    await start(host)
+    const first = await host.signInWithDeviceCode(pocketID)
+    await eventually(() => expect(host.providers.size).toBe(2))
+
+    host.auth.oauth = { ...host.auth.oauth, expires: Date.now() }
+    expect((await sendBoth(host)).map((r) => r.status)).toEqual(["fulfilled", "fulfilled"])
+
+    const refreshed = host.auth.oauth!
+    expect(refreshed.access).not.toBe(first.access)
+    expect(pocketID.accepts(refreshed.access)).toBe(true)
+    expect(host.pocketID().label(refreshed)).toBe(pocketID.username)
+    expect(lastSent(gateway)).toEqual({ claude: refreshed.access, go: `Bearer ${refreshed.access}` })
 
     const refreshes = pocketID.requests.filter((r) => r.params.get("grant_type") === "refresh_token")
     expect(refreshes).toHaveLength(1)
