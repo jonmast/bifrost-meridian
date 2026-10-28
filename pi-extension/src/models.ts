@@ -3,7 +3,7 @@
  * provider that serves them.
  */
 
-import type { DiscoveredModel } from "@jonmast/bifrost-client-shared/catalog"
+import { CLAUDE_UPSTREAM, isRecord, type DiscoveredModel } from "@jonmast/bifrost-client-shared/catalog"
 import { requestIDFetch } from "@jonmast/bifrost-client-shared/telemetry"
 import type { Api, Model, ModelThinkingLevel, ProviderStreams, ThinkingLevelMap } from "@earendil-works/pi-ai"
 import { getModels } from "@earendil-works/pi-ai/compat"
@@ -28,6 +28,12 @@ export const goBaseURL = (gatewayURL: string) => `${gatewayURL}/v1`
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
 
 /**
+ * Claude models are `anthropic/<model>` in Pi, as Go models are
+ * `opencode-go/<model>`: both Upstreams serve some of the same bare IDs.
+ */
+const CLAUDE_PREFIX = `${CLAUDE_UPSTREAM}/`
+
+/**
  * Bifrost's OpenAI-compatible route reads `reasoning_effort` and re-applies it
  * in the Upstream's format, so Go models use plain OpenAI request fields
  * whatever their native format is.
@@ -47,7 +53,7 @@ export function claudeModel(gatewayURL: string, model: DiscoveredModel): Model<A
   const { allowedFallbackModels: _, ...compat } = (builtin?.compat ?? {}) as Record<string, unknown>
   const known = model.enriched || !builtin
   return {
-    id: model.upstreamID,
+    id: `${CLAUDE_PREFIX}${model.id}`,
     name: known ? model.name : builtin.name,
     api: CLAUDE_API,
     provider: PROVIDER_ID,
@@ -157,6 +163,37 @@ export function withRequestPayload(
     },
   }
 }
+
+/** Returns a Claude body naming the bare model ID: passthrough forwards it untouched, and Meridian knows no prefix. */
+export function claudeWirePayload(params: Record<string, unknown>): Record<string, unknown> {
+  const model = params.model
+  if (typeof model !== "string" || !model.startsWith(CLAUDE_PREFIX)) return params
+  return { ...params, model: model.slice(CLAUDE_PREFIX.length) }
+}
+
+/**
+ * Wraps the Claude API so Meridian's echo of the bare ID in `message_start`
+ * reads back as the Pi model's ID. Otherwise pi-ai records it as a fallback
+ * `responseModel` and Pi files the usage under it. pi-ai awaits this hook
+ * before it reads the event (anthropic-messages.js:447), and a model other
+ * than the one requested is left alone.
+ */
+export function withClaudeResponseModel(streams: ProviderStreams): ProviderStreams {
+  const wrap = (next: StreamEventHook | undefined): StreamEventHook => async (event, model) => {
+    const message = isRecord(event) && event.type === "message_start" ? event.message : undefined
+    if (isRecord(message) && `${CLAUDE_PREFIX}${message.model}` === model.id) message.model = model.id
+    await next?.(event, model)
+  }
+  return {
+    ...streams,
+    stream: (model, context, options) =>
+      streams.stream(model, context, { ...options, onProviderStreamEvent: wrap(options?.onProviderStreamEvent) }),
+    streamSimple: (model, context, options) =>
+      streams.streamSimple(model, context, { ...options, onProviderStreamEvent: wrap(options?.onProviderStreamEvent) }),
+  }
+}
+
+type StreamEventHook = (event: unknown, model: Model<Api>) => void | Promise<void>
 
 type PiPayload = (payload: unknown, model: Model<Api>) => unknown
 

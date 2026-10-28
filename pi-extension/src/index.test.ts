@@ -15,14 +15,15 @@ spyOn(console, "warn").mockImplementation(() => {})
 
 type Seen = { method: string; path: string; headers: Headers; body: any }
 
-const ANTHROPIC_EVENTS = [
+/** A Claude stream; like Meridian, `message_start` echoes the model the request named. */
+const anthropicEvents = (model: string) => [
   {
     type: "message_start",
     message: {
       id: "msg_1",
       type: "message",
       role: "assistant",
-      model: "claude-test",
+      model,
       content: [],
       stop_reason: null,
       usage: { input_tokens: 1, output_tokens: 0 },
@@ -70,7 +71,7 @@ function stubGateway(models: string[]) {
           return Response.json({ object: "list", data: state.models.map((id) => ({ id, object: "model" })) })
         }
         if (url.pathname === "/anthropic_passthrough/v1/messages") {
-          return sse(ANTHROPIC_EVENTS.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`))
+          return sse(anthropicEvents(body.model).map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`))
         }
         if (url.pathname === "/v1/chat/completions") {
           return sse([...OPENAI_CHUNKS.map((c) => `data: ${JSON.stringify(c)}\n\n`), "data: [DONE]\n\n"])
@@ -251,12 +252,12 @@ describe("Pi extension", () => {
 
     expect(pi.provider().id).toBe(PROVIDER_ID)
     expect(pi.models().map((m) => [m.id, m.api])).toEqual([
-      ["claude-sonnet-4-6", "anthropic-messages"],
-      ["claude-opus-5-5", "anthropic-messages"],
+      ["anthropic/claude-sonnet-4-6", "anthropic-messages"],
+      ["anthropic/claude-opus-5-5", "anthropic-messages"],
       ["opencode-go/glm-5.3", "openai-completions"],
       ["opencode-go/kimi-k2", "openai-completions"],
     ])
-    const claude = pi.model("claude-sonnet-4-6")!
+    const claude = pi.model("anthropic/claude-sonnet-4-6")!
     expect(claude).toMatchObject({
       name: "Claude Sonnet 4.6 (models.dev)",
       baseUrl: `${options.gatewayURL}/anthropic_passthrough`,
@@ -280,14 +281,28 @@ describe("Pi extension", () => {
     expect(pi.model("opencode-go/kimi-k2")).toMatchObject({ reasoning: false })
   })
 
+  test("keeps a Claude and a Go model with the same bare ID apart", async () => {
+    const { agentDir, options } = setup(["anthropic/claude-haiku-5-5", "opencode-go/claude-haiku-5-5"])
+    const pi = await load({ agentDir, options })
+
+    expect(pi.models().map((m) => [m.id, m.api])).toEqual([
+      ["anthropic/claude-haiku-5-5", "anthropic-messages"],
+      ["opencode-go/claude-haiku-5-5", "openai-completions"],
+    ])
+  })
+
   test("completes a Claude request with the Virtual Key and Meridian's pi identity", async () => {
     const { gateway, agentDir, options } = setup()
     const pi = await load({ agentDir, options })
     await pi.startSession("ses_parent")
 
-    await send(pi, "claude-sonnet-4-6", { sessionId: "ses_parent" })
+    const message = await send(pi, "anthropic/claude-sonnet-4-6", { sessionId: "ses_parent" })
     const [request] = gateway.requests("/anthropic_passthrough/v1/messages")
+    // Passthrough forwards the body untouched, and Meridian knows bare IDs only.
     expect(request!.body.model).toBe("claude-sonnet-4-6")
+    // Meridian's echo of the bare ID isn't mistaken for a fallback model.
+    expect(message.model).toBe("anthropic/claude-sonnet-4-6")
+    expect(message.responseModel).toBeUndefined()
     expect(request!.headers.get("x-api-key")).toBe(VIRTUAL_KEY)
     expect(request!.headers.get("x-meridian-agent")).toBe("pi")
     expect(request!.headers.get("x-session-affinity")).toBe("ses_parent")
@@ -299,8 +314,8 @@ describe("Pi extension", () => {
     const pi = await load({ agentDir, options })
     await pi.startSession("ses_parent")
 
-    await send(pi, "claude-sonnet-4-6", { sessionId: "ses_parent", cacheRetention: "none" })
-    await send(pi, "claude-sonnet-4-6", { sessionId: "ses_child" })
+    await send(pi, "anthropic/claude-sonnet-4-6", { sessionId: "ses_parent", cacheRetention: "none" })
+    await send(pi, "anthropic/claude-sonnet-4-6", { sessionId: "ses_child" })
     const [compaction, child] = gateway.requests("/anthropic_passthrough/v1/messages")
     expect(compaction!.headers.get("x-session-affinity")).toBe("ses_parent")
     expect(compaction!.headers.get("x-meridian-source")).toBe("subagent-compaction")
@@ -315,8 +330,8 @@ describe("Pi extension", () => {
     const pi = await load({ agentDir, options })
     await pi.startSession("ses_parent")
 
-    await send(pi, "claude-sonnet-4-6", { sessionId: "ses_parent" })
-    await send(pi, "claude-sonnet-4-6", { sessionId: "ses_parent" })
+    await send(pi, "anthropic/claude-sonnet-4-6", { sessionId: "ses_parent" })
+    await send(pi, "anthropic/claude-sonnet-4-6", { sessionId: "ses_parent" })
     await send(pi, "opencode-go/glm-5.3", { sessionId: "ses_parent" })
     const sent = [...gateway.requests("/anthropic_passthrough/v1/messages"), ...gateway.requests("/v1/chat/completions")]
     const ids = sent.map((request) => request.headers.get(REQUEST_ID_HEADER))
@@ -336,8 +351,8 @@ describe("Pi extension", () => {
     const pi = await load({ agentDir, options })
     await pi.startSession("ses_parent")
 
-    await send(pi, "claude-opus-5-5", { sessionId: "ses_parent", reasoning: "low" })
-    await send(pi, "claude-opus-5-5", { sessionId: "ses_parent", reasoning: "max" })
+    await send(pi, "anthropic/claude-opus-5-5", { sessionId: "ses_parent", reasoning: "low" })
+    await send(pi, "anthropic/claude-opus-5-5", { sessionId: "ses_parent", reasoning: "max" })
     const [first, second] = gateway.requests("/anthropic_passthrough/v1/messages")
     expect(first!.body.output_config).toEqual({ effort: "low" })
     expect(second!.body.output_config).toEqual({ effort: "max" })
@@ -351,7 +366,7 @@ describe("Pi extension", () => {
     const pi = await load({ agentDir, options })
     await pi.startSession("ses_parent")
 
-    await send(pi, "claude-sonnet-4-6", { sessionId: "ses_parent", reasoning: "max" })
+    await send(pi, "anthropic/claude-sonnet-4-6", { sessionId: "ses_parent", reasoning: "max" })
     const [request] = gateway.requests("/anthropic_passthrough/v1/messages")
     // pi-ai still sets `output_config.effort` for adaptive models, but to
     // "max" (not "high"), so no change is needed.
@@ -363,7 +378,7 @@ describe("Pi extension", () => {
     const pi = await load({ agentDir, options, env: { PI_SUBAGENT_CHILD: "1" } })
     await pi.startSession("ses_child")
 
-    await send(pi, "claude-sonnet-4-6", { sessionId: "ses_child" })
+    await send(pi, "anthropic/claude-sonnet-4-6", { sessionId: "ses_child" })
     const [request] = gateway.requests("/anthropic_passthrough/v1/messages")
     expect(request!.headers.get("x-session-affinity")).toBe("ses_child")
     expect(request!.headers.get("x-meridian-source")).toBe("subagent-pi")
@@ -444,7 +459,7 @@ describe("Pi extension", () => {
     expect(pi.models()).toEqual([])
 
     await pi.startSession("ses_1", "sk-bf-from-registry")
-    await eventually(() => expect(pi.model("claude-sonnet-4-6")).toBeDefined())
+    await eventually(() => expect(pi.model("anthropic/claude-sonnet-4-6")).toBeDefined())
   })
 
   test("reads options from bifrost.json in the agent directory", async () => {
@@ -452,7 +467,7 @@ describe("Pi extension", () => {
     writeFileSync(join(agentDir, OPTIONS_FILE), JSON.stringify(options))
     const pi = await load({ agentDir })
     expect(gateway.requests("/v1/models")).toHaveLength(1)
-    expect(pi.model("claude-sonnet-4-6")?.baseUrl).toBe(`${gateway.url}/anthropic_passthrough`)
+    expect(pi.model("anthropic/claude-sonnet-4-6")?.baseUrl).toBe(`${gateway.url}/anthropic_passthrough`)
   })
 })
 

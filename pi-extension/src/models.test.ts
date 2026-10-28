@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test"
 import type { ProviderStreams } from "@earendil-works/pi-ai"
-import { withRequestHeaders, withRequestIDs, withRequestPayload } from "./models.js"
+import {
+  claudeWirePayload,
+  withClaudeResponseModel,
+  withRequestHeaders,
+  withRequestIDs,
+  withRequestPayload,
+} from "./models.js"
 
 /** Builds a fake `ProviderStreams` whose stream/streamSimple capture the options they receive. */
 function fakeStreams(capture: { stream?: unknown; streamSimple?: unknown }): ProviderStreams {
@@ -155,5 +161,56 @@ describe("withRequestPayload", () => {
     wrapped.stream({} as never, {} as never, {})
     const out = (await captured!({ messages: [] })) as Record<string, unknown>
     expect(out).toEqual({ messages: [], output_config: { effort: "low" } })
+  })
+})
+
+describe("claudeWirePayload", () => {
+  test("strips the anthropic/ prefix and nothing else", () => {
+    expect(claudeWirePayload({ model: "anthropic/claude-opus-5-5", max_tokens: 1 })).toEqual({
+      model: "claude-opus-5-5",
+      max_tokens: 1,
+    })
+    expect(claudeWirePayload({ model: "claude-opus-5-5" })).toEqual({ model: "claude-opus-5-5" })
+  })
+})
+
+describe("withClaudeResponseModel", () => {
+  type Hook = (event: unknown, model: unknown) => Promise<void>
+
+  function captureHooks(callerHook?: Hook) {
+    const hooks: Hook[] = []
+    const streams = fakeStreams({
+      stream: (_m, _c, options) => void hooks.push(options?.onProviderStreamEvent as never),
+      streamSimple: (_m, _c, options) => void hooks.push(options?.onProviderStreamEvent as never),
+    })
+    const wrapped = withClaudeResponseModel(streams)
+    wrapped.stream({} as never, {} as never, { onProviderStreamEvent: callerHook as never })
+    wrapped.streamSimple({} as never, {} as never, { onProviderStreamEvent: callerHook as never })
+    return hooks
+  }
+
+  const model = { id: "anthropic/claude-opus-5-5" }
+  const start = (name: string) => ({ type: "message_start", message: { model: name } })
+
+  test("reads Meridian's bare echo back as the Pi model's ID on stream and streamSimple", async () => {
+    for (const hook of captureHooks()) {
+      const event = start("claude-opus-5-5")
+      await hook(event, model)
+      expect(event.message.model).toBe("anthropic/claude-opus-5-5")
+    }
+  })
+
+  test("leaves a different model alone, so a real fallback stays visible", async () => {
+    const [hook] = captureHooks()
+    const event = start("claude-sonnet-4-6")
+    await hook!(event, model)
+    expect(event.message.model).toBe("claude-sonnet-4-6")
+  })
+
+  test("still calls the caller's hook, after the fix", async () => {
+    const seen: unknown[] = []
+    const [hook] = captureHooks(async (event) => void seen.push(structuredClone(event)))
+    await hook!(start("claude-opus-5-5"), model)
+    expect(seen).toEqual([start("anthropic/claude-opus-5-5")])
   })
 })

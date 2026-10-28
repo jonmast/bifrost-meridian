@@ -25,9 +25,11 @@ import { claudeHeaders, effortPayload, goHeaders, SUBAGENT_CHILD_ENV } from "./m
 import {
   CLAUDE_API,
   claudeModel,
+  claudeWirePayload,
   GO_API,
   goModel,
   PROVIDER_ID,
+  withClaudeResponseModel,
   withRequestHeaders,
   withRequestIDs,
   withRequestPayload,
@@ -73,15 +75,17 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
     let primarySessionId: string | undefined
 
     const claudeStreams = withRequestPayload(
-      withRequestHeaders(withRequestIDs(anthropicMessagesApi()), (headers, request) =>
-        claudeHeaders(headers, {
-          sessionId: request.sessionId,
-          primarySessionId,
-          cacheRetention: request.cacheRetention,
-          childProcess,
-        }),
+      withClaudeResponseModel(
+        withRequestHeaders(withRequestIDs(anthropicMessagesApi()), (headers, request) =>
+          claudeHeaders(headers, {
+            sessionId: request.sessionId,
+            primarySessionId,
+            cacheRetention: request.cacheRetention,
+            childProcess,
+          }),
+        ),
       ),
-      effortPayload,
+      (params) => effortPayload(claudeWirePayload(params)),
     )
     const goStreams = withRequestHeaders(withRequestIDs(openAICompletionsApi()), (headers, request) =>
       goHeaders(headers, { sessionId: request.sessionId, primarySessionId, childProcess }),

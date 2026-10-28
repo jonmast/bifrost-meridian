@@ -3,10 +3,10 @@
 The Client Plugin for [Pi](https://pi.dev) (0.99.x), mirroring the [OpenCode Client Plugin](../client-plugin/README.md). It:
 
 - registers one provider, `bifrost`, with a model per Gateway model:
-  - Claude through Meridian, on `<gateway>/anthropic_passthrough`, with unprefixed model IDs: `bifrost/claude-sonnet-4-6`.
-  - OpenCode Go, on `<gateway>/v1`, with models sent as `opencode-go/<model>`: `bifrost/opencode-go/glm-5.3`.
+  - Claude through Meridian, on `<gateway>/anthropic_passthrough`: `bifrost/anthropic/claude-sonnet-4-6`. Requests name the bare ID, which is all Meridian knows.
+  - OpenCode Go, on `<gateway>/v1`: `bifrost/opencode-go/glm-5.3`, sent as `opencode-go/glm-5.3`.
 
-  One provider means one Virtual Key and one `/login` for both Upstreams.
+  One provider means one Virtual Key and one `/login` for both Upstreams. Model IDs keep the Gateway's Upstream prefix because both Upstreams serve some of the same bare IDs.
 - discovers models live from `<gateway>/v1/models`, and fills in names and limits from models.dev. Claude models take how to ask for thinking (adaptive thinking, effort levels) from Pi's own Anthropic catalog when it knows the model. Their prompt-cache lifetimes are left out, so Pi doesn't warm caches through Meridian.
 - maps Go models' reasoning-effort levels (models.dev `reasoning_options`, falling back to the static table in `client-shared/src/variants.ts`) onto Pi's thinking levels. Each level is sent as `reasoning_effort`, and levels a model doesn't offer are unavailable.
 - caches the catalog in `~/.pi/agent/bifrost/catalog.json` and revalidates it when a session starts and then every 5 minutes. When the Gateway or models.dev is down, Pi starts with the cached catalog, and known models keep their metadata and thinking levels. With no cache, loading waits up to 3 seconds for the first discovery.
