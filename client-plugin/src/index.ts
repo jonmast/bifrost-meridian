@@ -1,4 +1,4 @@
-import { Plugin } from "@opencode/plugin"
+import { Plugin, type Credential } from "@opencode/plugin"
 import {
   buildProviders,
   CLAUDE_PROVIDER_ID,
@@ -10,6 +10,15 @@ import {
   preserveVariants,
   type DiscoveredProvider,
 } from "./catalog.js"
+import {
+  DEFAULT_POCKET_ID_ISSUER,
+  DEFAULT_POCKET_ID_RESOURCE,
+  LoginRefusedError,
+  refreshTokens,
+  startBrowserLogin,
+  type PocketIDConfig,
+  type PocketIDTokens,
+} from "@jonmast/bifrost-client-shared/pocket-id"
 import { PARENT_SESSION_HEADER, SESSION_HEADER, withRequestID } from "@jonmast/bifrost-client-shared/telemetry"
 import {
   applyMeridianHeaders,
@@ -35,6 +44,9 @@ const TRAITS_LOOKUP_TIMEOUT_MS = 250
 
 /** The integration `opencode auth login` stores the Virtual Key under. */
 export const INTEGRATION_ID = "bifrost"
+const POCKET_ID_METHOD_ID = "pocket-id"
+const SIGN_IN_AGAIN =
+  'Your Pocket ID login has expired or been revoked. Sign in with Pocket ID again: run `opencode auth login bifrost` and pick "Sign in with Pocket ID".'
 const CATALOG_CACHE_KEY = "catalog"
 const LOG_PREFIX = "[opencode-bifrost]"
 
@@ -48,6 +60,11 @@ export type ClientPluginOptions = {
   /** Background revalidation interval; `0` disables polling. */
   refreshMs: number
   coldWaitMs: number
+  pocketIDIssuer: string
+  /** Unset until the Pocket ID client is registered; sign-in needs it. */
+  pocketIDClientID: string | undefined
+  /** The Gateway's API resource in Pocket ID, which every token is issued for. */
+  pocketIDResource: string
 }
 
 export function readOptions(input?: Record<string, unknown>): ClientPluginOptions {
@@ -56,6 +73,9 @@ export function readOptions(input?: Record<string, unknown>): ClientPluginOption
   return {
     gatewayURL: normalizeGatewayURL(stringOption(input?.gatewayURL) ?? DEFAULT_GATEWAY_URL),
     quotaURL: normalizeGatewayURL(stringOption(input?.quotaURL) ?? DEFAULT_QUOTA_URL),
+    pocketIDIssuer: normalizeGatewayURL(stringOption(input?.pocketIDIssuer) ?? DEFAULT_POCKET_ID_ISSUER),
+    pocketIDClientID: stringOption(input?.pocketIDClientID),
+    pocketIDResource: stringOption(input?.pocketIDResource) ?? DEFAULT_POCKET_ID_RESOURCE,
     modelMetadataURL:
       input?.modelMetadataURL === false ? false : (stringOption(input?.modelMetadataURL) ?? DEFAULT_METADATA_URL),
     discoveryTimeoutMs: num(input?.discoveryTimeoutMs, DEFAULT_DISCOVERY_TIMEOUT_MS) || DEFAULT_DISCOVERY_TIMEOUT_MS,
@@ -81,9 +101,33 @@ export default Plugin.define({
         integrationID: INTEGRATION_ID,
         method: { type: "key", label: "Virtual Key" },
       })
+      draft.method.update({
+        integrationID: INTEGRATION_ID,
+        method: { id: POCKET_ID_METHOD_ID, type: "oauth", label: "Sign in with Pocket ID" },
+        authorize: async () => {
+          const login = await startBrowserLogin(pocketIDConfig(options))
+          return {
+            mode: "auto",
+            url: login.url,
+            instructions: "Approve the sign-in with Pocket ID in your browser.",
+            callback: login.tokens.then((tokens) => toCredential(tokens)),
+          }
+        },
+        // OpenCode calls this when it resolves a credential due within 5
+        // minutes. The shared refresh is single-flight, since OpenCode 2.0.18
+        // can refresh twice at once with the same rotating refresh token.
+        refresh: async (credential) => {
+          try {
+            return toCredential(await refreshTokens(pocketIDConfig(options), credential.refresh), credential)
+          } catch (error) {
+            throw error instanceof LoginRefusedError ? new Error(SIGN_IN_AGAIN, { cause: error }) : error
+          }
+        },
+        label: (credential) => stringOption(credential.metadata?.username),
+      })
     })
 
-    let apiKey = await readVirtualKey(ctx)
+    let apiKey = virtualKey(await readCredential(ctx))
     // A cache from another Gateway would point requests at the old URL.
     let providers = parseCachedCatalog(await ctx.storage.get(CATALOG_CACHE_KEY)).filter((provider) =>
       provider.baseURL.startsWith(`${options.gatewayURL}/`),
@@ -97,7 +141,8 @@ export default Plugin.define({
           p.integrationID = INTEGRATION_ID as unknown as typeof p.integrationID
           // `apiKey` is sent natively by each SDK: `x-api-key` by Anthropic,
           // `Authorization: Bearer` by OpenAI-compatible. The `http.request`
-          // hook replaces it with the key stored when each request is sent.
+          // hook replaces it with the credential stored when each request is
+          // sent. A Pocket ID token is short-lived, so it is never kept here.
           p.settings = { ...p.settings, baseURL: provider.baseURL, ...(apiKey ? { apiKey } : {}) }
           if (provider.providerID === CLAUDE_PROVIDER_ID) {
             p.settings.headers = { ...(p.settings.headers as Record<string, string> | undefined), ...GENERATE_IDENTITY_HEADERS }
@@ -173,15 +218,27 @@ export default Plugin.define({
     })
 
     // Retries reuse the model request, so the request ID is set per HTTP attempt.
-    // The credential is read then too, so a replaced key is used at once.
+    // The credential is read then too, so a replaced key or a refreshed
+    // Pocket ID token is used at once.
     for (const providerID of OWNED_PROVIDERS) {
       await ctx.session.hook(
         "http.request",
         async (event) => {
           const request = withRequestID(event.request)
-          const key = await readVirtualKey(ctx)
-          if (key) setCredential(request.headers, providerID, key)
+          const credential = await readCredential(ctx)
+          if (credential) setCredential(request.headers, providerID, credential.token)
           event.request = request
+        },
+        { providerID },
+      )
+      // A Pocket ID token the Gateway refuses means the login is over; a bare
+      // 401 wouldn't say what to do about it.
+      await ctx.session.hook(
+        "http.response",
+        async (event) => {
+          if (event.response.status !== 401 || !isPocketIDToken(sentCredential(event.request.headers, providerID))) return
+          await event.response.body?.cancel()
+          event.response = signInAgainResponse(providerID)
         },
         { providerID },
       )
@@ -200,30 +257,52 @@ export default Plugin.define({
     )
 
     const report = diagnostics()
+    const discoverOnce = async () => {
+      const credential = await readCredential(ctx)
+      const key = virtualKey(credential)
+      const fresh = await discover(options, credential?.token).catch((error: unknown) => {
+        const detail = error instanceof Error ? error.message : String(error)
+        report.failed(credential?.kind === "oauth" && /HTTP 401\b/.test(detail) ? SIGN_IN_AGAIN : detail)
+        return undefined
+      })
+      if (!fresh) return
+      if (fresh.length === 0) return report.failed("the Gateway listed no Claude or Go models")
+      report.recovered()
+
+      const merged = preserveVariants(preserveMetadata(fresh, providers), providers)
+      const changed = key !== apiKey || JSON.stringify(merged) !== JSON.stringify(providers)
+      providers = merged
+      apiKey = key
+      await ctx.storage.set(CATALOG_CACHE_KEY, JSON.parse(JSON.stringify({ providers }))).catch(() => {})
+      if (changed) await ctx.provider.reload()
+    }
     let inFlight = false
-    const revalidate = async () => {
-      if (inFlight) return
+    let rerun = false
+    /** With `again`, a discovery already running is followed by another, since it may predate the sign-in. */
+    const revalidate = async (again = false) => {
+      if (inFlight) {
+        rerun ||= again
+        return
+      }
       inFlight = true
       try {
-        const key = await readVirtualKey(ctx)
-        const fresh = await discover(options, key).catch((error: unknown) => {
-          report.failed(error instanceof Error ? error.message : String(error))
-          return undefined
-        })
-        if (!fresh) return
-        if (fresh.length === 0) return report.failed("the Gateway listed no Claude or Go models")
-        report.recovered()
-
-        const merged = preserveVariants(preserveMetadata(fresh, providers), providers)
-        const changed = key !== apiKey || JSON.stringify(merged) !== JSON.stringify(providers)
-        providers = merged
-        apiKey = key
-        await ctx.storage.set(CATALOG_CACHE_KEY, JSON.parse(JSON.stringify({ providers }))).catch(() => {})
-        if (changed) await ctx.provider.reload()
+        do {
+          rerun = false
+          await discoverOnce()
+        } while (rerun)
       } finally {
         inFlight = false
       }
     }
+
+    // A sign-in brings the models in at once, not at the next poll.
+    const events = new AbortController()
+    void (async () => {
+      for await (const event of ctx.event.subscribe({ signal: events.signal })) {
+        if (event.type === "credential.switched" && event.data.integrationID === INTEGRATION_ID)
+          void revalidate(true).catch(() => {})
+      }
+    })().catch(() => {})
 
     // A warm cache is already registered, so revalidation runs in the
     // background. A cold one has nothing to serve, so setup waits (capped) for
@@ -236,9 +315,12 @@ export default Plugin.define({
       cap.cancel()
     }
 
-    if (options.refreshMs === 0) return
-    const timer = setInterval(() => void revalidate().catch(() => {}), options.refreshMs)
-    return () => clearInterval(timer)
+    const timer =
+      options.refreshMs === 0 ? undefined : setInterval(() => void revalidate().catch(() => {}), options.refreshMs)
+    return () => {
+      events.abort()
+      clearInterval(timer)
+    }
   },
 })
 
@@ -252,15 +334,68 @@ async function discover(options: ClientPluginOptions, apiKey: string | undefined
   return buildProviders(options.gatewayURL, discovered)
 }
 
-async function readVirtualKey(ctx: Pick<Plugin.Context, "integration">): Promise<string | undefined> {
+type GatewayCredential = { kind: "key" | "oauth"; token: string }
+
+/** The stored Virtual Key or Pocket ID access token; OpenCode refreshes the token first if it is due. */
+async function readCredential(ctx: Pick<Plugin.Context, "integration">): Promise<GatewayCredential | undefined> {
   try {
     const connection = await ctx.integration.connection.active(INTEGRATION_ID)
     if (!connection) return
     const credential = await ctx.integration.connection.resolve(connection)
-    return credential?.type === "key" ? stringOption(credential.key) : undefined
+    if (credential?.type === "key") {
+      const token = stringOption(credential.key)
+      return token ? { kind: "key", token } : undefined
+    }
+    if (credential?.type === "oauth" && credential.methodID === POCKET_ID_METHOD_ID) {
+      const token = stringOption(credential.access)
+      return token ? { kind: "oauth", token } : undefined
+    }
   } catch {
     return
   }
+}
+
+function virtualKey(credential: GatewayCredential | undefined) {
+  return credential?.kind === "key" ? credential.token : undefined
+}
+
+function pocketIDConfig(options: ClientPluginOptions): PocketIDConfig {
+  if (!options.pocketIDClientID)
+    throw new Error(
+      "Sign in with Pocket ID needs the Client Plugin's `pocketIDClientID` option: the client ID of OpenCode's client in Pocket ID.",
+    )
+  return { issuer: options.pocketIDIssuer, clientID: options.pocketIDClientID, resource: options.pocketIDResource }
+}
+
+function toCredential(tokens: PocketIDTokens, previous?: Credential.OAuth): Credential.OAuth {
+  const username = tokens.username ?? stringOption(previous?.metadata?.username)
+  return {
+    type: "oauth",
+    methodID: POCKET_ID_METHOD_ID as Credential.OAuth["methodID"],
+    access: tokens.access,
+    refresh: tokens.refresh,
+    expires: Math.floor(tokens.expires),
+    ...(username ? { metadata: { username } } : {}),
+  }
+}
+
+/** The Gateway Plugin's own test: a Virtual Key starts `sk-bf-`, a JWT has three segments. */
+function isPocketIDToken(value: string | undefined) {
+  return value !== undefined && !value.startsWith("sk-bf-") && value.split(".").length === 3
+}
+
+function sentCredential(headers: Headers, providerID: string) {
+  if (providerID === CLAUDE_PROVIDER_ID) return headers.get("x-api-key") ?? undefined
+  return headers.get("authorization")?.replace(/^Bearer\s+/i, "")
+}
+
+/** A 401 in each SDK's own error shape, so OpenCode shows the message. */
+function signInAgainResponse(providerID: string) {
+  const body =
+    providerID === CLAUDE_PROVIDER_ID
+      ? { type: "error", error: { type: "authentication_error", message: SIGN_IN_AGAIN } }
+      : { error: { type: "authentication_error", message: SIGN_IN_AGAIN } }
+  return Response.json(body, { status: 401 })
 }
 
 /** Logs discovery health on transitions only, so an outage is one line, not one per poll. */

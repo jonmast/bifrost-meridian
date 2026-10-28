@@ -2,6 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { createAnthropic } from "@ai-sdk/anthropic"
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible"
 import { PARENT_SESSION_HEADER, REQUEST_ID_HEADER, SESSION_HEADER } from "@jonmast/bifrost-client-shared/telemetry"
+import { stubPocketID, type StubPocketID } from "@jonmast/bifrost-client-shared/testing"
 import plugin, { CLAUDE_PROVIDER_ID, GO_PROVIDER_ID, INTEGRATION_ID } from "./index.js"
 import { SUMMARIZED_THINKING, THINKING_HEADER } from "./meridian.js"
 
@@ -12,11 +13,14 @@ spyOn(console, "warn").mockImplementation(() => {})
 
 type Seen = { method: string; path: string; headers: Headers; body: unknown }
 
-/** A stub Gateway over real HTTP that can go down and come back on the same port. */
-function stubGateway(models: string[]) {
+/**
+ * A stub Gateway over real HTTP that can go down and come back on the same port.
+ * With `accept` set, a request whose credential it refuses gets a 401.
+ */
+function stubGateway(models: string[], options: { accept?: (credential: string | undefined) => boolean } = {}) {
   const seen: Seen[] = []
   let server: ReturnType<typeof Bun.serve> | undefined
-  const state = { models }
+  const state = { models, accept: options.accept }
   const start = (port = 0) => {
     server = Bun.serve({
       port,
@@ -24,6 +28,10 @@ function stubGateway(models: string[]) {
         const url = new URL(req.url)
         const body = req.method === "POST" ? await req.json() : undefined
         seen.push({ method: req.method, path: url.pathname, headers: req.headers, body })
+        const credential = req.headers.get("x-api-key") ?? req.headers.get("authorization")?.replace(/^Bearer /, "")
+        if (state.accept && !state.accept(credential ?? undefined)) {
+          return Response.json({ error: { message: "invalid or missing credential" } }, { status: 401 })
+        }
         if (url.pathname === "/v1/models") {
           return Response.json({ object: "list", data: state.models.map((id) => ({ id, object: "model" })) })
         }
@@ -100,7 +108,8 @@ type ModelState = Record<string, any>
  */
 function fakeHost(input: { options: Record<string, unknown>; key?: string; storage?: Map<string, unknown> }) {
   const storage = input.storage ?? new Map<string, unknown>()
-  const auth = { key: input.key }
+  const auth: { key?: string; oauth?: Record<string, any> } = { key: input.key }
+  const listeners = new Set<(event: unknown) => void>()
   const providerTransforms: Array<(draft: any) => void> = []
   const sessionHooks: Array<{ name: string; callback: (input: any) => unknown; providerID?: string }> = []
   let providers = new Map<string, ProviderState>()
@@ -145,15 +154,52 @@ function fakeHost(input: { options: Record<string, unknown>; key?: string; stora
     integration: {
       transform: async (fn: (draft: any) => void) => {
         fn({
-          update: (id: string, u: (i: any) => void) => u((integrations[id] ??= { id, methods: [] })),
-          method: { update: (m: any) => (integrations[m.integrationID] ??= { methods: [] }).methods.push(m.method) },
+          update: (id: string, u: (i: any) => void) => u((integrations[id] ??= { id, methods: [], registrations: [] })),
+          method: {
+            update: (m: any) => {
+              const integration = (integrations[m.integrationID] ??= { methods: [], registrations: [] })
+              integration.methods.push(m.method)
+              integration.registrations.push(m)
+            },
+          },
         })
         return { dispose: async () => {} }
       },
       connection: {
-        active: async (id: string) => (id === INTEGRATION_ID && auth.key ? { id: "conn" } : undefined),
-        resolve: async () => (auth.key ? { type: "key", key: auth.key } : undefined),
+        active: async (id: string) => (id === INTEGRATION_ID && (auth.key || auth.oauth) ? { id: "conn" } : undefined),
+        // As OpenCode 2.0.18 resolves: an `oauth` credential due within 5
+        // minutes is refreshed through its method, with no lock.
+        resolve: async () => {
+          if (auth.oauth) {
+            const method = integrations[INTEGRATION_ID].registrations.find((r: any) => r.method.id === auth.oauth!.methodID)
+            if (method?.refresh && auth.oauth.expires <= Date.now() + 5 * 60_000) auth.oauth = await method.refresh(auth.oauth)
+            return auth.oauth
+          }
+          return auth.key ? { type: "key", key: auth.key } : undefined
+        },
       },
+    },
+    event: {
+      subscribe: (options?: { signal?: AbortSignal }) => ({
+        async *[Symbol.asyncIterator]() {
+          const queue: unknown[] = []
+          let wake: (() => void) | undefined
+          const push = (event: unknown) => {
+            queue.push(event)
+            wake?.()
+          }
+          const aborted = new Promise<void>((resolve) => options?.signal?.addEventListener("abort", () => resolve()))
+          listeners.add(push)
+          try {
+            while (!options?.signal?.aborted) {
+              while (queue.length > 0) yield queue.shift()
+              await Promise.race([new Promise<void>((resolve) => (wake = resolve)), aborted])
+            }
+          } finally {
+            listeners.delete(push)
+          }
+        },
+      }),
     },
     provider: {
       transform: async (fn: (draft: any) => void) => {
@@ -234,6 +280,48 @@ function fakeHost(input: { options: Record<string, unknown>; key?: string; stora
         await hook.callback(input)
       }
       return input.request
+    },
+    /** Runs the `http.response` hooks the way OpenCode does: scoped ones only for their provider. */
+    async httpResponse(request: { providerID: string; request: Request; response: Response }) {
+      const input = {
+        sessionID: "ses_1",
+        agent: "build",
+        model: { id: "m", providerID: request.providerID },
+        kind: "primary",
+        request: request.request,
+        response: request.response,
+      }
+      for (const hook of sessionHooks) {
+        if (hook.name !== "http.response") continue
+        if (hook.providerID !== undefined && hook.providerID !== request.providerID) continue
+        await hook.callback(input)
+      }
+      return input.response
+    },
+    /** An SDK `fetch` that sends each attempt through the HTTP hooks, as OpenCode's middleware does. */
+    viaHooks(providerID: string) {
+      return async (url: RequestInfo | URL, init?: RequestInit) => {
+        const request = await this.httpRequest({ providerID, request: new Request(url, init) })
+        return this.httpResponse({ providerID, request, response: await fetch(request) })
+      }
+    },
+    /** The credential OpenCode resolves for a model step and hands the SDK as `apiKey`. */
+    resolve() {
+      return ctx.integration.connection.resolve()
+    },
+    pocketID(): any {
+      return integrations[INTEGRATION_ID].registrations.find((r: any) => r.method.type === "oauth")
+    },
+    /** `opencode auth login`, approving in the browser: stores the credential and announces it as OpenCode does. */
+    async signIn(pocketID: StubPocketID) {
+      const authorization = await this.pocketID().authorize({})
+      expect(authorization.mode).toBe("auto")
+      expect((await pocketID.approve(authorization.url)).status).toBe(200)
+      auth.oauth = await authorization.callback
+      auth.key = undefined
+      for (const listener of listeners)
+        listener({ type: "credential.switched", data: { integrationID: INTEGRATION_ID, credentialID: "cred_1" } })
+      return auth.oauth!
     },
     /** Runs the `retry` hooks on OpenCode's proposed decision and returns the final one. */
     async retry(request: { providerID: string; error: Record<string, unknown>; decision: Record<string, unknown> }) {
@@ -842,5 +930,217 @@ describe("per-request credential", () => {
 
     expect(claude.headers.get("x-api-key")).toBe("sk-from-config")
     expect(go.headers.get("authorization")).toBeNull()
+  })
+})
+
+describe("Pocket ID sign-in", () => {
+  const SIGN_IN_AGAIN = /sign in with Pocket ID again/i
+
+  function signInSetup(options: { refreshMs?: number; key?: string } = {}) {
+    const pocketID = stubPocketID()
+    const gateway = stubGateway(MODELS, { accept: (credential) => credential === VIRTUAL_KEY || pocketID.accepts(credential) })
+    cleanups.push(gateway.down, pocketID.stop)
+    const host = fakeHost({
+      options: {
+        gatewayURL: gateway.url,
+        modelMetadataURL: false,
+        refreshMs: options.refreshMs ?? 0,
+        coldWaitMs: 100,
+        pocketIDIssuer: pocketID.issuer,
+        pocketIDClientID: pocketID.clientID,
+        pocketIDResource: pocketID.resource,
+      },
+      key: options.key,
+    })
+    return { pocketID, gateway, host }
+  }
+
+  /** One Claude and one Go request, each SDK built as OpenCode builds it for a model step. */
+  async function sendBoth(host: ReturnType<typeof fakeHost>) {
+    const credential: any = await host.resolve()
+    const apiKey = credential?.type === "oauth" ? credential.access : credential?.key
+    const claude = host.providers.get(CLAUDE_PROVIDER_ID)!.settings
+    const go = host.providers.get(GO_PROVIDER_ID)!.settings
+    const prompt = [{ role: "user", content: [{ type: "text", text: "hi" }] }]
+    const anthropic = createAnthropic({ baseURL: claude.baseURL as string, apiKey, fetch: host.viaHooks(CLAUDE_PROVIDER_ID) })
+    const openai = createOpenAICompatible({ name: "go", baseURL: go.baseURL as string, apiKey, fetch: host.viaHooks(GO_PROVIDER_ID) })
+    return Promise.allSettled([
+      anthropic("claude-sonnet-4-6").doGenerate({ prompt } as any),
+      openai("opencode-go/kimi-k2").doGenerate({ prompt } as any),
+    ])
+  }
+
+  const lastSent = (gateway: ReturnType<typeof stubGateway>) => ({
+    claude: gateway.seen.findLast((r) => r.path === "/anthropic_passthrough/v1/messages")?.headers.get("x-api-key"),
+    go: gateway.seen.findLast((r) => r.path === "/v1/chat/completions")?.headers.get("authorization"),
+  })
+
+  test("offers Sign in with Pocket ID next to the Virtual Key", async () => {
+    const { host } = signInSetup()
+    await start(host)
+    expect(host.integrations[INTEGRATION_ID].methods).toEqual([
+      { type: "key", label: "Virtual Key" },
+      { id: "pocket-id", type: "oauth", label: "Sign in with Pocket ID" },
+    ])
+  })
+
+  test("signs in through the browser with PKCE, naming the Gateway as the resource", async () => {
+    const { pocketID, host } = signInSetup()
+    await start(host)
+    const before = Date.now()
+    const credential = await host.signIn(pocketID)
+
+    expect(credential).toMatchObject({ type: "oauth", methodID: "pocket-id" })
+    expect(pocketID.accepts(credential.access)).toBe(true)
+    expect(credential.refresh).toEqual(expect.any(String))
+    expect(credential.expires).toBeGreaterThanOrEqual(before + 3_600_000)
+    expect(credential.expires).toBeLessThanOrEqual(Date.now() + 3_600_000)
+    expect(host.pocketID().label(credential)).toBe(pocketID.username)
+
+    const authorize = pocketID.requests.find((r) => r.endpoint === "authorize")!.params
+    expect(authorize.get("code_challenge_method")).toBe("S256")
+    expect(new URL(authorize.get("redirect_uri")!).hostname).toBe("127.0.0.1")
+    expect(pocketID.requests.map((r) => r.endpoint)).toEqual(["authorize", "token"])
+    for (const request of pocketID.requests) expect(request.params.get("resource")).toBe(pocketID.resource)
+  })
+
+  test("refuses a callback whose state does not match", async () => {
+    const { pocketID, host } = signInSetup()
+    await start(host)
+    const authorization = await host.pocketID().authorize({})
+    const callback = authorization.callback.then(
+      () => "signed in",
+      (error: Error) => error.message,
+    )
+
+    expect((await pocketID.approve(authorization.url, { state: "forged" })).status).toBe(400)
+    expect(await callback).toMatch(/state/)
+    expect(pocketID.requests.some((r) => r.endpoint === "token")).toBe(false)
+  })
+
+  test("explains which option is missing when no client ID is set", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 } })
+    await start(host)
+    await expect(host.pocketID().authorize({})).rejects.toThrow(/pocketIDClientID/)
+  })
+
+  test("fills the model list right after sign-in, without a restart", async () => {
+    const { pocketID, gateway, host } = signInSetup()
+    await start(host)
+    expect(host.providers.size).toBe(0)
+
+    const { access } = await host.signIn(pocketID)
+    await eventually(() => expect(host.models.get(CLAUDE_PROVIDER_ID)?.has("claude-sonnet-4-6")).toBe(true))
+    expect(host.models.get(GO_PROVIDER_ID)?.has("kimi-k2")).toBe(true)
+    expect(gateway.seen.findLast((r) => r.path === "/v1/models")!.headers.get("authorization")).toBe(`Bearer ${access}`)
+  })
+
+  test("sends the access token in each SDK's native header", async () => {
+    const { pocketID, gateway, host } = signInSetup()
+    await start(host)
+    const { access } = await host.signIn(pocketID)
+    await eventually(() => expect(host.providers.size).toBe(2))
+
+    expect((await sendBoth(host)).map((r) => r.status)).toEqual(["fulfilled", "fulfilled"])
+    expect(lastSent(gateway)).toEqual({ claude: access, go: `Bearer ${access}` })
+  })
+
+  test("uses a refreshed token for the next request and discovery, without a restart", async () => {
+    const { pocketID, gateway, host } = signInSetup({ refreshMs: 50 })
+    await start(host)
+    const first = await host.signIn(pocketID)
+    await eventually(() => expect(host.providers.size).toBe(2))
+
+    // An hour on, the token is due.
+    host.auth.oauth = { ...host.auth.oauth, expires: Date.now() }
+    expect((await sendBoth(host)).map((r) => r.status)).toEqual(["fulfilled", "fulfilled"])
+
+    const refreshed = host.auth.oauth!
+    expect(refreshed.access).not.toBe(first.access)
+    expect(refreshed.expires).toBeGreaterThan(Date.now() + 3_000_000)
+    expect(host.pocketID().label(refreshed)).toBe(pocketID.username)
+    expect(lastSent(gateway)).toEqual({ claude: refreshed.access, go: `Bearer ${refreshed.access}` })
+    await eventually(() =>
+      expect(gateway.seen.findLast((r) => r.path === "/v1/models")!.headers.get("authorization")).toBe(
+        `Bearer ${refreshed.access}`,
+      ),
+    )
+
+    const refreshes = pocketID.requests.filter((r) => r.params.get("grant_type") === "refresh_token")
+    expect(refreshes).toHaveLength(1)
+    expect(refreshes[0]!.params.get("resource")).toBe(pocketID.resource)
+  })
+
+  // OpenCode 2.0.18 does not lock refreshes, and Pocket ID rotates refresh tokens.
+  test("refreshes once when OpenCode and the plugin both find the token due", async () => {
+    const { pocketID, gateway, host } = signInSetup()
+    await start(host)
+    await host.signIn(pocketID)
+    await eventually(() => expect(host.providers.size).toBe(2))
+    host.auth.oauth = { ...host.auth.oauth, expires: Date.now() }
+
+    const [resolved, request] = await Promise.all([
+      host.resolve(),
+      host.httpRequest({
+        providerID: CLAUDE_PROVIDER_ID,
+        request: new Request(`${gateway.url}/anthropic_passthrough/v1/messages`, { method: "POST", body: "{}" }),
+      }),
+    ])
+    expect(pocketID.requests.filter((r) => r.params.get("grant_type") === "refresh_token")).toHaveLength(1)
+    expect(pocketID.accepts((resolved as any).access)).toBe(true)
+    expect(request.headers.get("x-api-key")).toBe((resolved as any).access)
+  })
+
+  test("never writes tokens to plugin storage", async () => {
+    const { pocketID, host } = signInSetup({ refreshMs: 50 })
+    await start(host)
+    const first = await host.signIn(pocketID)
+    await eventually(() => expect(host.storage.has("catalog")).toBe(true))
+    host.auth.oauth = { ...host.auth.oauth, expires: Date.now() }
+    await host.resolve()
+    await Bun.sleep(120)
+
+    const stored = JSON.stringify([...host.storage.entries()])
+    for (const token of [first.access, first.refresh, host.auth.oauth!.access, host.auth.oauth!.refresh])
+      expect(stored).not.toContain(token)
+  })
+
+  test("asks to sign in again when Pocket ID refuses the refresh", async () => {
+    const { pocketID, host } = signInSetup()
+    await start(host)
+    await host.signIn(pocketID)
+    pocketID.revoke()
+    host.auth.oauth = { ...host.auth.oauth, expires: Date.now() }
+    await expect(host.resolve()).rejects.toThrow(SIGN_IN_AGAIN)
+  })
+
+  test("asks to sign in again when the Gateway rejects the token", async () => {
+    const { pocketID, gateway, host } = signInSetup()
+    await start(host)
+    await host.signIn(pocketID)
+    await eventually(() => expect(host.providers.size).toBe(2))
+
+    // The Gateway Plugin refuses it, as after removal from the Pocket ID group.
+    gateway.state.accept = () => false
+    const results = await sendBoth(host)
+    for (const result of results) {
+      expect(result.status).toBe("rejected")
+      expect(String((result as PromiseRejectedResult).reason?.message)).toMatch(SIGN_IN_AGAIN)
+    }
+  })
+
+  test("leaves a refused Virtual Key's 401 as it was", async () => {
+    const { gateway, host } = signInSetup({ key: VIRTUAL_KEY })
+    await start(host)
+    gateway.state.accept = () => false
+    for (const result of await sendBoth(host)) {
+      expect(result.status).toBe("rejected")
+      const error = (result as PromiseRejectedResult).reason
+      expect(error.statusCode).toBe(401)
+      expect(error.responseBody).toContain("invalid or missing credential")
+      expect(String(error.message)).not.toMatch(SIGN_IN_AGAIN)
+    }
   })
 })

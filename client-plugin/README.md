@@ -10,7 +10,7 @@ An OpenCode 2.x Client Plugin for the Gateway. It replaces `@jonmast/opencode-cl
 - gives Claude models reasoning-effort variants from models.dev's `reasoning_options` too, sent as `output_config.effort`, which Meridian passes to Claude Code as `--effort`. There's no fallback table: models that models.dev lists with budget tokens only, or doesn't know, get no variants.
 - asks for thinking summaries on Claude requests. Current Claude models return thinking blocks with no text unless the request names a `display`, so the plugin sends `x-opencode-thinking: {"type":"adaptive","display":"summarized"}`, which Meridian reads ahead of the body's `thinking`. A request that already carries the header keeps its own. Effort still sets how much the model thinks.
 - caches the catalog in plugin storage and revalidates it in the background (every 5 minutes). When the Gateway or models.dev is down, OpenCode starts with the cached catalog, and known models keep their metadata and variants.
-- authenticates with a **Virtual Key** held by OpenCode (`opencode auth login`). The Anthropic SDK sends it as `x-api-key` and the OpenAI-compatible SDK as `Authorization: Bearer`. The key is never written to the catalog cache.
+- authenticates with a Pocket ID login or a pasted **Virtual Key**, both held by OpenCode (`opencode auth login`). The Anthropic SDK sends the credential as `x-api-key` and the OpenAI-compatible SDK as `Authorization: Bearer`. Neither is ever written to the catalog cache.
 - adds `x-opencode-session` to every request to both providers, so Meridian can resume sessions and opencode.ai can route stickily. On Claude requests it also sends Meridian's OpenCode identity — `x-opencode-agent-mode`, `x-opencode-agent-name` and `x-meridian-source` — so subagents get their own `session#agent` key and the 200k tier, and hidden `title`/`summary` one-shots are detached from the visible conversation instead of advancing it. The `bifrost-claude` provider also carries default headers `x-opencode-agent-mode: subagent` and `x-opencode-agent-name: generate`, for requests from OpenCode's stateless generate API (`POST /api/experimental/generate` and `/generate/text`, used by OpenChamber's session recaps), which runs no plugin hook. Without them Meridian treats each such request as a client without its plugin and warns once per request, since each has a fresh session ID. With them it keys the request `<session>#generate` with the 200k tier, and our patched Meridian (ADR 0003) gives it the 5m cache TTL. A Session request's own headers, set by the `model.request` hook, override the defaults. This relies on OpenCode merging request headers over provider defaults, which it does but doesn't document. Meridian's stock OpenCode plugin only sets headers from hooks, so it leaves these requests plugin-less. A generate request has no `x-request-id`, `x-bf-session-id` or parent Session header either, since those need a per-request value only a hook can give, so Sextant can't join it across the Gateway and Meridian.
 - labels requests to both providers for Sextant (ADR 0005). Each HTTP attempt, retries included, gets a fresh `x-request-id`, which the Gateway's log and Meridian both use as the request's ID. A request in a Session also gets `x-bf-session-id` naming it and, for a subagent's Session, `x-bf-lh-parent-session-id` naming the Session that spawned it, taken from OpenCode's own parent header, which is removed from Claude requests. The Gateway logs these two and never forwards them.
 - waits out a Claude rate limit for as long as Meridian says. Meridian streams the limit as an SSE `error` frame on a 200, so instead of a `Retry-After` header it gives the seconds to wait in the frame's `error.retry_after`. OpenCode only reads the header and would retry on its own backoff (about 80 s in all) before failing. On `bifrost-claude` the plugin's `retry` hook stretches each retry to that wait. It never shortens a longer wait OpenCode chose, never retries what OpenCode gave up on, and leaves errors without the field alone. Meridian caps the wait at 24 h, and interrupting the Session stops it.
@@ -61,6 +61,20 @@ bun run build
 
 Remove `@jonmast/opencode-cliproxyapi` from `plugins` at the same time, and change any `cliproxyapi-*` model references in agent config to `bifrost-claude/<model>` or `opencode-bifrost-go/<model>`.
 
+## Sign in with Pocket ID
+
+```sh
+opencode auth login bifrost
+```
+
+and pick **Sign in with Pocket ID**. OpenCode opens Pocket ID in the browser. Once you approve with your passkey, Pocket ID redirects to a one-off callback server the plugin runs on `127.0.0.1` on a random port. The plugin checks the callback's `state` and exchanges the code (PKCE, S256) for a short-lived access token and a refresh token. Every authorize and token request names the Gateway's API resource (`pocketIDResource`), so each token is issued for the Gateway. OpenCode stores the tokens in its credential store, and the login screen shows the Pocket ID username. The models come in as soon as you're signed in, without a restart.
+
+The access token lasts an hour. OpenCode refreshes it through the plugin whenever it reads the credential within 5 minutes of expiry, both when it resolves a model step and when the plugin reads it for a request. OpenCode 2.0.18 doesn't coordinate those reads, and Pocket ID rotates refresh tokens. So the plugin makes refresh single-flight: two refreshes with the same refresh token at once share one request to Pocket ID. As with a Virtual Key, the current token is read for every HTTP attempt and every discovery.
+
+If Pocket ID refuses the refresh (the login has lapsed or the user was removed from the group), or the Gateway rejects the token with a 401, OpenCode shows a message to sign in with Pocket ID again, not a bare 401. A Virtual Key's 401 is left as it is.
+
+Signing in needs `pocketIDClientID`, the client ID of OpenCode's Pocket ID client. It has no default yet, and without it the sign-in fails with a message naming the option. The device-code login, for SSH sessions with no local browser, is not available yet.
+
 ## Store the Virtual Key
 
 Create a Virtual Key for the client in the Gateway dashboard, then:
@@ -77,6 +91,9 @@ and paste the key. OpenCode stores it in its own credential store. The providers
 |---|---|---|
 | `gatewayURL` | `https://bifrost.homelab.jonmast.com` | Gateway base URL |
 | `quotaURL` | `https://quota.homelab.jonmast.com` | Quota Service base URL |
+| `pocketIDIssuer` | `https://id.jonmast.com` | Pocket ID's issuer URL, from which its OIDC discovery document is fetched |
+| `pocketIDClientID` | none | Client ID of OpenCode's Pocket ID client; needed to sign in with Pocket ID |
+| `pocketIDResource` | `https://bifrost.homelab.jonmast.com` | The Gateway's API resource in Pocket ID, sent as `resource` |
 | `quotaPollMs` | `60000` | How often the TUI checks verdicts for the change toast; `0` turns it off |
 | `quotaTimeoutMs` | `10000` | Timeout for each Quota Service request (`0` means the default) |
 | `modelMetadataURL` | `https://models.dev/api.json` | models.dev-compatible metadata; `false` skips it |
@@ -92,7 +109,7 @@ The Gateway also works with stock OpenCode providers and hand-written model list
 
 ## Develop
 
-Discovery, the reasoning variants and the Quota Service client live in `client-shared/`, shared with the Pi extension; the build bundles them. Install from the repo root, which holds the Bun workspace and its lockfile:
+Discovery, the reasoning variants, the Pocket ID login and the Quota Service client live in `client-shared/`, shared with the Pi extension; the build bundles them. Install from the repo root, which holds the Bun workspace and its lockfile:
 
 ```sh
 bun install
@@ -103,4 +120,4 @@ bun test ./src
 
 The build (`scripts/build.ts`) compiles the TUI half's JSX with OpenTUI's Solid transform and leaves Solid, OpenTUI and `@opencode/plugin` external: OpenCode supplies its own at load time, so the widget runs on the host's Solid runtime. `bunfig.toml` preloads the same transform for the tests, and the widget's test renders it in OpenTUI's test renderer.
 
-The tests start the Client Plugin against a stub Gateway and a stub models.dev over HTTP, and send real SDK requests built from the providers it registers. `scripts/check.sh client-plugin`, from the repo root, runs the same steps CI does (with a frozen lockfile).
+The tests start the Client Plugin against a stub Gateway, a stub models.dev and a stub Pocket ID over HTTP, and send real SDK requests built from the providers it registers. The Pocket ID tests drive the registered `oauth` method's `authorize` and `refresh` as OpenCode would, with the stub standing in for the browser. `scripts/check.sh client-plugin`, from the repo root, runs the same steps CI does (with a frozen lockfile).
