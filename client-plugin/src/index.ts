@@ -11,7 +11,13 @@ import {
   type DiscoveredProvider,
 } from "./catalog.js"
 import { PARENT_SESSION_HEADER, SESSION_HEADER, withRequestID } from "@jonmast/bifrost-client-shared/telemetry"
-import { applyMeridianHeaders, fallbackAgentTraits, meridianRetryAfterMs, type AgentTraits } from "./meridian.js"
+import {
+  applyMeridianHeaders,
+  applyThinkingHeader,
+  fallbackAgentTraits,
+  meridianRetryAfterMs,
+  type AgentTraits,
+} from "./meridian.js"
 
 export const DEFAULT_GATEWAY_URL = "https://bifrost.homelab.jonmast.com"
 export const DEFAULT_QUOTA_URL = "https://quota.homelab.jonmast.com"
@@ -151,6 +157,7 @@ export default Plugin.define({
           kind: request.kind,
           traits: await resolveTraits(request.agent),
         })
+        applyThinkingHeader(request.headers)
       } else if (!hasHeader(request.headers, "x-opencode-session")) {
         request.headers["x-opencode-session"] = request.sessionID
       }

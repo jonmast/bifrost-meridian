@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { applyMeridianHeaders, fallbackAgentTraits, meridianRetryAfterMs } from "./meridian.js"
+import { applyMeridianHeaders, applyThinkingHeader, fallbackAgentTraits, meridianRetryAfterMs } from "./meridian.js"
 
 const primary = { mode: "primary" as const }
 const subagent = { mode: "subagent" as const }
@@ -95,6 +95,20 @@ describe("applyMeridianHeaders", () => {
     expect(fallbackAgentTraits("general").mode).toBe("subagent")
     expect(fallbackAgentTraits("build").mode).toBe("primary")
     expect(fallbackAgentTraits("custom").mode).toBe("primary")
+  })
+})
+
+describe("applyThinkingHeader", () => {
+  test("asks Meridian for summarized adaptive thinking", () => {
+    const headers: Record<string, string> = {}
+    applyThinkingHeader(headers)
+    expect(JSON.parse(headers["x-opencode-thinking"]!)).toEqual({ type: "adaptive", display: "summarized" })
+  })
+
+  test("leaves a thinking config the request already names, case-insensitively", () => {
+    const headers: Record<string, string> = { "X-OpenCode-Thinking": '{"type":"disabled"}' }
+    applyThinkingHeader(headers)
+    expect(headers).toEqual({ "X-OpenCode-Thinking": '{"type":"disabled"}' })
   })
 })
 

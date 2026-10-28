@@ -102,6 +102,22 @@ export function applyMeridianHeaders(
 }
 
 /**
+ * Meridian reads a request's thinking config from `x-opencode-thinking`, ahead
+ * of the body's `thinking`. Current Claude models return thinking blocks with
+ * no text unless a `display` is named, and the Claude variants set only effort,
+ * so this asks for summaries. Effort still sets how much the model thinks.
+ */
+export const THINKING_HEADER = "x-opencode-thinking"
+export const SUMMARIZED_THINKING = JSON.stringify({ type: "adaptive", display: "summarized" })
+
+/** Ask for summarized thinking, unless the request already names its own. */
+export function applyThinkingHeader(headers: Record<string, string>): void {
+  const lower = THINKING_HEADER.toLowerCase()
+  if (Object.keys(headers).some((key) => key.toLowerCase() === lower)) return
+  headers[THINKING_HEADER] = SUMMARIZED_THINKING
+}
+
+/**
  * The wait, in ms, that Meridian put in a failed request's error frame.
  *
  * Meridian streams a rate limit as an SSE `error` frame on a 200 whose headers

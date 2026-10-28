@@ -3,6 +3,7 @@ import { createAnthropic } from "@ai-sdk/anthropic"
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible"
 import { PARENT_SESSION_HEADER, REQUEST_ID_HEADER, SESSION_HEADER } from "@jonmast/bifrost-client-shared/telemetry"
 import plugin, { CLAUDE_PROVIDER_ID, GO_PROVIDER_ID, INTEGRATION_ID } from "./index.js"
+import { SUMMARIZED_THINKING, THINKING_HEADER } from "./meridian.js"
 
 const VIRTUAL_KEY = "sk-bf-test-key"
 
@@ -362,6 +363,7 @@ describe("Client Plugin", () => {
       "x-session-id": "ses_1",
       "x-opencode-agent-name": "build",
       "x-opencode-agent-mode": "primary",
+      [THINKING_HEADER]: SUMMARIZED_THINKING,
       [SESSION_HEADER]: "ses_1",
     })
 
@@ -377,6 +379,7 @@ describe("Client Plugin", () => {
       "x-meridian-source": "subagent-title",
       "x-opencode-agent-name": "title",
       "x-opencode-agent-mode": "subagent",
+      [THINKING_HEADER]: SUMMARIZED_THINKING,
     })
 
     // Stale or spoofed control headers are replaced, not trusted.
@@ -420,6 +423,7 @@ describe("Client Plugin", () => {
     expect(sent.headers.get("x-opencode-agent-mode")).toBe("subagent")
     expect(sent.headers.get("x-opencode-agent-name")).toBe("heavy")
     expect(sent.headers.get("x-opencode-session")).toBe("ses_1")
+    expect(sent.headers.get(THINKING_HEADER)).toBe(SUMMARIZED_THINKING)
   })
 
   test("names the Session and its parent for the Gateway's log, never in Meridian's parent header", async () => {
