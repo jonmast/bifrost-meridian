@@ -209,7 +209,9 @@ func TestPocketIDTokenSwappedForVirtualKey(t *testing.T) {
 	// the first request after a change reaches Bifrost with the stale value and
 	// Bifrost refuses it itself (403 inactive, 401 unknown). That response makes
 	// the Plugin drop the value, so the next request is refused by the Plugin
-	// after one refetch.
+	// after one refetch. Bifrost keeps accepting a renamed key's value, so that
+	// first request succeeds; governance resolving the value under its new name
+	// tells the Plugin to refetch.
 	t.Run("Virtual Key changes are picked up", func(t *testing.T) {
 		const pluginMessage = "no active Virtual Key is mapped to this Pocket ID user and client"
 		token := mint(map[string]any{"client_id": pocketIDClientPi})
@@ -244,6 +246,12 @@ func TestPocketIDTokenSwappedForVirtualKey(t *testing.T) {
 
 		gw.UpdateVirtualKey(pocketIDClientPi, map[string]any{"is_active": true})
 		expectStatus("reactivated key", http.StatusOK)
+
+		gw.UpdateVirtualKey(pocketIDClientPi, map[string]any{"name": pocketIDClientPi + "-renamed"})
+		expectStatus("renamed key", http.StatusOK)
+		expectPluginRefusal("renamed key, refetched")
+		gw.UpdateVirtualKey(pocketIDClientPi+"-renamed", map[string]any{"name": pocketIDClientPi})
+		expectStatus("renamed key back", http.StatusOK)
 
 		before := upstreamCalls()
 		gw.DeleteVirtualKey(pocketIDClientPi)

@@ -499,28 +499,50 @@ func (g *Gateway) startGateway(ctx context.Context, nw *testcontainers.DockerNet
 	g.URL = endpoint
 }
 
+// manage calls the management API with the setup token and returns the body of
+// an accepted response. Path is relative to the Gateway, such as
+// /api/governance/virtual-keys.
+func (g *Gateway) manage(method, path string, body any, okStatuses ...int) []byte {
+	t := g.t
+	t.Helper()
+	var reader io.Reader
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		reader = bytes.NewReader(encoded)
+	}
+	req, err := http.NewRequest(method, g.URL+path, reader)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	// Dashboard auth is off, so the setup lock requires the bootstrap token.
+	req.Header.Set("X-Bifrost-Setup-Token", setupToken)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if len(okStatuses) == 0 {
+		okStatuses = []int{http.StatusOK}
+	}
+	if !slices.Contains(okStatuses, resp.StatusCode) {
+		t.Fatalf("%s %s: %s: %s", method, path, resp.Status, raw)
+	}
+	return raw
+}
+
 // CreateVirtualKey creates a Virtual Key through the management API, as the
 // operator would in the dashboard, and returns its value.
 func (g *Gateway) CreateVirtualKey(name string) string {
 	t := g.t
 	t.Helper()
-	body, _ := json.Marshal(map[string]any{"name": name, "allow_all_providers": true})
-	req, err := http.NewRequest("POST", g.URL+"/api/governance/virtual-keys", bytes.NewReader(body))
-	if err != nil {
-		t.Fatalf("create Virtual Key: %v", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	// Dashboard auth is off, so the setup lock requires the bootstrap token.
-	req.Header.Set("X-Bifrost-Setup-Token", setupToken)
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		t.Fatalf("create Virtual Key: %v", err)
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("create Virtual Key: %s: %s", resp.Status, raw)
-	}
+	raw := g.manage(http.MethodPost, "/api/governance/virtual-keys", map[string]any{"name": name, "allow_all_providers": true})
 	var out struct {
 		VirtualKey struct {
 			Value string `json:"value"`
@@ -537,21 +559,7 @@ func (g *Gateway) CreateVirtualKey(name string) string {
 func (g *Gateway) virtualKeyID(name string) string {
 	t := g.t
 	t.Helper()
-	endpoint := g.URL + "/api/governance/virtual-keys?search=" + url.QueryEscape(name) + "&limit=100"
-	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
-	if err != nil {
-		t.Fatalf("find Virtual Key %q: %v", name, err)
-	}
-	req.Header.Set("X-Bifrost-Setup-Token", setupToken)
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		t.Fatalf("find Virtual Key %q: %v", name, err)
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("find Virtual Key %q: %s: %s", name, resp.Status, raw)
-	}
+	raw := g.manage(http.MethodGet, "/api/governance/virtual-keys?search="+url.QueryEscape(name)+"&limit=100", nil)
 	var out struct {
 		VirtualKeys []struct {
 			ID   string `json:"id"`
@@ -574,47 +582,15 @@ func (g *Gateway) virtualKeyID(name string) string {
 // operator would in the dashboard. changes is the JSON body, such as
 // {"is_active": false} or {"name": "renamed"}.
 func (g *Gateway) UpdateVirtualKey(name string, changes map[string]any) {
-	t := g.t
-	t.Helper()
-	body, _ := json.Marshal(changes)
-	endpoint := g.URL + "/api/governance/virtual-keys/" + url.PathEscape(g.virtualKeyID(name))
-	req, err := http.NewRequest(http.MethodPut, endpoint, bytes.NewReader(body))
-	if err != nil {
-		t.Fatalf("update Virtual Key %q: %v", name, err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Bifrost-Setup-Token", setupToken)
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		t.Fatalf("update Virtual Key %q: %v", name, err)
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("update Virtual Key %q: %s: %s", name, resp.Status, raw)
-	}
+	g.t.Helper()
+	g.manage(http.MethodPut, "/api/governance/virtual-keys/"+url.PathEscape(g.virtualKeyID(name)), changes)
 }
 
 // DeleteVirtualKey deletes a Virtual Key through the management API, as the
 // operator would in the dashboard.
 func (g *Gateway) DeleteVirtualKey(name string) {
-	t := g.t
-	t.Helper()
-	endpoint := g.URL + "/api/governance/virtual-keys/" + url.PathEscape(g.virtualKeyID(name))
-	req, err := http.NewRequest(http.MethodDelete, endpoint, nil)
-	if err != nil {
-		t.Fatalf("delete Virtual Key %q: %v", name, err)
-	}
-	req.Header.Set("X-Bifrost-Setup-Token", setupToken)
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		t.Fatalf("delete Virtual Key %q: %v", name, err)
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("delete Virtual Key %q: %s: %s", name, resp.Status, raw)
-	}
+	g.t.Helper()
+	g.manage(http.MethodDelete, "/api/governance/virtual-keys/"+url.PathEscape(g.virtualKeyID(name)), nil, http.StatusOK, http.StatusNoContent)
 }
 
 // Log polls the management API for the request log with ID id, as Sextant
