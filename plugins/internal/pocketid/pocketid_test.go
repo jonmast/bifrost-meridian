@@ -152,6 +152,13 @@ func (f *fakeIssuer) publish(kid string, key *rsa.PublicKey) {
 	f.keys[kid] = key
 }
 
+// unpublish removes a signing key, as a rotation that drops the old kid would.
+func (f *fakeIssuer) unpublish(kid string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.keys, kid)
+}
+
 // stallJWKS makes JWKS responses wait until the returned release function runs.
 func (f *fakeIssuer) stallJWKS(t *testing.T) (release func()) {
 	t.Helper()
@@ -738,6 +745,23 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// keyClock pins the signing-key cache's clock to start and returns advance,
+// which moves it forward.
+func (h *harness) keyClock(start time.Time) (advance func(time.Duration)) {
+	var mu sync.Mutex
+	now := start
+	pocketid.SetKeyClock(h.plugin, func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	})
+	return func(d time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		now = now.Add(d)
 	}
 }
 
@@ -1940,6 +1964,131 @@ func TestRotatedSigningKeyIsFetched(t *testing.T) {
 	}
 	if n := h.issuer.jwksRequestsSeen(); n != 2 {
 		t.Fatalf("JWKS requests = %d, want 2 after rotation", n)
+	}
+}
+
+func TestSigningKeysAreRefetchedOnceTheyAreAnHourOld(t *testing.T) {
+	h := newHarness(t)
+	advance := h.keyClock(time.Now())
+
+	if resp := h.callWithToken(h.token(func(c *tokenClaims) { c.ID = "warm" })); resp != nil {
+		t.Fatalf("warm response = %+v, want nil", resp)
+	}
+	if n := h.issuer.jwksRequestsSeen(); n != 1 {
+		t.Fatalf("JWKS requests = %d, want 1", n)
+	}
+
+	// Each token needs a distinct jti, or the checked-token cache answers
+	// without touching the key source.
+	advance(time.Hour - time.Second)
+	req := newRequest(map[string]string{"Authorization": "Bearer " + h.token(func(c *tokenClaims) { c.ID = "just-before-the-hour" })})
+	if resp := h.call(req); resp != nil {
+		t.Fatalf("response just before the hour = %+v, want nil", resp)
+	}
+	if got := req.Headers["x-bf-vk"]; got != teamA.value {
+		t.Fatalf("x-bf-vk = %q, want %q", got, teamA.value)
+	}
+	if n := h.issuer.jwksRequestsSeen(); n != 1 {
+		t.Fatalf("JWKS requests = %d, want the cached keys to keep serving just before the hour", n)
+	}
+
+	advance(time.Second)
+	req = newRequest(map[string]string{"Authorization": "Bearer " + h.token(func(c *tokenClaims) { c.ID = "at-the-hour" })})
+	if resp := h.call(req); resp != nil {
+		t.Fatalf("response at the hour = %+v, want nil", resp)
+	}
+	if got := req.Headers["x-bf-vk"]; got != teamA.value {
+		t.Fatalf("x-bf-vk = %q, want %q", got, teamA.value)
+	}
+	if n := h.issuer.jwksRequestsSeen(); n != 2 {
+		t.Fatalf("JWKS requests = %d, want exactly one refetch at the hour", n)
+	}
+
+	// The refetch reset the keys' age, so the next token fetches nothing.
+	req = newRequest(map[string]string{"Authorization": "Bearer " + h.token(func(c *tokenClaims) { c.ID = "after-the-refetch" })})
+	if resp := h.call(req); resp != nil {
+		t.Fatalf("response after the refetch = %+v, want nil", resp)
+	}
+	if got := req.Headers["x-bf-vk"]; got != teamA.value {
+		t.Fatalf("x-bf-vk = %q, want %q", got, teamA.value)
+	}
+	if n := h.issuer.jwksRequestsSeen(); n != 2 {
+		t.Fatalf("JWKS requests = %d, want no refetch after the age was reset", n)
+	}
+}
+
+func TestHourlyRefetchPicksUpARotatedKeySet(t *testing.T) {
+	h := newHarness(t)
+	advance := h.keyClock(time.Now())
+
+	if resp := h.callWithToken(h.token(func(c *tokenClaims) { c.ID = "before-rotation" })); resp != nil {
+		t.Fatalf("warm response = %+v, want nil", resp)
+	}
+	if n := h.issuer.jwksRequestsSeen(); n != 1 {
+		t.Fatalf("JWKS requests = %d, want 1", n)
+	}
+
+	h.issuer.unpublish("key-1")
+	h.issuer.publish("key-3", &keys().other.PublicKey)
+	advance(time.Hour)
+
+	oldClaims := h.defaultMapClaims()
+	oldClaims["jti"] = "signed-with-the-old-key"
+	resp := h.callWithToken(h.sign(jwt.SigningMethodRS256, keys().primary, "key-1", oldClaims))
+	if resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("old kid response = %+v, want 401", resp)
+	}
+	if got := decodeErrorBody(t, resp).Error.Message; got != "invalid Pocket ID token: unknown signing key" {
+		t.Fatalf("old kid message = %q, want unknown signing key", got)
+	}
+	if n := h.issuer.jwksRequestsSeen(); n != 2 {
+		t.Fatalf("JWKS requests = %d, want the hourly refetch", n)
+	}
+
+	newClaims := h.defaultMapClaims()
+	newClaims["jti"] = "signed-with-the-new-key"
+	req := newRequest(map[string]string{"Authorization": "Bearer " + h.sign(jwt.SigningMethodRS256, keys().other, "key-3", newClaims)})
+	if resp := h.call(req); resp != nil {
+		t.Fatalf("new kid response = %+v, want nil", resp)
+	}
+	if got := req.Headers["x-bf-vk"]; got != teamA.value {
+		t.Fatalf("x-bf-vk = %q, want %q", got, teamA.value)
+	}
+	if n := h.issuer.jwksRequestsSeen(); n != 2 {
+		t.Fatalf("JWKS requests = %d, want no further fetch for the new kid", n)
+	}
+}
+
+func TestHourlyRefetchFailureKeepsCachedKeysServing(t *testing.T) {
+	h := newHarness(t)
+	advance := h.keyClock(time.Now())
+
+	if resp := h.callWithToken(h.token(func(c *tokenClaims) { c.ID = "warm" })); resp != nil {
+		t.Fatalf("warm response = %+v, want nil", resp)
+	}
+	if n := h.issuer.jwksRequestsSeen(); n != 1 {
+		t.Fatalf("JWKS requests = %d, want 1", n)
+	}
+
+	h.issuer.close()
+	advance(time.Hour)
+
+	req := newRequest(map[string]string{"Authorization": "Bearer " + h.token(func(c *tokenClaims) { c.ID = "stale-key-during-outage" })})
+	if resp := h.call(req); resp != nil {
+		t.Fatalf("cached-key response = %+v, want the stale key to keep serving", resp)
+	}
+	if got := req.Headers["x-bf-vk"]; got != teamA.value {
+		t.Fatalf("x-bf-vk = %q, want %q", got, teamA.value)
+	}
+
+	// An unknown kid during the outage is the issuer's failure, not a 401.
+	resp := h.callWithToken(h.sign(jwt.SigningMethodRS256, keys().primary, "key-unknown", h.defaultMapClaims()))
+	if resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("unknown kid response = %+v, want 503", resp)
+	}
+	reasons := h.rejectionReasons()
+	if len(reasons) != 1 || !strings.Contains(reasons[0], "issuer unavailable") {
+		t.Fatalf("logged reasons = %v, want the issuer failure", reasons)
 	}
 }
 

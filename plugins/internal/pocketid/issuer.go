@@ -48,6 +48,10 @@ type keySource struct {
 	issuer string
 	client *http.Client
 
+	// clock reads the current time; nil means time.Now. Tests pin it through
+	// SetKeyClock in export_test.go.
+	clock func() time.Time
+
 	mu          sync.Mutex
 	keys        map[string]*rsa.PublicKey
 	fetchedAt   time.Time
@@ -63,7 +67,7 @@ func (s *keySource) verificationKeys(ctx context.Context, token *jwt.Token) (any
 	kid, _ := token.Header["kid"].(string)
 
 	keys, fetchedAt, lastAttempt, lastErr := s.snapshot()
-	now := time.Now()
+	now := s.now()
 
 	// A token without a kid needs the complete set, and an unknown kid may
 	// mean rotation. Both are worth a refetch once the keys are old or the kid
@@ -121,6 +125,14 @@ func (s *keySource) verificationKeys(ctx context.Context, token *jwt.Token) (any
 	return nil, unknownSigningKey(kid)
 }
 
+// now reads the injected clock, defaulting to time.Now.
+func (s *keySource) now() time.Time {
+	if s.clock == nil {
+		return time.Now()
+	}
+	return s.clock()
+}
+
 // snapshot reads the cache state under the lock. The keys map is replaced, not
 // mutated, so the caller can read it after unlocking.
 func (s *keySource) snapshot() (keys map[string]*rsa.PublicKey, fetchedAt, lastAttempt time.Time, lastErr error) {
@@ -160,7 +172,7 @@ func (s *keySource) fetchAndStore(ctx context.Context, refetch bool) (map[string
 	// A caller that read the state before another caller's fetch finished
 	// reuses that fetch's outcome instead of starting a second one.
 	s.mu.Lock()
-	if withinThrottle(s.lastAttempt, time.Now()) || (!refetch && s.keys != nil) {
+	if withinThrottle(s.lastAttempt, s.now()) || (!refetch && s.keys != nil) {
 		keys, err := s.keys, s.lastErr
 		s.mu.Unlock()
 		if err != nil {
@@ -171,7 +183,7 @@ func (s *keySource) fetchAndStore(ctx context.Context, refetch bool) (map[string
 	s.mu.Unlock()
 
 	keys, err := s.fetchSigningKeys(ctx)
-	now := time.Now()
+	now := s.now()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
