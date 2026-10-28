@@ -106,6 +106,50 @@ describe("device code login", () => {
     expect(sleeps.slice(1).every((ms) => ms === 7000)).toBe(true)
   })
 
+  test("retries a poll that gets a 5xx at the same interval", async () => {
+    const pocketID = setup({ deviceInterval: 2 })
+    const sleeps: number[] = []
+    pocketID.failPolls(2)
+    const login = await startDeviceLogin(config(pocketID), { sleep: recordingSleep(sleeps) })
+
+    await eventually(() => expect(tokenPolls(pocketID).length).toBeGreaterThanOrEqual(3))
+    pocketID.approveDevice(login.userCode)
+    await login.tokens
+
+    expect(sleeps.every((ms) => ms === 2000)).toBe(true)
+  })
+
+  test("retries a poll that fails on the network", async () => {
+    const pocketID = setup()
+    const realFetch = globalThis.fetch
+    let failures = 2
+    globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+      if (failures > 0 && new URLSearchParams(String(init?.body)).get("grant_type") === DEVICE_GRANT) {
+        failures -= 1
+        throw new TypeError("fetch failed")
+      }
+      return realFetch(input, init)
+    }, realFetch)
+    cleanups.push(() => {
+      globalThis.fetch = realFetch
+    })
+    const login = await startDeviceLogin(config(pocketID), { sleep: recordingSleep([]) })
+
+    await eventually(() => expect(tokenPolls(pocketID).length).toBeGreaterThan(0))
+    expect(failures).toBe(0)
+    pocketID.approveDevice(login.userCode)
+    expect(pocketID.accepts((await login.tokens).access)).toBe(true)
+  })
+
+  test("keeps retrying failed polls until the code expires", async () => {
+    const pocketID = setup({ deviceExpiresIn: 1, deviceInterval: 0.2 })
+    pocketID.failPolls(Number.MAX_SAFE_INTEGER)
+    const login = await startDeviceLogin(config(pocketID), { sleep: (ms) => Bun.sleep(ms) })
+
+    await expect(login.tokens).rejects.toThrow(/expired/)
+    expect(tokenPolls(pocketID).length).toBeGreaterThan(1)
+  })
+
   test("rejects when the user denies the sign-in", async () => {
     const pocketID = setup()
     const login = await startDeviceLogin(config(pocketID), { sleep: recordingSleep([]) })

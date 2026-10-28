@@ -115,6 +115,8 @@ export type StubPocketID = {
   expireDevice(userCode: string): void
   /** The next `times` (default 1) device-code polls are answered with 400 slow_down. */
   slowDown(times?: number): void
+  /** The next `times` (default 1) device-code polls are answered with 503 and no OAuth error. */
+  failPolls(times?: number): void
   /** From now on every refresh is refused with 400 invalid_grant. */
   revoke(): void
   /** Whether a token is a live access token issued by this stub. */
@@ -139,6 +141,7 @@ export function stubPocketID(
   const devices = new Map<string, { userCode: string; resource: string; status: DeviceStatus }>()
   let revoked = false
   let slowDowns = 0
+  let failedPolls = 0
   let counter = 0
 
   const server = Bun.serve({
@@ -221,6 +224,10 @@ export function stubPocketID(
         if (grant === "urn:ietf:params:oauth:grant-type:device_code") {
           const entry = devices.get(params.get("device_code") ?? "")
           if (!entry) return oauthError(400, "invalid_grant")
+          if (failedPolls > 0) {
+            failedPolls -= 1
+            return new Response("unavailable", { status: 503 })
+          }
           if (slowDowns > 0) {
             slowDowns -= 1
             return oauthError(400, "slow_down")
@@ -297,6 +304,9 @@ export function stubPocketID(
     },
     slowDown(times = 1) {
       slowDowns = times
+    },
+    failPolls(times = 1) {
+      failedPolls = times
     },
     revoke() {
       revoked = true

@@ -280,9 +280,10 @@ export async function startDeviceLogin(
           DEFAULT_REQUEST_TIMEOUT_MS,
           signal,
         )
-      } catch (error) {
+      } catch {
+        // A network error, like a 5xx, is retried at the same interval until the code expires.
         throwIfCancelled(signal)
-        throw error
+        continue
       }
       const { response, body } = result
       if (response.ok) return parseTokens(body)
@@ -293,6 +294,7 @@ export async function startDeviceLogin(
       }
       if (body.error === "access_denied") throw new Error("Pocket ID sign-in was denied")
       if (body.error === "expired_token") throw new Error(DEVICE_CODE_EXPIRED)
+      if (response.status >= 500) continue
       throw requestError("token request", response.status, body)
     }
   })()

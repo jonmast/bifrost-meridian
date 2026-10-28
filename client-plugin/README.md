@@ -75,7 +75,7 @@ If Pocket ID refuses the refresh (the login has lapsed or the user was removed f
 
 Signing in needs `pocketIDClientID`, the client ID of OpenCode's Pocket ID client. It has no default yet, and without it the sign-in fails with a message naming the option.
 
-On SSH, where there's no browser to open, pick **Device code** in the sign-in form. OpenCode shows a code and Pocket ID's verification URL; enter the code on any phone or laptop, and the plugin polls Pocket ID until you approve, honouring the interval Pocket ID asks for and backing off when it says `slow_down`. A denied or expired code ends the login with an error. The tokens are the same as a browser login's: the same `resource`, with the same refresh and headers.
+On SSH, where there's no browser to open, pick **Device code** in the sign-in form. OpenCode shows a code and Pocket ID's verification URL; enter the code on any phone or laptop, and the plugin polls Pocket ID until you approve, honouring the interval Pocket ID asks for and backing off when it says `slow_down`. A poll that fails on the network or with a 5xx is retried at the same interval. A denied or expired code ends the login with an error. OpenCode gives plugins no way to cancel the login, so closing the form leaves the plugin polling until the code expires. The tokens are the same as a browser login's: the same `resource`, with the same refresh and headers.
 
 ## Store the Virtual Key
 
