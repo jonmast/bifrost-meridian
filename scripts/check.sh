@@ -73,7 +73,7 @@ esac
 case " $tools " in *" docker "*)
 	# Rootless Podman: point Docker clients and testcontainers at its socket.
 	podman_sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/podman/podman.sock"
-	if [ -z "${DOCKER_HOST:-}" ] && [ ! -S /var/run/docker.sock ] && [ -S "$podman_sock" ]; then
+	if [ -z "${DOCKER_HOST:-}" ] && [ ! -w /var/run/docker.sock ] && [ -S "$podman_sock" ]; then
 		export DOCKER_HOST="unix://$podman_sock"
 		export TESTCONTAINERS_RYUK_DISABLED="${TESTCONTAINERS_RYUK_DISABLED:-true}"
 	fi

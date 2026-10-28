@@ -9,7 +9,8 @@
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
-      # Docker or Podman comes from the host: it needs a running daemon or socket.
+      # Docker comes from the host. On Linux the shell also carries rootless
+      # Podman, whose API socket (`podman system service`) stands in for it.
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [
@@ -22,7 +23,7 @@
             yq-go
             git
             gnumake
-          ];
+          ] ++ lib.optionals stdenv.hostPlatform.isLinux [ podman ];
         };
       });
     };
