@@ -2,16 +2,16 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { Api, Model, Provider } from "@earendil-works/pi-ai"
+import type { Api, AuthEvent, Credential, Model, Provider } from "@earendil-works/pi-ai"
 import { createModels, InMemoryCredentialStore } from "@earendil-works/pi-ai/compat"
 import { PARENT_SESSION_HEADER, REQUEST_ID_HEADER, SESSION_HEADER } from "@jonmast/bifrost-client-shared/telemetry"
-import { eventually, quotaBody, stubQuota } from "@jonmast/bifrost-client-shared/testing"
-import { CATALOG_FILE, createBifrostExtension, OPTIONS_FILE, PROVIDER_ID } from "./index.js"
+import { eventually, quotaBody, stubPocketID, stubQuota, type StubPocketID } from "@jonmast/bifrost-client-shared/testing"
+import { CATALOG_FILE, createBifrostExtension, KEY_ENV, OPTIONS_FILE, PROVIDER_ID } from "./index.js"
 
 const VIRTUAL_KEY = "sk-bf-test-key"
 
 // Silence the extension's transition logging.
-spyOn(console, "warn").mockImplementation(() => {})
+const warn = spyOn(console, "warn").mockImplementation(() => {})
 
 type Seen = { method: string; path: string; headers: Headers; body: any }
 
@@ -56,7 +56,11 @@ function sse(frames: string[]) {
 function stubGateway(models: string[]) {
   const seen: Seen[] = []
   let server: ReturnType<typeof Bun.serve> | undefined
-  const state = { models, requireKey: undefined as string | undefined }
+  const state = {
+    models,
+    requireKey: undefined as string | undefined,
+    accept: undefined as ((credential: string | undefined) => boolean) | undefined,
+  }
   const start = (port = 0) => {
     server = Bun.serve({
       port,
@@ -64,6 +68,10 @@ function stubGateway(models: string[]) {
         const url = new URL(req.url)
         const body = req.method === "POST" ? await req.json() : undefined
         seen.push({ method: req.method, path: url.pathname, headers: req.headers, body })
+        if (state.accept) {
+          const sent = req.headers.get("x-api-key") ?? req.headers.get("authorization")?.replace(/^Bearer\s+/i, "")
+          if (!state.accept(sent ?? undefined)) return Response.json({ error: "unauthorized" }, { status: 401 })
+        }
         if (url.pathname === "/v1/models") {
           if (state.requireKey && req.headers.get("authorization") !== `Bearer ${state.requireKey}`) {
             return new Response("unauthorized", { status: 401 })
@@ -214,14 +222,17 @@ async function load(input: {
   options?: Record<string, unknown>
   env?: Record<string, string | undefined>
   storedKey?: string | null
+  stored?: () => Credential | undefined
 }) {
   const storedKey = input.storedKey === null ? undefined : (input.storedKey ?? VIRTUAL_KEY)
+  const storedCredential =
+    input.stored ?? (() => (storedKey === undefined ? undefined : { type: "api_key", key: storedKey }))
   const pi = fakePi()
   const extension = createBifrostExtension({
     agentDir: input.agentDir,
     options: input.options,
     env: input.env ?? {},
-    storedKey: () => storedKey,
+    storedCredential,
   })
   await extension(pi.api as any)
   cleanups.push(pi.shutdown)
@@ -229,9 +240,15 @@ async function load(input: {
 }
 
 /** Sends one request through the registered provider the way Pi does: Models resolves auth, then streams. */
-async function send(pi: ReturnType<typeof fakePi>, modelID: string, options: Record<string, unknown> = {}) {
+async function send(
+  pi: ReturnType<typeof fakePi>,
+  modelID: string,
+  options: Record<string, unknown> = {},
+  input: { credential?: Credential; throwOnError?: boolean } = {},
+) {
   const credentials = new InMemoryCredentialStore()
-  await credentials.modify(PROVIDER_ID, async () => ({ type: "api_key", key: VIRTUAL_KEY }))
+  const credential = input.credential ?? { type: "api_key", key: VIRTUAL_KEY }
+  await credentials.modify(PROVIDER_ID, async () => credential)
   const models = createModels({ credentials })
   models.setProvider(pi.provider())
   const model = pi.model(modelID)
@@ -241,7 +258,7 @@ async function send(pi: ReturnType<typeof fakePi>, modelID: string, options: Rec
     { messages: [{ role: "user", content: "hello", timestamp: Date.now() }] },
     options,
   )
-  if (message.stopReason === "error") throw new Error(message.errorMessage)
+  if (message.stopReason === "error" && input.throwOnError !== false) throw new Error(message.errorMessage)
   return message
 }
 
@@ -522,5 +539,230 @@ describe("Quota", () => {
     await pi.startSession("ses_child")
     await Bun.sleep(60)
     expect(quota.calls).toEqual([])
+  })
+})
+
+describe("Pocket ID sign-in", () => {
+  const SIGN_IN_AGAIN = /sign in with Pocket ID again/i
+
+  /** setup() plus an in-process Pocket ID, its options and a Gateway that accepts its tokens. */
+  function pocketIDSetup() {
+    const base = setup()
+    const pocketID = stubPocketID()
+    cleanups.push(pocketID.stop)
+    base.gateway.state.accept = (credential) => credential === VIRTUAL_KEY || pocketID.accepts(credential)
+    return {
+      ...base,
+      pocketID,
+      options: {
+        ...base.options,
+        pocketIDIssuer: pocketID.issuer,
+        pocketIDClientID: pocketID.clientID,
+        pocketIDResource: pocketID.resource,
+      },
+    }
+  }
+
+  /** A fresh agent directory, as a Pi started before any catalog was cached. */
+  function freshAgentDir() {
+    const agentDir = mkdtempSync(join(tmpdir(), "pi-bifrost-"))
+    cleanups.push(() => rmSync(agentDir, { recursive: true, force: true }))
+    return agentDir
+  }
+
+  /** Runs the provider's browser login; the notify callback acts as the browser, approving the URL. */
+  async function signIn(pi: ReturnType<typeof fakePi>, pocketID: StubPocketID) {
+    const events: AuthEvent[] = []
+    let approved: Promise<Response> | undefined
+    let prompted = false
+    const credential = await pi.provider().auth.oauth!.login({
+      signal: new AbortController().signal,
+      prompt: async () => {
+        prompted = true
+        throw new Error("unexpected prompt")
+      },
+      notify: (event) => {
+        events.push(event)
+        if (event.type === "auth_url") approved = pocketID.approve(event.url)
+      },
+    })
+    if (!approved) throw new Error("login never reported an auth_url")
+    expect((await approved).status).toBe(200)
+    return { credential, events, prompted: () => prompted }
+  }
+
+  const refreshGrants = (pocketID: StubPocketID) =>
+    pocketID.requests.filter((request) => request.params.get("grant_type") === "refresh_token")
+
+  test("signs in through the browser with PKCE, naming the Gateway as the resource", async () => {
+    const { pocketID, agentDir, options } = pocketIDSetup()
+    const pi = await load({ agentDir, options })
+    const { credential, events, prompted } = await signIn(pi, pocketID)
+
+    expect(prompted()).toBe(false)
+    const authorizeURLs = events.flatMap((event) => (event.type === "auth_url" ? [event.url] : []))
+    expect(authorizeURLs).toHaveLength(1)
+    const notified = new URL(authorizeURLs[0]!)
+    expect(notified.pathname).toBe("/authorize")
+    expect(notified.searchParams.get("code_challenge_method")).toBe("S256")
+
+    expect(credential).toMatchObject({ type: "oauth", username: pocketID.username })
+    expect(pocketID.accepts(credential.access)).toBe(true)
+    expect(pocketID.requests.map((request) => request.endpoint)).toEqual(["authorize", "token"])
+    for (const request of pocketID.requests) expect(request.params.get("resource")).toBe(pocketID.resource)
+    const authorize = pocketID.requests[0]!.params
+    expect(authorize.get("code_challenge_method")).toBe("S256")
+    expect(authorize.get("code_challenge")).toEqual(expect.any(String))
+    expect(new URL(authorize.get("redirect_uri")!).hostname).toBe("127.0.0.1")
+  })
+
+  test("fills the model list right after sign-in, without a restart", async () => {
+    const { gateway, pocketID, agentDir, options } = pocketIDSetup()
+    gateway.state.accept = (credential) => pocketID.accepts(credential)
+    const pi = await load({ agentDir, options, storedKey: null })
+    expect(pi.models()).toEqual([])
+
+    const { credential } = await signIn(pi, pocketID)
+    await eventually(() => expect(pi.model("anthropic/claude-sonnet-4-6")).toBeDefined())
+    expect(pi.model("opencode-go/kimi-k2")).toBeDefined()
+    expect(gateway.requests("/v1/models").at(-1)!.headers.get("authorization")).toBe(`Bearer ${credential.access}`)
+  })
+
+  test("refreshes into a new credential and derives the request auth", async () => {
+    const { pocketID, agentDir, options } = pocketIDSetup()
+    const pi = await load({ agentDir, options })
+    const { credential } = await signIn(pi, pocketID)
+
+    const auth = pi.provider().auth.oauth!
+    const expired = { ...credential, expires: Date.now() - 1_000 }
+    const refreshed = await auth.refresh(expired, new AbortController().signal)
+    expect(refreshed.access).not.toBe(credential.access)
+    expect(pocketID.accepts(refreshed.access)).toBe(true)
+    expect(refreshed.refresh).not.toBe(credential.refresh)
+    expect(refreshed.username).toBe(pocketID.username)
+    expect(await auth.toAuth(refreshed)).toEqual({ apiKey: refreshed.access })
+    expect(refreshGrants(pocketID)).toHaveLength(1)
+    expect(refreshGrants(pocketID)[0]!.params.get("resource")).toBe(pocketID.resource)
+  })
+
+  test("sends a stored Pocket ID token in each SDK's native header", async () => {
+    const { gateway, pocketID, agentDir, options } = pocketIDSetup()
+    const pi = await load({ agentDir, options })
+    const { credential } = await signIn(pi, pocketID)
+
+    await send(pi, "anthropic/claude-sonnet-4-6", {}, { credential })
+    await send(pi, "opencode-go/glm-5.3", {}, { credential })
+    const claude = gateway.requests("/anthropic_passthrough/v1/messages").at(-1)!
+    const go = gateway.requests("/v1/chat/completions").at(-1)!
+    expect(claude.headers.get("x-api-key")).toBe(credential.access)
+    expect(go.headers.get("authorization")).toBe(`Bearer ${credential.access}`)
+  })
+
+  test("refreshes an expired stored token before the request", async () => {
+    const { gateway, pocketID, agentDir, options } = pocketIDSetup()
+    const pi = await load({ agentDir, options })
+    const { credential } = await signIn(pi, pocketID)
+
+    const expired = { ...credential, expires: Date.now() - 1_000 }
+    await send(pi, "anthropic/claude-sonnet-4-6", {}, { credential: expired })
+    const sent = gateway.requests("/anthropic_passthrough/v1/messages").at(-1)!.headers.get("x-api-key")
+    expect(sent).not.toBe(credential.access)
+    expect(pocketID.accepts(sent)).toBe(true)
+    expect(refreshGrants(pocketID)).toHaveLength(1)
+  })
+
+  test("discovers with the stored token, refreshing it first when expired", async () => {
+    const first = pocketIDSetup()
+    const firstPi = await load({ agentDir: first.agentDir, options: first.options })
+    const beforeSignIn = first.gateway.requests("/v1/models").length
+    const { credential } = await signIn(firstPi, first.pocketID)
+    // The sign-in starts its own discovery; wait for it so later slices are stable.
+    await eventually(() => expect(first.gateway.requests("/v1/models").length).toBe(beforeSignIn + 1))
+
+    // Current: used as it is.
+    const currentStart = first.gateway.requests("/v1/models").length
+    await load({ agentDir: freshAgentDir(), options: first.options, stored: () => credential })
+    expect(first.gateway.requests("/v1/models").slice(currentStart).map((r) => r.headers.get("authorization"))).toEqual([
+      `Bearer ${credential.access}`,
+    ])
+    expect(refreshGrants(first.pocketID)).toHaveLength(0)
+
+    // Expired: refreshed before the discovery request.
+    const expired = { ...credential, expires: Date.now() - 1_000 }
+    const expiredStart = first.gateway.requests("/v1/models").length
+    const expiredPi = await load({ agentDir: freshAgentDir(), options: first.options, stored: () => expired })
+    const refreshed = first.pocketID.issued.at(-1)!
+    expect(first.gateway.requests("/v1/models").slice(expiredStart).map((r) => r.headers.get("authorization"))).toEqual([
+      `Bearer ${refreshed}`,
+    ])
+    expect(refreshGrants(first.pocketID)).toHaveLength(1)
+
+    // Pi still holds the spent refresh token; its later refresh reuses the rotation.
+    const again = await expiredPi.provider().auth.oauth!.refresh(expired, new AbortController().signal)
+    expect(again.access).toBe(refreshed)
+    expect(again.refresh).not.toBe(credential.refresh)
+    expect(refreshGrants(first.pocketID)).toHaveLength(1)
+  })
+
+  test("asks to sign in again when Pocket ID refuses the refresh", async () => {
+    const { pocketID, agentDir, options } = pocketIDSetup()
+    const pi = await load({ agentDir, options })
+    const { credential } = await signIn(pi, pocketID)
+    const expired = { ...credential, expires: Date.now() - 1_000 }
+
+    pocketID.revoke()
+    await expect(pi.provider().auth.oauth!.refresh(expired, new AbortController().signal)).rejects.toThrow(SIGN_IN_AGAIN)
+
+    const message = await send(pi, "anthropic/claude-sonnet-4-6", {}, { credential: expired, throwOnError: false })
+    expect(message.stopReason).toBe("error")
+    expect(message.errorMessage).toMatch(SIGN_IN_AGAIN)
+
+    warn.mockClear()
+    await load({ agentDir: freshAgentDir(), options, stored: () => expired })
+    const logged = warn.mock.calls.flat().join("\n")
+    expect(logged).toContain("[pi-bifrost] model discovery failed")
+    expect(logged).toMatch(SIGN_IN_AGAIN)
+  })
+
+  test("turns a Gateway 401 on a Pocket ID token into a sign-in-again error", async () => {
+    const { gateway, pocketID, agentDir, options } = pocketIDSetup()
+    const pi = await load({ agentDir, options })
+    const { credential } = await signIn(pi, pocketID)
+
+    // The Gateway's Pocket ID Plugin refuses the token, as after removal from its group.
+    gateway.state.accept = () => false
+    for (const modelID of ["anthropic/claude-sonnet-4-6", "opencode-go/glm-5.3"]) {
+      const message = await send(pi, modelID, {}, { credential, throwOnError: false })
+      expect(message.stopReason).toBe("error")
+      expect(message.errorMessage).toMatch(SIGN_IN_AGAIN)
+    }
+
+    // A refused Virtual Key keeps the Gateway's 401.
+    const keyMessage = await send(pi, "anthropic/claude-sonnet-4-6", {}, { throwOnError: false })
+    expect(keyMessage.stopReason).toBe("error")
+    expect(keyMessage.errorMessage).not.toMatch(SIGN_IN_AGAIN)
+    expect(keyMessage.errorMessage).toMatch(/401/)
+  })
+
+  test("still discovers with BIFROST_API_KEY when no credential is stored", async () => {
+    const { gateway, agentDir, options } = setup()
+    const pi = await load({ agentDir, options, storedKey: null, env: { [KEY_ENV]: "sk-bf-from-env" } })
+
+    expect(gateway.requests("/v1/models")[0]!.headers.get("authorization")).toBe("Bearer sk-bf-from-env")
+    expect(pi.model("anthropic/claude-sonnet-4-6")).toBeDefined()
+  })
+
+  test("explains which option is missing when no client ID is set", async () => {
+    const { agentDir, options } = setup()
+    const pi = await load({ agentDir, options })
+    const interaction = {
+      signal: new AbortController().signal,
+      prompt: async () => {
+        throw new Error("unexpected prompt")
+      },
+      notify: () => {},
+    }
+
+    await expect(pi.provider().auth.oauth!.login(interaction)).rejects.toThrow(/pocketIDClientID/)
   })
 })

@@ -10,7 +10,7 @@ The Client Plugin for [Pi](https://pi.dev) (0.99.x), mirroring the [OpenCode Cli
 - discovers models live from `<gateway>/v1/models`, and fills in names and limits from models.dev. Claude models take how to ask for thinking (adaptive thinking, effort levels) from Pi's own Anthropic catalog when it knows the model. Their prompt-cache lifetimes are left out, so Pi doesn't warm caches through Meridian.
 - maps Go models' reasoning-effort levels (models.dev `reasoning_options`, falling back to the static table in `client-shared/src/variants.ts`) onto Pi's thinking levels. Each level is sent as `reasoning_effort`, and levels a model doesn't offer are unavailable.
 - caches the catalog in `~/.pi/agent/bifrost/catalog.json` and revalidates it when a session starts and then every 5 minutes. When the Gateway or models.dev is down, Pi starts with the cached catalog, and known models keep their metadata and thinking levels. With no cache, loading waits up to 3 seconds for the first discovery.
-- authenticates with a **Virtual Key** stored by Pi (`/login`, in `~/.pi/agent/auth.json`), falling back to `BIFROST_API_KEY`. Pi sends it as `x-api-key` to the Claude route and as `Authorization: Bearer` to the Go route. The key is never written to the catalog cache.
+- authenticates with a **Pocket ID** sign-in or a **Virtual Key**, both stored by Pi (`/login`, in `~/.pi/agent/auth.json`), falling back to `BIFROST_API_KEY`. Pi sends the Pocket ID token or the key as `x-api-key` to the Claude route and as `Authorization: Bearer` to the Go route. Neither is ever written to the catalog cache.
 - gives Claude requests Meridian's `pi` identity. Meridian picks its `pi` adapter only from `x-meridian-agent: pi`. Every request carries it and keys its session with `x-session-affinity: <Pi session ID>`, so Meridian resumes Pi sessions. Two kinds of request also get `x-meridian-source`:
   - Compaction summaries (requests in the current session with prompt caching off) get `subagent-compaction` and stay in the session, as in the OpenCode Client Plugin.
   - [pi-subagents](https://github.com/nicobailon/pi-subagents) children get `subagent-pi`, which selects the subagent tier and an independent session. A child is detected two ways. In-process children stream through this provider under their own session ID, so any request for a session other than the one that last started counts as a child. Async children run in a process where pi-subagents sets `PI_SUBAGENT_CHILD=1`. pi-subagents doesn't expose a child's agent name, so every child uses `pi`. Branch summaries, which get a fresh session ID, are detached the same way.
@@ -37,9 +37,19 @@ bun run build
 pi -e "$PWD"         # or: pi install "$PWD"
 ```
 
-## Store the Virtual Key
+## Sign in
 
-Create a Virtual Key for Pi in the Gateway dashboard, then run `/login` in Pi, pick **Bifrost Gateway** and paste the key. Or export `BIFROST_API_KEY` in the environment Pi runs in. A `!command` key in `auth.json` works for requests and for the revalidation in a session. The discovery that runs before the first session needs a literal key or `BIFROST_API_KEY`.
+### With Pocket ID
+
+Run `/login` in Pi, pick **Bifrost Gateway**, then **Sign in with Pocket ID**. Pi shows the Pocket ID URL; approve the sign-in in your browser, which returns to a one-off callback on `127.0.0.1`. The models appear as soon as the sign-in completes. This is the same login as the OpenCode Client Plugin's, through the shared code in `client-shared/src/pocket-id.ts`: OIDC with PKCE, with the Gateway named as the `resource` on every request.
+
+Pi stores the token and refreshes it itself when it is due within 5 minutes. The discovery that runs before the first session also uses the stored token, refreshing it first when it is due, and hands the new token to Pi when Pi next refreshes, so the rotated refresh token isn't spent twice. When Pocket ID refuses the refresh, or the Gateway refuses the token, requests fail with a message telling you to sign in with Pocket ID again rather than a bare 401, and discovery logs the same message.
+
+Sign-in needs the `pocketIDClientID` option (below); without it, `/login` fails naming the option.
+
+### With a Virtual Key
+
+Create a Virtual Key for Pi in the Gateway dashboard, then run `/login` in Pi, pick **Bifrost Gateway**, then **Sign in with an API key**, and paste the key. Or export `BIFROST_API_KEY` in the environment Pi runs in. A `!command` key in `auth.json` works for requests and for the revalidation in a session. The discovery that runs before the first session needs a literal key or `BIFROST_API_KEY`.
 
 ## Options
 
@@ -62,6 +72,9 @@ Options go in `~/.pi/agent/bifrost.json` (`$PI_CODING_AGENT_DIR/bifrost.json`), 
 | `refreshMs` | `300000` | Background revalidation interval; `0` turns polling off |
 | `coldWaitMs` | `3000` | How long loading with no cache waits for the first discovery |
 | `discoveryTimeoutMs` | `10000` | Timeout for each discovery request (`0` means the default) |
+| `pocketIDIssuer` | `https://id.jonmast.com` | Pocket ID issuer for sign-in |
+| `pocketIDClientID` | none | Client ID of Pi's client in Pocket ID; sign-in needs it |
+| `pocketIDResource` | `https://bifrost.homelab.jonmast.com` | The Gateway's API resource in Pocket ID, which every token is issued for |
 
 Discovery failures are logged to stderr once when they start and once when they recover.
 
@@ -76,4 +89,4 @@ bun run typecheck
 bun test ./src
 ```
 
-The tests load the extension into a fake Pi host against a stub Gateway, models.dev and Quota Service over HTTP, and send real requests through pi-ai with the provider it registers. `scripts/check.sh pi-extension`, from the repo root, runs the same steps CI does (with a frozen lockfile).
+The tests load the extension into a fake Pi host against a stub Gateway, models.dev, Quota Service and Pocket ID over HTTP, sign in through the provider's `oauth.login` with a scripted browser, and send real requests through pi-ai with the provider it registers. `scripts/check.sh pi-extension`, from the repo root, runs the same steps CI does (with a frozen lockfile).

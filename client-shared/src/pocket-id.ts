@@ -31,6 +31,17 @@ export class LoginRefusedError extends Error {
   name = "LoginRefusedError"
 }
 
+/**
+ * The Gateway's pocket-id Plugin's rule (`isJWT` in `plugins/internal/pocketid`):
+ * a Virtual Key starts `sk-bf-`, a Pocket ID token has three non-empty
+ * dot-separated segments.
+ */
+export function isPocketIDToken(value: string | null | undefined): boolean {
+  if (!value || value.toLowerCase().startsWith("sk-bf-")) return false
+  const segments = value.split(".")
+  return segments.length === 3 && segments.every((segment) => segment !== "")
+}
+
 export type BrowserLogin = {
   /** The Pocket ID authorize URL to open in the browser. */
   url: string

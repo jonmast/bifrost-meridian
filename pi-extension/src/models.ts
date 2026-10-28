@@ -132,12 +132,16 @@ export function withRequestHeaders(
  * `fetch`, which runs per attempt.
  */
 export function withRequestIDs(streams: ProviderStreams): ProviderStreams {
+  return withFetch(streams, requestIDFetch)
+}
+
+/** Wraps an API implementation so every HTTP attempt goes through `wrap`'s `fetch`. */
+export function withFetch(streams: ProviderStreams, wrap: (fetch: typeof globalThis.fetch) => typeof globalThis.fetch): ProviderStreams {
   return {
     ...streams,
-    stream: (model, context, options) =>
-      streams.stream(model, context, { ...options, fetch: requestIDFetch(options?.fetch ?? fetch) }),
+    stream: (model, context, options) => streams.stream(model, context, { ...options, fetch: wrap(options?.fetch ?? fetch) }),
     streamSimple: (model, context, options) =>
-      streams.streamSimple(model, context, { ...options, fetch: requestIDFetch(options?.fetch ?? fetch) }),
+      streams.streamSimple(model, context, { ...options, fetch: wrap(options?.fetch ?? fetch) }),
   }
 }
 

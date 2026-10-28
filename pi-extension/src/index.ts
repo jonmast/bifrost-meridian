@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent"
 import { getAgentDir, readStoredCredential } from "@earendil-works/pi-coding-agent"
+import type { Credential } from "@earendil-works/pi-ai"
 import { anthropicMessagesApi, createProvider, envApiKeyAuth, openAICompletionsApi } from "@earendil-works/pi-ai/compat"
 import {
   discoverModels,
@@ -12,6 +13,7 @@ import {
   preserveVariants,
   type ModelGroup,
 } from "@jonmast/bifrost-client-shared/catalog"
+import { isPocketIDToken } from "@jonmast/bifrost-client-shared/pocket-id"
 import {
   changeSeverity,
   errorMessage,
@@ -30,11 +32,13 @@ import {
   goModel,
   PROVIDER_ID,
   withClaudeResponseModel,
+  withFetch,
   withRequestHeaders,
   withRequestIDs,
   withRequestPayload,
 } from "./models.js"
 import { readOptions, type ExtensionOptions } from "./options.js"
+import { pocketIDAuth, SIGN_IN_AGAIN, signInAgainFetch } from "./pocket-id.js"
 
 export { PROVIDER_ID } from "./models.js"
 export { readOptions, type ExtensionOptions } from "./options.js"
@@ -53,8 +57,8 @@ export type ExtensionDeps = {
   /** Options; read from `<agentDir>/bifrost.json` when omitted. */
   options?: Record<string, unknown>
   env?: Record<string, string | undefined>
-  /** The key `/login` stored, for discovery before a session (and its model registry) exists. */
-  storedKey?: () => string | undefined
+  /** The credential `/login` stored, for discovery before a session (and its model registry) exists. */
+  storedCredential?: () => Credential | undefined
 }
 
 /** Group IDs in the catalog cache. */
@@ -67,7 +71,25 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
     const options = readOptions(deps.options ?? readOptionsFile(deps.agentDir))
     const cachePath = join(deps.agentDir, CATALOG_FILE)
     const childProcess = env[SUBAGENT_CHILD_ENV] === "1"
-    const fallbackKey = () => env[KEY_ENV] || deps.storedKey?.()
+
+    /** Pocket ID refused the last refresh; a failed discovery then says to sign in again. */
+    let loginRefused = false
+    const pocketID = pocketIDAuth(options, {
+      // A sign-in brings the models in at once, not at the next poll.
+      signedIn: (credential) => {
+        loginRefused = false
+        void revalidate(async () => credential.access, true)
+      },
+      refused: () => {
+        loginRefused = true
+      },
+    })
+    /** The stored credential's key, or `BIFROST_API_KEY`; a stored Pocket ID token is refreshed first if due. */
+    const fallbackKey = async () => {
+      const stored = deps.storedCredential?.()
+      if (stored?.type === "oauth") return (await pocketID.current(stored)).access
+      return env[KEY_ENV] || literalKey(stored)
+    }
 
     let groups = readCatalog(cachePath, options.gatewayURL)
     // The session whose requests are primary turns. pi-subagents children
@@ -76,7 +98,7 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
 
     const claudeStreams = withRequestPayload(
       withClaudeResponseModel(
-        withRequestHeaders(withRequestIDs(anthropicMessagesApi()), (headers, request) =>
+        withRequestHeaders(withRequestIDs(withFetch(anthropicMessagesApi(), signInAgainFetch)), (headers, request) =>
           claudeHeaders(headers, {
             sessionId: request.sessionId,
             primarySessionId,
@@ -87,7 +109,7 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
       ),
       (params) => effortPayload(claudeWirePayload(params)),
     )
-    const goStreams = withRequestHeaders(withRequestIDs(openAICompletionsApi()), (headers, request) =>
+    const goStreams = withRequestHeaders(withRequestIDs(withFetch(openAICompletionsApi(), signInAgainFetch)), (headers, request) =>
       goHeaders(headers, { sessionId: request.sessionId, primarySessionId, childProcess }),
     )
     // Registered even with no models, so `/login bifrost` works before the
@@ -98,9 +120,9 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
           id: PROVIDER_ID,
           name: "Bifrost Gateway",
           baseUrl: options.gatewayURL,
-          // Pi sends the key natively: `x-api-key` for Anthropic,
+          // Pi sends the key or token natively: `x-api-key` for Anthropic,
           // `Authorization: Bearer` for OpenAI-compatible.
-          auth: { apiKey: envApiKeyAuth("Bifrost Virtual Key", [KEY_ENV]) },
+          auth: { apiKey: envApiKeyAuth("Bifrost Virtual Key", [KEY_ENV]), oauth: pocketID.auth },
           models: [
             ...modelsOf(groups, CLAUDE).map((model) => claudeModel(options.gatewayURL, model)),
             ...modelsOf(groups, GO).map((model) => goModel(options.gatewayURL, model)),
@@ -111,35 +133,56 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
     register()
 
     const report = diagnostics()
-    let inFlight = false
     let discovered = false
-    const revalidate = async (key: string | undefined) => {
-      if (inFlight) return
-      inFlight = true
-      try {
-        const fresh = await discoverModels({
-          gatewayURL: options.gatewayURL,
-          apiKey: key,
-          metadataURL: options.modelMetadataURL,
-          timeoutMs: options.discoveryTimeoutMs,
-        }).catch((error: unknown) => {
-          report.failed(errorMessage(error))
+    const discoverOnce = async (key: () => Promise<string | undefined>) => {
+      let sent: string | undefined
+      const fresh = await key()
+        .then((resolved) => {
+          sent = resolved
+          return discoverModels({
+            gatewayURL: options.gatewayURL,
+            apiKey: resolved,
+            metadataURL: options.modelMetadataURL,
+            timeoutMs: options.discoveryTimeoutMs,
+          })
+        })
+        .catch((error: unknown) => {
+          const detail = errorMessage(error)
+          const loginOver = loginRefused || (isPocketIDToken(sent) && /HTTP 401\b/.test(detail))
+          report.failed(loginOver ? SIGN_IN_AGAIN : detail)
           return undefined
         })
-        if (!fresh) return
-        if (fresh.claude.length + fresh.go.length === 0) return report.failed("the Gateway listed no Claude or Go models")
-        report.recovered()
-        discovered = true
+      if (!fresh) return
+      if (fresh.claude.length + fresh.go.length === 0) return report.failed("the Gateway listed no Claude or Go models")
+      report.recovered()
+      discovered = true
 
-        const freshGroups = [
-          { providerID: CLAUDE, models: fresh.claude },
-          { providerID: GO, models: fresh.go },
-        ]
-        const merged = preserveVariants(preserveMetadata(freshGroups, groups), groups)
-        const changed = JSON.stringify(merged) !== JSON.stringify(groups)
-        groups = merged
-        await writeCatalog(cachePath, options.gatewayURL, groups).catch(() => {})
-        if (changed) register()
+      const freshGroups = [
+        { providerID: CLAUDE, models: fresh.claude },
+        { providerID: GO, models: fresh.go },
+      ]
+      const merged = preserveVariants(preserveMetadata(freshGroups, groups), groups)
+      const changed = JSON.stringify(merged) !== JSON.stringify(groups)
+      groups = merged
+      await writeCatalog(cachePath, options.gatewayURL, groups).catch(() => {})
+      if (changed) register()
+    }
+    let inFlight = false
+    let rerun: (() => Promise<string | undefined>) | undefined
+    /** After a sign-in, a discovery already running is followed by one with the new token, since it may predate the sign-in. */
+    const revalidate = async (key: () => Promise<string | undefined>, afterSignIn = false) => {
+      if (inFlight) {
+        if (afterSignIn) rerun = key
+        return
+      }
+      inFlight = true
+      try {
+        let next: typeof rerun = key
+        while (next) {
+          rerun = undefined
+          await discoverOnce(next)
+          next = rerun
+        }
       } finally {
         inFlight = false
       }
@@ -160,9 +203,9 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
       // Children are short-lived and their parent already polls.
       if (childProcess) return
       const key = () => sessionKey(ctx).then((key) => key ?? fallbackKey())
-      if (!discovered) void key().then(revalidate)
+      if (!discovered) void revalidate(key)
       if (options.refreshMs > 0) {
-        timers.push(setInterval(() => void key().then(revalidate), options.refreshMs))
+        timers.push(setInterval(() => void revalidate(key), options.refreshMs))
       }
       quota.start(ctx)
     })
@@ -173,7 +216,7 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
     // the first discovery; otherwise `pi -p --model bifrost/...` would resolve
     // its model against an empty catalog.
     if (groups.every((group) => group.models.length === 0)) {
-      const first = revalidate(fallbackKey()).catch(() => {})
+      const first = revalidate(fallbackKey).catch(() => {})
       const cap = deadline(options.coldWaitMs)
       await Promise.race([first, cap.promise])
       cap.cancel()
@@ -322,10 +365,12 @@ function deadline(ms: number) {
 }
 
 /** A literal key stored with `/login`. A `!command` key resolves only through a session's model registry. */
-function storedLiteralKey(): string | undefined {
-  const credential = readStoredCredential(PROVIDER_ID)
+function literalKey(credential: Credential | undefined): string | undefined {
   if (credential?.type !== "api_key" || !credential.key || credential.key.startsWith("!")) return undefined
   return credential.key
 }
 
-export default createBifrostExtension({ agentDir: getAgentDir(), storedKey: storedLiteralKey })
+export default createBifrostExtension({
+  agentDir: getAgentDir(),
+  storedCredential: () => readStoredCredential(PROVIDER_ID),
+})

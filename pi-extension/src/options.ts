@@ -1,4 +1,5 @@
 import { normalizeGatewayURL } from "@jonmast/bifrost-client-shared/catalog"
+import { DEFAULT_POCKET_ID_ISSUER, DEFAULT_POCKET_ID_RESOURCE } from "@jonmast/bifrost-client-shared/pocket-id"
 
 export const DEFAULT_GATEWAY_URL = "https://bifrost.homelab.jonmast.com"
 export const DEFAULT_QUOTA_URL = "https://quota.homelab.jonmast.com"
@@ -23,6 +24,11 @@ export type ExtensionOptions = {
   /** How often verdicts are checked for the change notification; `0` disables it. */
   quotaPollMs: number
   quotaTimeoutMs: number
+  pocketIDIssuer: string
+  /** Unset until the Pocket ID client is registered; sign-in needs it. */
+  pocketIDClientID: string | undefined
+  /** The Gateway's API resource in Pocket ID, which every token is issued for. */
+  pocketIDResource: string
 }
 
 export function readOptions(input?: Record<string, unknown>): ExtensionOptions {
@@ -38,6 +44,9 @@ export function readOptions(input?: Record<string, unknown>): ExtensionOptions {
     coldWaitMs: num(input?.coldWaitMs, DEFAULT_COLD_WAIT_MS),
     quotaPollMs: num(input?.quotaPollMs, DEFAULT_QUOTA_POLL_MS),
     quotaTimeoutMs: num(input?.quotaTimeoutMs, DEFAULT_QUOTA_TIMEOUT_MS) || DEFAULT_QUOTA_TIMEOUT_MS,
+    pocketIDIssuer: stringOption(input?.pocketIDIssuer) ?? DEFAULT_POCKET_ID_ISSUER,
+    pocketIDClientID: stringOption(input?.pocketIDClientID),
+    pocketIDResource: stringOption(input?.pocketIDResource) ?? DEFAULT_POCKET_ID_RESOURCE,
   }
 }
 
