@@ -13,6 +13,7 @@ import {
 import {
   DEFAULT_POCKET_ID_ISSUER,
   DEFAULT_POCKET_ID_RESOURCE,
+  isPocketIDToken,
   LoginRefusedError,
   refreshTokens,
   startBrowserLogin,
@@ -389,18 +390,6 @@ function toCredential(tokens: PocketIDTokens, previous?: Credential.OAuth): Cred
     expires: Math.floor(tokens.expires),
     ...(username ? { metadata: { username } } : {}),
   }
-}
-
-/**
- * The Gateway's pocket-id Plugin's rule (`isJWT` in `plugins/internal/pocketid`):
- * a Virtual Key starts `sk-bf-`, a Pocket ID token has three non-empty
- * dot-separated segments. Judged from what was sent, since a refused refresh
- * leaves no credential to read.
- */
-function isPocketIDToken(value: string | undefined) {
-  if (value === undefined || value.toLowerCase().startsWith("sk-bf-")) return false
-  const segments = value.split(".")
-  return segments.length === 3 && segments.every((segment) => segment !== "")
 }
 
 function sentCredential(headers: Headers, providerID: string) {

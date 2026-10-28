@@ -14,41 +14,43 @@ import {
 } from "@jonmast/bifrost-client-shared/pocket-id"
 import type { ExtensionOptions } from "./options.js"
 
-export const POCKET_ID_LOGIN_LABEL = "Sign in with Pocket ID"
+const POCKET_ID_LOGIN_LABEL = "Sign in with Pocket ID"
 export const SIGN_IN_AGAIN = `Your Pocket ID login has expired or been revoked. Sign in with Pocket ID again: run \`/login\`, pick Bifrost Gateway and "${POCKET_ID_LOGIN_LABEL}".`
 /** Pi refreshes a token due within 5 minutes; discovery before a session does the same. */
 const MIN_VALIDITY_MS = 5 * 60_000
 
-export type PocketIDHooks = {
-  /** A browser sign-in completed. */
-  signedIn: (credential: OAuthCredential) => void
-  /** Pocket ID refused a refresh: the login has expired or been revoked. */
-  refused: () => void
-}
-
-export function pocketIDAuth(options: ExtensionOptions, hooks: PocketIDHooks) {
+/** `signedIn` runs once a browser sign-in completes. */
+export function pocketIDAuth(options: ExtensionOptions, signedIn: (credential: OAuthCredential) => void) {
   // Discovery before a session refreshes outside Pi's credential store, so Pi
   // still holds the spent refresh token. Each rotation is kept here, keyed by
   // the refresh token it replaced, and handed to Pi when it refreshes.
   const rotated = new Map<string, OAuthCredential>()
+  const latest = (credential: OAuthCredential) => {
+    let current = credential
+    for (let next = rotated.get(current.refresh); next; next = rotated.get(current.refresh)) current = next
+    return current
+  }
+  const isValid = (credential: OAuthCredential) => Date.now() + MIN_VALIDITY_MS < credential.expires
 
-  /** A credential valid for at least 5 more minutes, refreshing if needed. */
-  const current = async (credential: OAuthCredential): Promise<OAuthCredential> => {
-    let latest = credential
-    for (let next = rotated.get(latest.refresh); next; next = rotated.get(latest.refresh)) latest = next
-    if (Date.now() + MIN_VALIDITY_MS < latest.expires) return latest
-
+  // The shared refresh is single-flight, so concurrent refreshes with one
+  // rotating refresh token share one Pocket ID request.
+  const rotate = async (credential: OAuthCredential): Promise<OAuthCredential> => {
     let tokens: PocketIDTokens
     try {
-      tokens = await refreshTokens(pocketIDConfig(options), latest.refresh)
+      tokens = await refreshTokens(pocketIDConfig(options), credential.refresh)
     } catch (error) {
       if (!(error instanceof LoginRefusedError)) throw error
-      hooks.refused()
       throw new Error(SIGN_IN_AGAIN, { cause: error })
     }
-    const refreshed = toCredential(tokens, latest)
-    rotated.set(latest.refresh, refreshed)
+    const refreshed = toCredential(tokens, credential)
+    rotated.set(credential.refresh, refreshed)
     return refreshed
+  }
+
+  /** A credential valid for at least 5 more minutes, refreshing if needed. */
+  const valid = async (credential: OAuthCredential): Promise<OAuthCredential> => {
+    const current = latest(credential)
+    return isValid(current) ? current : rotate(current)
   }
 
   const auth: OAuthAuth = {
@@ -62,17 +64,22 @@ export function pocketIDAuth(options: ExtensionOptions, hooks: PocketIDHooks) {
         instructions: "Approve the sign-in with Pocket ID in your browser.",
       })
       const credential = toCredential(await login.tokens)
-      hooks.signedIn(credential)
+      // Pi stops waiting on a cancelled login, so it never stores this credential.
+      interaction.signal.throwIfAborted()
+      signedIn(credential)
       return credential
     },
-    // The shared refresh is single-flight, so concurrent refreshes with one
-    // rotating refresh token share one Pocket ID request.
-    refresh: (credential) => current(credential),
+    // Pi asks for a refresh when it wants a longer-lived token, so only a
+    // rotation it hasn't seen yet stands in for one.
+    refresh: async (credential) => {
+      const current = latest(credential)
+      return current !== credential && isValid(current) ? current : rotate(current)
+    },
     // Pi sends the token natively: `x-api-key` to Claude, `Authorization: Bearer` to Go.
     toAuth: async (credential) => ({ apiKey: credential.access }),
   }
 
-  return { auth, current }
+  return { auth, valid }
 }
 
 function pocketIDConfig(options: ExtensionOptions): PocketIDConfig {

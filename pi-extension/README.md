@@ -43,13 +43,13 @@ pi -e "$PWD"         # or: pi install "$PWD"
 
 Run `/login` in Pi, pick **Bifrost Gateway**, then **Sign in with Pocket ID**. Pi shows the Pocket ID URL; approve the sign-in in your browser, which returns to a one-off callback on `127.0.0.1`. The models appear as soon as the sign-in completes. This is the same login as the OpenCode Client Plugin's, through the shared code in `client-shared/src/pocket-id.ts`: OIDC with PKCE, with the Gateway named as the `resource` on every request.
 
-Pi stores the token and refreshes it itself when it is due within 5 minutes. The discovery that runs before the first session also uses the stored token, refreshing it first when it is due, and hands the new token to Pi when Pi next refreshes, so the rotated refresh token isn't spent twice. When Pocket ID refuses the refresh, or the Gateway refuses the token, requests fail with a message telling you to sign in with Pocket ID again rather than a bare 401, and discovery logs the same message.
+Pi stores the token and refreshes it itself when it is due within 5 minutes; in a session, discovery uses the token Pi resolves. The discovery that runs before the first session can't reach Pi's credential store, so it reads `auth.json` and refreshes a due token itself, then hands the new token to Pi when Pi next refreshes, so the rotated refresh token isn't spent twice. Until then the new refresh token lives only in that Pi process: if it exits first, or another Pi process refreshes from `auth.json` meanwhile, Pocket ID may refuse the stored one and you sign in again. When Pocket ID refuses the refresh, or the Gateway refuses the token, requests fail with a message telling you to sign in with Pocket ID again rather than a bare 401, and discovery logs the same message.
 
 Sign-in needs the `pocketIDClientID` option (below); without it, `/login` fails naming the option.
 
 ### With a Virtual Key
 
-Create a Virtual Key for Pi in the Gateway dashboard, then run `/login` in Pi, pick **Bifrost Gateway**, then **Sign in with an API key**, and paste the key. Or export `BIFROST_API_KEY` in the environment Pi runs in. A `!command` key in `auth.json` works for requests and for the revalidation in a session. The discovery that runs before the first session needs a literal key or `BIFROST_API_KEY`.
+Create a Virtual Key for Pi in the Gateway dashboard, then run `/login` in Pi, pick **Bifrost Gateway**, then **Sign in with an API key** (Pi's label), and paste the key. Or export `BIFROST_API_KEY` in the environment Pi runs in. A `!command` key in `auth.json` works for requests and for the revalidation in a session. The discovery that runs before the first session needs a literal key or `BIFROST_API_KEY`.
 
 ## Options
 

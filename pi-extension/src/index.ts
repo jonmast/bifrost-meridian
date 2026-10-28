@@ -72,23 +72,26 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
     const cachePath = join(deps.agentDir, CATALOG_FILE)
     const childProcess = env[SUBAGENT_CHILD_ENV] === "1"
 
-    /** Pocket ID refused the last refresh; a failed discovery then says to sign in again. */
-    let loginRefused = false
-    const pocketID = pocketIDAuth(options, {
-      // A sign-in brings the models in at once, not at the next poll.
-      signedIn: (credential) => {
-        loginRefused = false
-        void revalidate(async () => credential.access, true)
-      },
-      refused: () => {
-        loginRefused = true
-      },
-    })
-    /** The stored credential's key, or `BIFROST_API_KEY`; a stored Pocket ID token is refreshed first if due. */
+    // A sign-in brings the models in at once, not at the next poll.
+    const pocketID = pocketIDAuth(options, (credential) => void revalidate(async () => credential.access, true))
+    /** Before a session: a stored Pocket ID token, refreshed first if due; otherwise `BIFROST_API_KEY`, then a stored Virtual Key. */
     const fallbackKey = async () => {
       const stored = deps.storedCredential?.()
-      if (stored?.type === "oauth") return (await pocketID.current(stored)).access
+      if (stored?.type === "oauth") return (await pocketID.valid(stored)).access
       return env[KEY_ENV] || literalKey(stored)
+    }
+    /** In a session: the key Pi resolves, including `!command` keys, and refreshing a stored Pocket ID token in Pi's own store. */
+    const sessionKey = async (ctx: ExtensionContext) => {
+      // Refreshing a stored Pocket ID token here as well would spend its
+      // refresh token outside Pi's store, so its errors are final.
+      const oauth = deps.storedCredential?.()?.type === "oauth"
+      try {
+        const key = (await ctx.modelRegistry.getProviderAuth(PROVIDER_ID))?.auth.apiKey
+        if (key || oauth) return key || undefined
+      } catch (error) {
+        if (oauth) throw error
+      }
+      return fallbackKey()
     }
 
     let groups = readCatalog(cachePath, options.gatewayURL)
@@ -136,23 +139,20 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
     let discovered = false
     const discoverOnce = async (key: () => Promise<string | undefined>) => {
       let sent: string | undefined
-      const fresh = await key()
-        .then((resolved) => {
-          sent = resolved
-          return discoverModels({
-            gatewayURL: options.gatewayURL,
-            apiKey: resolved,
-            metadataURL: options.modelMetadataURL,
-            timeoutMs: options.discoveryTimeoutMs,
-          })
+      let fresh: Awaited<ReturnType<typeof discoverModels>>
+      try {
+        sent = await key()
+        fresh = await discoverModels({
+          gatewayURL: options.gatewayURL,
+          apiKey: sent,
+          metadataURL: options.modelMetadataURL,
+          timeoutMs: options.discoveryTimeoutMs,
         })
-        .catch((error: unknown) => {
-          const detail = errorMessage(error)
-          const loginOver = loginRefused || (isPocketIDToken(sent) && /HTTP 401\b/.test(detail))
-          report.failed(loginOver ? SIGN_IN_AGAIN : detail)
-          return undefined
-        })
-      if (!fresh) return
+      } catch (error) {
+        const detail = errorMessage(error)
+        const loginOver = detail.includes(SIGN_IN_AGAIN) || (isPocketIDToken(sent) && /HTTP 401\b/.test(detail))
+        return report.failed(loginOver ? SIGN_IN_AGAIN : detail)
+      }
       if (fresh.claude.length + fresh.go.length === 0) return report.failed("the Gateway listed no Claude or Go models")
       report.recovered()
       discovered = true
@@ -202,7 +202,7 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
       stop()
       // Children are short-lived and their parent already polls.
       if (childProcess) return
-      const key = () => sessionKey(ctx).then((key) => key ?? fallbackKey())
+      const key = () => sessionKey(ctx)
       if (!discovered) void revalidate(key)
       if (options.refreshMs > 0) {
         timers.push(setInterval(() => void revalidate(key), options.refreshMs))
@@ -285,15 +285,6 @@ function show(ctx: ExtensionContext, message: string, type: "info" | "error") {
   if (ctx.hasUI) ctx.ui.notify(message, type)
   else if (type === "error") console.error(message)
   else console.log(message)
-}
-
-/** The key Pi resolves for the provider, including `!command` keys and the env fallback. */
-async function sessionKey(ctx: ExtensionContext): Promise<string | undefined> {
-  try {
-    return (await ctx.modelRegistry.getApiKeyForProvider(PROVIDER_ID)) || undefined
-  } catch {
-    return undefined
-  }
 }
 
 function modelsOf(groups: ModelGroup[], providerID: string) {

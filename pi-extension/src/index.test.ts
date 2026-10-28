@@ -161,11 +161,12 @@ function fakePi() {
       return () => {}
     },
   }
-  const state = { hasUI: true }
+  /** `registry` stands in for the session's model registry, e.g. a real pi-ai `Models`. */
+  const state = { hasUI: true, registry: undefined as { getProviderAuth: (provider: string) => Promise<unknown> } | undefined }
   const ctx = (sessionId: string, key: string | undefined = VIRTUAL_KEY) => ({
     hasUI: state.hasUI,
     sessionManager: { getSessionId: () => sessionId },
-    modelRegistry: { getApiKeyForProvider: async () => key },
+    modelRegistry: state.registry ?? { getProviderAuth: async () => (key ? { auth: { apiKey: key } } : undefined) },
     ui: { notify: (message: string, type?: string) => void notifications.push({ message, type }) },
   })
   const emit = async (event: string, payload: unknown, context: unknown) => {
@@ -744,7 +745,78 @@ describe("Pocket ID sign-in", () => {
     expect(keyMessage.errorMessage).toMatch(/401/)
   })
 
-  test("still discovers with BIFROST_API_KEY when no credential is stored", async () => {
+  test("refreshes when Pi asks, even with minutes left on the token", async () => {
+    const { pocketID, agentDir, options } = pocketIDSetup()
+    const pi = await load({ agentDir, options })
+    const { credential } = await signIn(pi, pocketID)
+
+    // Pi asks for a longer-lived token than this, e.g. to print a bearer token.
+    const tenMinutesLeft = { ...credential, expires: Date.now() + 10 * 60_000 }
+    const refreshed = await pi.provider().auth.oauth!.refresh(tenMinutesLeft, new AbortController().signal)
+    expect(refreshed.access).not.toBe(credential.access)
+    expect(refreshGrants(pocketID)).toHaveLength(1)
+  })
+
+  test("logs the sign-in-again message when discovery's Pocket ID token gets a 401", async () => {
+    const { gateway, pocketID, agentDir, options } = pocketIDSetup()
+    const pi = await load({ agentDir, options })
+    const { credential } = await signIn(pi, pocketID)
+
+    gateway.state.accept = () => false
+    warn.mockClear()
+    await load({ agentDir: freshAgentDir(), options, stored: () => credential })
+    expect(warn.mock.calls.flat().join("\n")).toMatch(SIGN_IN_AGAIN)
+  })
+
+  test("in a session, leaves a refused refresh to Pi's store and asks to sign in again", async () => {
+    const { pocketID, agentDir, options } = pocketIDSetup()
+    const signedIn = await load({ agentDir, options })
+    const { credential } = await signIn(signedIn, pocketID)
+    const expired = { ...credential, expires: Date.now() - 1_000 }
+
+    const pi = await load({ agentDir, options, stored: () => expired })
+    const credentials = new InMemoryCredentialStore()
+    await credentials.modify(PROVIDER_ID, async () => expired)
+    const models = createModels({ credentials })
+    models.setProvider(pi.provider())
+    pi.state.registry = { getProviderAuth: (provider) => models.getAuth(provider) }
+
+    pocketID.revoke()
+    const grantsBefore = refreshGrants(pocketID).length
+    warn.mockClear()
+    // A warm cache makes the session's discovery the next one.
+    await pi.startSession("ses_1")
+    await eventually(() => expect(warn.mock.calls.flat().join("\n")).toMatch(SIGN_IN_AGAIN))
+    // Pi's refresh only: discovery doesn't spend the refresh token again outside Pi's store.
+    expect(refreshGrants(pocketID).length - grantsBefore).toBe(1)
+  })
+
+  test("drops a sign-in approved after Pi cancelled the login", async () => {
+    const { gateway, pocketID, agentDir, options } = pocketIDSetup()
+    const pi = await load({ agentDir, options })
+    const abort = new AbortController()
+    let approved: Promise<Response> | undefined
+    const login = pi.provider().auth.oauth!.login({
+      signal: abort.signal,
+      prompt: async () => {
+        throw new Error("unexpected prompt")
+      },
+      notify: (event) => {
+        if (event.type !== "auth_url") return
+        abort.abort()
+        approved = pocketID.approve(event.url)
+      },
+    })
+
+    await expect(login).rejects.toThrow()
+    await approved
+    const discoveries = gateway.requests("/v1/models").length
+    await Bun.sleep(50)
+    expect(gateway.requests("/v1/models")).toHaveLength(discoveries)
+    expect(gateway.requests("/v1/models").some((r) => pocketID.accepts(r.headers.get("authorization")?.slice(7)))).toBe(false)
+  })
+
+  test("discovers with BIFROST_API_KEY when no credential is stored", async () => {
     const { gateway, agentDir, options } = setup()
     const pi = await load({ agentDir, options, storedKey: null, env: { [KEY_ENV]: "sk-bf-from-env" } })
 
