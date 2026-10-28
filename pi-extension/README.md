@@ -18,7 +18,7 @@ The Client Plugin for [Pi](https://pi.dev) (0.99.x), mirroring the [OpenCode Cli
   Go requests get `x-opencode-session` and `x-opencode-client: pi` instead, for opencode.ai's sticky routing.
 - labels every Claude and Go request for Sextant (ADR 0005). Each HTTP attempt, retries included, gets a fresh `x-request-id`, which the Gateway's log and Meridian both use as the request's ID. `x-bf-session-id` names the Pi session, and an in-process child also gets `x-bf-lh-parent-session-id` naming the session that spawned it (an async child's parent is unknown). The Gateway logs these two and never forwards them.
 - forwards the chosen effort on Claude requests. pi-ai hard-codes the top-level `output_config.effort` to `"high"` for models with mid-conversation effort switching (Opus 5.x, Sonnet 5.5, Fable 5.1) and puts the real level in the last `role: "system"` entry. Meridian 1.77.1 reads the top-level value first, so the level never reaches Claude Code without this fix. The extension moves the chosen level to the top, so Meridian passes it as `--effort` and the `system` entries are kept.
-- adds `/quota`. It calls `POST <quota>/v1/quota/refresh`, then shows `GET /v1/quota` for every Upstream and window, with utilization, reset time, verdict, confidence, projected exhaustion, and the stale, seeded, last-error and not-fresh states. While Pi has a UI, it notifies when a window's verdict changes; a worsening is reported at once, an easing only once the projection is 5 points below the current verdict's threshold, so a projection hovering on a threshold doesn't notify on every poll. Quota calls never run on the request path, and a Quota Service outage is reported as an error.
+- adds `/quota`. It calls `POST <quota>/v1/quota/refresh`, then shows `GET /v1/quota` for every Upstream and window, with utilization, reset time, verdict, confidence, projected exhaustion, and the stale, seeded, last-error and not-fresh states. While Pi has a UI, it notifies when a window's verdict changes; a worsening is reported at once, an easing only once the projection is 5 points below the current verdict's threshold, so a projection hovering on a threshold doesn't notify on every poll. Quota calls never run on the request path, and a Telemetry Hub outage is reported as an error.
 
 ## Install
 
@@ -43,9 +43,9 @@ pi -e "$PWD"         # or: pi install "$PWD"
 
 Run `/login` in Pi, pick **Bifrost Gateway**, then **Sign in with Pocket ID**. Pi asks how to sign in. With **Browser on this machine**, Pi shows the Pocket ID URL; approve the sign-in in your browser, which returns to a one-off callback on `127.0.0.1`. The models appear as soon as the sign-in completes. This is the same login as the OpenCode Client Plugin's, through the shared code in `client-shared/src/pocket-id.ts`: OIDC with PKCE (or the device authorization grant), with the Gateway named as the `resource` on every request.
 
-**Device code** is for SSH sessions with no local browser. Pi shows a code and Pocket ID's verification URL; enter the code on a phone or laptop and Pi finishes on its own, polling at the interval Pocket ID asks for and backing off when Pocket ID says `slow_down`. A denied or expired code ends the login with an error. The tokens are the same as a browser sign-in's, so refresh and requests work the same way.
+**Device code** is for SSH sessions with no local browser. Pi shows a code and Pocket ID's verification URL; enter the code on a phone or laptop and Pi finishes on its own, polling at the interval Pocket ID asks for and backing off when Pocket ID says `slow_down`. A poll that fails on the network or with a 5xx is retried at the same interval. A denied or expired code ends the login with an error. The tokens are the same as a browser sign-in's, so refresh and requests work the same way.
 
-Pi stores the token and refreshes it itself when it is due within 5 minutes; in a session, discovery uses the token Pi resolves. The discovery that runs before the first session can't reach Pi's credential store, so it reads `auth.json` and refreshes a due token itself, then hands the new token to Pi when Pi next refreshes, so the rotated refresh token isn't spent twice. Until then the new refresh token lives only in that Pi process: if it exits first, or another Pi process refreshes from `auth.json` meanwhile, Pocket ID may refuse the stored one and you sign in again. When Pocket ID refuses the refresh, or the Gateway refuses the token, requests fail with a message telling you to sign in with Pocket ID again rather than a bare 401, and discovery logs the same message.
+Pi stores the token and refreshes it itself when it is due within 5 minutes; in a session, discovery uses the token Pi resolves. The discovery that runs before the first session can't reach Pi's credential store, so it uses the stored access token only while it is still valid. An expired token is left to the session: that discovery is skipped, and the first session refreshes the token in Pi's store and discovers with it. When Pocket ID refuses the refresh, or the Gateway refuses the token, requests fail with a message telling you to sign in with Pocket ID again rather than a bare 401, and discovery logs the same message.
 
 Sign-in needs the `pocketIDClientID` option (below); without it, `/login` fails naming the option.
 
@@ -67,9 +67,9 @@ Options go in `~/.pi/agent/bifrost.json` (`$PI_CODING_AGENT_DIR/bifrost.json`), 
 | Option | Default | Meaning |
 |---|---|---|
 | `gatewayURL` | `https://bifrost.homelab.jonmast.com` | Gateway base URL |
-| `quotaURL` | `https://quota.homelab.jonmast.com` | Quota Service base URL |
+| `quotaURL` | `https://quota.homelab.jonmast.com` | Telemetry Hub base URL |
 | `quotaPollMs` | `60000` | How often verdicts are checked for the change notification; `0` turns it off |
-| `quotaTimeoutMs` | `10000` | Timeout for each Quota Service request (`0` means the default) |
+| `quotaTimeoutMs` | `10000` | Timeout for each Telemetry Hub request (`0` means the default) |
 | `modelMetadataURL` | `https://models.dev/api.json` | models.dev-compatible metadata; `false` skips it |
 | `refreshMs` | `300000` | Background revalidation interval; `0` turns polling off |
 | `coldWaitMs` | `3000` | How long loading with no cache waits for the first discovery |
@@ -82,7 +82,7 @@ Discovery failures are logged to stderr once when they start and once when they 
 
 ## Develop
 
-Discovery, the Go reasoning variants and the Quota Service client live in `client-shared/`, shared with the OpenCode Client Plugin; the build bundles them, while `@earendil-works/*` come from Pi at runtime. From the repo root:
+Discovery, the Go reasoning variants and the Telemetry Hub client live in `client-shared/`, shared with the OpenCode Client Plugin; the build bundles them, while `@earendil-works/*` come from Pi at runtime. From the repo root:
 
 ```sh
 bun install
@@ -91,4 +91,4 @@ bun run typecheck
 bun test ./src
 ```
 
-The tests load the extension into a fake Pi host against a stub Gateway, models.dev, Quota Service and Pocket ID over HTTP, sign in through the provider's `oauth.login` with a scripted browser, and send real requests through pi-ai with the provider it registers. `scripts/check.sh pi-extension`, from the repo root, runs the same steps CI does (with a frozen lockfile).
+The tests load the extension into a fake Pi host against a stub Gateway, models.dev, Telemetry Hub and Pocket ID over HTTP, sign in through the provider's `oauth.login` with a scripted browser, and send real requests through pi-ai with the provider it registers. `scripts/check.sh pi-extension`, from the repo root, runs the same steps CI does (with a frozen lockfile).

@@ -65,6 +65,11 @@ export type ExtensionDeps = {
 const CLAUDE = "claude"
 const GO = "go"
 
+/** Before a session, an expired stored Pocket ID token leaves discovery to the session. */
+const DEFER_TO_SESSION = Symbol("defer to session")
+/** A key to discover with, no key at all, or a deferral to the session's registry. */
+type DiscoveryKey = string | undefined | typeof DEFER_TO_SESSION
+
 export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
   return async (pi: ExtensionAPI) => {
     const env = deps.env ?? process.env
@@ -74,14 +79,18 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
 
     // A sign-in brings the models in at once, not at the next poll.
     const pocketID = pocketIDAuth(options, (credential) => void revalidate(async () => credential.access, true))
-    /** Before a session: a stored Pocket ID token, refreshed first if due; otherwise `BIFROST_API_KEY`, then a stored Virtual Key. */
-    const fallbackKey = async () => {
+    /**
+     * Before a session: a stored Pocket ID token while it is still valid, then
+     * `BIFROST_API_KEY`, then a stored Virtual Key. An expired token defers to the
+     * session, whose registry refreshes it in Pi's store.
+     */
+    const fallbackKey = async (): Promise<DiscoveryKey> => {
       const stored = deps.storedCredential?.()
-      if (stored?.type === "oauth") return (await pocketID.valid(stored)).access
+      if (stored?.type === "oauth") return stored.expires > Date.now() ? stored.access : DEFER_TO_SESSION
       return env[KEY_ENV] || literalKey(stored)
     }
     /** In a session: the key Pi resolves, including `!command` keys, and refreshing a stored Pocket ID token in Pi's own store. */
-    const sessionKey = async (ctx: ExtensionContext) => {
+    const sessionKey = async (ctx: ExtensionContext): Promise<DiscoveryKey> => {
       // Refreshing a stored Pocket ID token here as well would spend its
       // refresh token outside Pi's store, so its errors are final.
       const oauth = deps.storedCredential?.()?.type === "oauth"
@@ -125,7 +134,7 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
           baseUrl: options.gatewayURL,
           // Pi sends the key or token natively: `x-api-key` for Anthropic,
           // `Authorization: Bearer` for OpenAI-compatible.
-          auth: { apiKey: envApiKeyAuth("Bifrost Virtual Key", [KEY_ENV]), oauth: pocketID.auth },
+          auth: { apiKey: envApiKeyAuth("Bifrost Virtual Key", [KEY_ENV]), oauth: pocketID },
           models: [
             ...modelsOf(groups, CLAUDE).map((model) => claudeModel(options.gatewayURL, model)),
             ...modelsOf(groups, GO).map((model) => goModel(options.gatewayURL, model)),
@@ -137,11 +146,13 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
 
     const report = diagnostics()
     let discovered = false
-    const discoverOnce = async (key: () => Promise<string | undefined>) => {
+    const discoverOnce = async (key: () => Promise<DiscoveryKey>) => {
       let sent: string | undefined
       let fresh: Awaited<ReturnType<typeof discoverModels>>
       try {
-        sent = await key()
+        const resolved = await key()
+        if (resolved === DEFER_TO_SESSION) return
+        sent = resolved
         fresh = await discoverModels({
           gatewayURL: options.gatewayURL,
           apiKey: sent,
@@ -168,9 +179,9 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
       if (changed) register()
     }
     let inFlight = false
-    let rerun: (() => Promise<string | undefined>) | undefined
+    let rerun: (() => Promise<DiscoveryKey>) | undefined
     /** After a sign-in, a discovery already running is followed by one with the new token, since it may predate the sign-in. */
-    const revalidate = async (key: () => Promise<string | undefined>, afterSignIn = false) => {
+    const revalidate = async (key: () => Promise<DiscoveryKey>, afterSignIn = false) => {
       if (inFlight) {
         if (afterSignIn) rerun = key
         return
@@ -214,7 +225,8 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
     // A warm cache is already registered and revalidates once a session
     // starts. A cold one has nothing to serve, so loading waits (capped) for
     // the first discovery; otherwise `pi -p --model bifrost/...` would resolve
-    // its model against an empty catalog.
+    // its model against an empty catalog. An expired Pocket ID token defers
+    // discovery to the session, so loading returns at once.
     if (groups.every((group) => group.models.length === 0)) {
       const first = revalidate(fallbackKey).catch(() => {})
       const cap = deadline(options.coldWaitMs)
@@ -246,7 +258,7 @@ function quotaFeature(pi: ExtensionAPI, options: ExtensionOptions) {
         observe(ticket, reading.body, ctx)
         show(ctx, `Quota\n\n${renderQuota(reading)}`, "info")
       } catch (error) {
-        show(ctx, `Quota Service unavailable: ${errorMessage(error)}`, "error")
+        show(ctx, `Telemetry Hub unavailable: ${errorMessage(error)}`, "error")
       }
     },
   })

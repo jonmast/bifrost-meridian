@@ -504,13 +504,13 @@ describe("Quota", () => {
     expect(shown.message).toMatch(/weekly: .*\[stale\]/)
   })
 
-  test("/quota reports a Quota Service that is down as an error", async () => {
+  test("/quota reports a Telemetry Hub that is down as an error", async () => {
     const { quota, agentDir, options } = setup()
     quota.state.down = true
     const pi = await load({ agentDir, options })
     await pi.runCommand("quota")
     expect(pi.notifications.at(-1)).toMatchObject({ type: "error" })
-    expect(pi.notifications.at(-1)!.message).toContain("Quota Service unavailable")
+    expect(pi.notifications.at(-1)!.message).toContain("Telemetry Hub unavailable")
   })
 
   test("notifies when a window's verdict changes", async () => {
@@ -705,37 +705,48 @@ describe("Pocket ID sign-in", () => {
     expect(refreshGrants(pocketID)).toHaveLength(1)
   })
 
-  test("discovers with the stored token, refreshing it first when expired", async () => {
-    const first = pocketIDSetup()
-    const firstPi = await load({ agentDir: first.agentDir, options: first.options })
-    const beforeSignIn = first.gateway.requests("/v1/models").length
-    const { credential } = await signIn(firstPi, first.pocketID)
-    // The sign-in starts its own discovery; wait for it so later slices are stable.
-    await eventually(() => expect(first.gateway.requests("/v1/models").length).toBe(beforeSignIn + 1))
+  test("discovers with a stored token while it is still valid, without a refresh", async () => {
+    const { gateway, pocketID, agentDir, options } = pocketIDSetup()
+    const firstPi = await load({ agentDir, options })
+    const beforeSignIn = gateway.requests("/v1/models").length
+    const { credential } = await signIn(firstPi, pocketID)
+    // The sign-in starts its own discovery; wait for it so later counts are stable.
+    await eventually(() => expect(gateway.requests("/v1/models").length).toBe(beforeSignIn + 1))
 
-    // Current: used as it is.
-    const currentStart = first.gateway.requests("/v1/models").length
-    await load({ agentDir: freshAgentDir(), options: first.options, stored: () => credential })
-    expect(first.gateway.requests("/v1/models").slice(currentStart).map((r) => r.headers.get("authorization"))).toEqual([
+    const start = gateway.requests("/v1/models").length
+    await load({ agentDir: freshAgentDir(), options, stored: () => credential })
+    expect(gateway.requests("/v1/models").slice(start).map((request) => request.headers.get("authorization"))).toEqual([
       `Bearer ${credential.access}`,
     ])
-    expect(refreshGrants(first.pocketID)).toHaveLength(0)
+    expect(refreshGrants(pocketID)).toHaveLength(0)
+  })
 
-    // Expired: refreshed before the discovery request.
+  test("leaves an expired stored token to the session, which discovers through Pi's store", async () => {
+    const { gateway, pocketID, agentDir, options } = pocketIDSetup()
+    const firstPi = await load({ agentDir, options })
+    const beforeSignIn = gateway.requests("/v1/models").length
+    const { credential } = await signIn(firstPi, pocketID)
+    await eventually(() => expect(gateway.requests("/v1/models").length).toBe(beforeSignIn + 1))
+
     const expired = { ...credential, expires: Date.now() - 1_000 }
-    const expiredStart = first.gateway.requests("/v1/models").length
-    const expiredPi = await load({ agentDir: freshAgentDir(), options: first.options, stored: () => expired })
-    const refreshed = first.pocketID.issued.at(-1)!
-    expect(first.gateway.requests("/v1/models").slice(expiredStart).map((r) => r.headers.get("authorization"))).toEqual([
-      `Bearer ${refreshed}`,
-    ])
-    expect(refreshGrants(first.pocketID)).toHaveLength(1)
+    const start = gateway.requests("/v1/models").length
+    const pi = await load({ agentDir: freshAgentDir(), options, stored: () => expired })
+    // No discovery with a token that can't be used, and no refresh outside Pi's store.
+    expect(gateway.requests("/v1/models")).toHaveLength(start)
+    expect(refreshGrants(pocketID)).toHaveLength(0)
 
-    // Pi still holds the spent refresh token; its later refresh reuses the rotation.
-    const again = await expiredPi.provider().auth.oauth!.refresh(expired, new AbortController().signal)
-    expect(again.access).toBe(refreshed)
-    expect(again.refresh).not.toBe(credential.refresh)
-    expect(refreshGrants(first.pocketID)).toHaveLength(1)
+    const credentials = new InMemoryCredentialStore()
+    await credentials.modify(PROVIDER_ID, async () => expired)
+    const models = createModels({ credentials })
+    models.setProvider(pi.provider())
+    pi.state.registry = { getProviderAuth: (provider) => models.getAuth(provider) }
+
+    await pi.startSession("ses_1")
+    await eventually(() => expect(gateway.requests("/v1/models").length).toBe(start + 1))
+    expect(gateway.requests("/v1/models").slice(start).map((request) => request.headers.get("authorization"))).toEqual([
+      `Bearer ${pocketID.issued.at(-1)}`,
+    ])
+    expect(refreshGrants(pocketID)).toHaveLength(1)
   })
 
   test("asks to sign in again when Pocket ID refuses the refresh", async () => {
@@ -750,12 +761,6 @@ describe("Pocket ID sign-in", () => {
     const message = await send(pi, "anthropic/claude-sonnet-4-6", {}, { credential: expired, throwOnError: false })
     expect(message.stopReason).toBe("error")
     expect(message.errorMessage).toMatch(SIGN_IN_AGAIN)
-
-    warn.mockClear()
-    await load({ agentDir: freshAgentDir(), options, stored: () => expired })
-    const logged = warn.mock.calls.flat().join("\n")
-    expect(logged).toContain("[pi-bifrost] model discovery failed")
-    expect(logged).toMatch(SIGN_IN_AGAIN)
   })
 
   test("turns a Gateway 401 on a Pocket ID token into a sign-in-again error", async () => {
