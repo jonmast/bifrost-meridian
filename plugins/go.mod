@@ -2,7 +2,10 @@ module github.com/jonmast/bifrost-meridian/plugins
 
 go 1.27.0
 
-require github.com/maximhq/bifrost/core v1.12.0
+require (
+	github.com/golang-jwt/jwt/v5 v5.3.1
+	github.com/maximhq/bifrost/core v1.12.0
+)
 
 require (
 	cloud.google.com/go v0.123.0 // indirect
@@ -40,7 +43,6 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/cloudwego/base64x v0.1.6 // indirect
 	github.com/fasthttp/websocket v1.5.12 // indirect
-	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/invopop/jsonschema v0.13.0 // indirect
 	github.com/klauspost/compress v1.20.0 // indirect
