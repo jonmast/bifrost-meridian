@@ -770,3 +770,77 @@ describe("generate request identity defaults", () => {
     })
   })
 })
+
+describe("per-request credential", () => {
+  test("sends the Virtual Key stored at request time in each SDK's native header", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 }, key: VIRTUAL_KEY })
+    await start(host)
+
+    // `opencode auth login` replaced the key after the providers were registered.
+    host.auth.key = "sk-bf-rotated"
+    const viaHooks = (providerID: string) => async (input: RequestInfo | URL, init?: RequestInit) =>
+      fetch(await host.httpRequest({ providerID, request: new Request(input, init) }))
+
+    // Build each SDK from exactly what the plugin registered, so its own key is stale.
+    const claude = host.providers.get(CLAUDE_PROVIDER_ID)!.settings
+    const anthropic = createAnthropic({
+      baseURL: claude.baseURL as string,
+      apiKey: claude.apiKey as string,
+      fetch: viaHooks(CLAUDE_PROVIDER_ID),
+    })
+    await anthropic("claude-sonnet-4-6").doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] } as any)
+
+    const go = host.providers.get(GO_PROVIDER_ID)!.settings
+    const openai = createOpenAICompatible({
+      name: "go",
+      baseURL: go.baseURL as string,
+      apiKey: go.apiKey as string,
+      fetch: viaHooks(GO_PROVIDER_ID),
+    })
+    await openai("opencode-go/kimi-k2").doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] } as any)
+
+    const messages = gateway.seen.find((r) => r.path === "/anthropic_passthrough/v1/messages")!
+    expect(messages.headers.get("x-api-key")).toBe("sk-bf-rotated")
+    const chat = gateway.seen.find((r) => r.path === "/v1/chat/completions")!
+    expect(chat.headers.get("authorization")).toBe("Bearer sk-bf-rotated")
+  })
+
+  test("uses the current Virtual Key for the next discovery", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 50 }, key: VIRTUAL_KEY })
+    await start(host)
+
+    host.auth.key = "sk-bf-rotated"
+    await eventually(() =>
+      expect(
+        gateway.seen.some((r) => r.path === "/v1/models" && r.headers.get("authorization") === "Bearer sk-bf-rotated"),
+      ).toBe(true),
+    )
+  })
+
+  test("leaves the SDK's credential header alone with no Virtual Key stored", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0, coldWaitMs: 100 } })
+    await start(host)
+
+    const claude = await host.httpRequest({
+      providerID: CLAUDE_PROVIDER_ID,
+      request: new Request(`${gateway.url}/anthropic_passthrough/v1/messages`, {
+        method: "POST",
+        headers: { "x-api-key": "sk-from-config" },
+        body: "{}",
+      }),
+    })
+    const go = await host.httpRequest({
+      providerID: GO_PROVIDER_ID,
+      request: new Request(`${gateway.url}/v1/chat/completions`, { method: "POST", body: "{}" }),
+    })
+
+    expect(claude.headers.get("x-api-key")).toBe("sk-from-config")
+    expect(go.headers.get("authorization")).toBeNull()
+  })
+})

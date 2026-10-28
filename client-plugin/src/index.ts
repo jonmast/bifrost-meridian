@@ -96,7 +96,8 @@ export default Plugin.define({
           p.package = provider.package
           p.integrationID = INTEGRATION_ID as unknown as typeof p.integrationID
           // `apiKey` is sent natively by each SDK: `x-api-key` by Anthropic,
-          // `Authorization: Bearer` by OpenAI-compatible.
+          // `Authorization: Bearer` by OpenAI-compatible. The `http.request`
+          // hook replaces it with the key stored when each request is sent.
           p.settings = { ...p.settings, baseURL: provider.baseURL, ...(apiKey ? { apiKey } : {}) }
           if (provider.providerID === CLAUDE_PROVIDER_ID) {
             p.settings.headers = { ...(p.settings.headers as Record<string, string> | undefined), ...GENERATE_IDENTITY_HEADERS }
@@ -172,11 +173,15 @@ export default Plugin.define({
     })
 
     // Retries reuse the model request, so the request ID is set per HTTP attempt.
+    // The credential is read then too, so a replaced key is used at once.
     for (const providerID of OWNED_PROVIDERS) {
       await ctx.session.hook(
         "http.request",
-        (event) => {
-          event.request = withRequestID(event.request)
+        async (event) => {
+          const request = withRequestID(event.request)
+          const key = await readVirtualKey(ctx)
+          if (key) setCredential(request.headers, providerID, key)
+          event.request = request
         },
         { providerID },
       )
@@ -293,6 +298,11 @@ function hasHeader(headers: Record<string, string>, name: string) {
 function readHeader(headers: Record<string, string>, name: string) {
   const key = Object.keys(headers).find((key) => key.toLowerCase() === name)
   return key === undefined ? undefined : headers[key]?.trim() || undefined
+}
+
+function setCredential(headers: Headers, providerID: string, key: string) {
+  if (providerID === CLAUDE_PROVIDER_ID) headers.set("x-api-key", key)
+  else headers.set("authorization", `Bearer ${key}`)
 }
 
 /** Resolves an agent's mode from the running catalog, or `undefined` if it is unavailable. */

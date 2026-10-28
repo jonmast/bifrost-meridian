@@ -69,7 +69,7 @@ Create a Virtual Key for the client in the Gateway dashboard, then:
 opencode auth login bifrost
 ```
 
-and paste the key. OpenCode stores it in its own credential store. The providers appear once a key is stored. A key entered while OpenCode is running is picked up on the next revalidation, or at restart.
+and paste the key. OpenCode stores it in its own credential store. The providers appear once a key is stored: a first key entered while OpenCode is running brings them in on the next revalidation, or at restart. After that the plugin reads the stored key for every HTTP attempt and every discovery, so a key replaced with `opencode auth login` is used from the next request on, without a restart.
 
 ## Options
 
