@@ -112,11 +112,11 @@ run_part() {
 		;;
 	images)
 		need_submodule
-		docker build --build-arg BIFROST_VERSION="$("$root/scripts/bifrost-version.sh")" -t bifrost-meridian:dev "$root"
+		docker build --load --build-arg BIFROST_VERSION="$("$root/scripts/bifrost-version.sh")" -t bifrost-meridian:dev "$root"
 		"$root/scripts/smoke-test.sh" bifrost-meridian:dev
-		docker build -t ghcr.io/jonmast/meridian:dev "$root/meridian"
+		docker build --load -t ghcr.io/jonmast/meridian:dev "$root/meridian"
 		"$root/scripts/smoke-test-meridian.sh" ghcr.io/jonmast/meridian:dev
-		docker build -t ghcr.io/jonmast/quota-service:dev "$root/quota-service"
+		docker build --load -t ghcr.io/jonmast/quota-service:dev "$root/quota-service"
 		QUOTA_IMAGE=ghcr.io/jonmast/quota-service:dev MERIDIAN_IMAGE=ghcr.io/jonmast/meridian:dev \
 			"$root/scripts/check-chart.sh" bifrost-meridian:dev "$root/charts/bifrost-meridian/ci/plugins-values.yaml"
 		;;
