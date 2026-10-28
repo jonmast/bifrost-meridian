@@ -64,8 +64,8 @@ Umbrella chart for the stack. It deploys the Gateway, Meridian and Sextant, the 
 The Plugin caches what it learns, so a request with a token it has already checked costs one hash and one map lookup:
 
 - Checked tokens are cached by hash until they expire, up to 4096 of them, so a repeat request makes no call to Pocket ID or the management API.
-- The JWKS is cached and refetched when a token names an unknown `kid`, at most once every 30 seconds. While Pocket ID is down, checked tokens and new tokens signed with cached keys keep working.
-- Virtual Key values are cached by name. When Bifrost refuses a swapped request with 401 or 403, the Plugin drops that value, so a deleted or deactivated key is refused once by Bifrost and then by the Plugin after one refetch. Renaming a mapped key isn't noticed while Bifrost still accepts its value.
+- The JWKS is cached and refreshed hourly, and refetched sooner when a token names an unknown `kid`; a failed fetch isn't retried for 30 seconds. While Pocket ID is down, checked tokens and new tokens signed with cached keys keep working.
+- Virtual Key values are cached by name. A 401 or 403 from Bifrost drops that value, so a deleted or deactivated key is refused once by Bifrost and then by the Plugin after one refetch, and a value Bifrost keeps refusing costs at most one recheck per key every 30 seconds while it stays valid. A renamed key is noticed when Bifrost resolves the value under its new name, so the next request is refused after one refetch.
 
 | Config | Meaning | Default |
 |---|---|---|

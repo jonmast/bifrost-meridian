@@ -14,8 +14,8 @@ The Plugin runs in Bifrost's pre-auth phase (`HTTPTransportPreAuthHook`), the se
 
 - Removing a user from the Pocket ID group ends their access at their next token refresh, so within the access-token lifetime (60 minutes by default). Deactivating or deleting a mapped Virtual Key cuts off that client at once.
 - Onboarding a user takes three steps: add them to the Pocket ID group, create a Virtual Key per client in the dashboard, and add the mappings to site values.
-- The Plugin caches Virtual Key values by name and learns that a key changed only when Bifrost refuses its value. Renaming a mapped key therefore doesn't move the mapping until Bifrost refuses the value or the Gateway restarts.
-- The Plugin depends on where Bifrost runs the pre-auth phase, on how authentication reads `x-bf-vk`, and on the response-headers hook seeing that `x-bf-vk` with Bifrost's status. The e2e test pins all three, so an upgrade that changes any of them fails CI.
+- The Plugin caches Virtual Key values by name and learns that a key changed from Bifrost's refusal (a delete or deactivate) or from governance's resolved name (a rename), so the first request after a change is answered by Bifrost and the next by the Plugin.
+- The Plugin depends on where Bifrost runs the pre-auth phase, on how authentication reads `x-bf-vk`, on the response-headers hook seeing that `x-bf-vk` with Bifrost's status, and on the LLM post-hook seeing `x-bf-vk` and the name governance resolved it to. The e2e test pins all of them, so an upgrade that changes any of them fails CI.
 - No new Secret: the Plugin reads the Gateway's `BIFROST_SETUP_TOKEN`. Like Sextant, it relies on dashboard auth staying off. Once it's on, Bifrost stops accepting the setup token and every swap gets a 503.
 - With the Plugin on, any JWT in `Authorization: Bearer` or `x-api-key` must be a Pocket ID token. A client can't pass its own JWT-shaped provider credential through the Gateway, such as a ChatGPT token on `/chatgpt_passthrough`.
 - The inference Ingress stays without forward-auth, because the Gateway checks the token and command-line clients never need a browser cookie.
