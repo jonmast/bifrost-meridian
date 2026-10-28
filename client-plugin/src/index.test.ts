@@ -234,6 +234,23 @@ function fakeHost(input: { options: Record<string, unknown>; key?: string; stora
       }
       return input.request
     },
+    /** Runs the `retry` hooks on OpenCode's proposed decision and returns the final one. */
+    async retry(request: { providerID: string; error: Record<string, unknown>; decision: Record<string, unknown> }) {
+      const input = {
+        sessionID: "ses_1",
+        agent: "build",
+        model: { id: "m", providerID: request.providerID },
+        error: request.error,
+        attempt: 2,
+        decision: request.decision,
+      }
+      for (const hook of sessionHooks) {
+        if (hook.name !== "retry") continue
+        if (hook.providerID !== undefined && hook.providerID !== request.providerID) continue
+        await hook.callback(input)
+      }
+      return input.decision
+    },
   }
 }
 
@@ -469,6 +486,44 @@ describe("Client Plugin", () => {
 
     const foreign = await host.httpRequest({ providerID: "anthropic", request: attempt() })
     expect(foreign.headers.get(REQUEST_ID_HEADER)).toBeNull()
+  })
+
+  test("waits out a Claude rate limit for as long as Meridian's stream error says", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 }, key: VIRTUAL_KEY })
+    await start(host)
+
+    // As OpenCode records a rate limit Meridian streamed on a 200 (Oct 21).
+    const rateLimited = {
+      type: "provider.rate-limit",
+      message: "rate_limit_error: Claude Max rate limit reached. Wait a moment and try again.",
+      status: 200,
+      response: {
+        body: JSON.stringify({
+          type: "error",
+          error: { type: "rate_limit_error", message: "Claude Max rate limit reached.", retry_after: 1339 },
+        }),
+      },
+    }
+    const backoff = { retry: true, delay: 2_000 }
+    expect(await host.retry({ providerID: CLAUDE_PROVIDER_ID, error: rateLimited, decision: backoff })).toEqual({
+      retry: true,
+      delay: 1_339_000,
+    })
+
+    // A longer wait OpenCode already chose stands, and a refusal is never overturned.
+    expect(
+      await host.retry({ providerID: CLAUDE_PROVIDER_ID, error: rateLimited, decision: { retry: true, delay: 2_000_000 } }),
+    ).toEqual({ retry: true, delay: 2_000_000 })
+    expect(await host.retry({ providerID: CLAUDE_PROVIDER_ID, error: rateLimited, decision: { retry: false } })).toEqual({
+      retry: false,
+    })
+
+    // Without a wait in the frame, and on other providers, OpenCode's backoff is kept.
+    const bare = { type: "provider.rate-limit", message: "rate limited", status: 429 }
+    expect(await host.retry({ providerID: CLAUDE_PROVIDER_ID, error: bare, decision: backoff })).toEqual(backoff)
+    expect(await host.retry({ providerID: GO_PROVIDER_ID, error: rateLimited, decision: backoff })).toEqual(backoff)
   })
 
   test("serves the cached catalog with metadata intact while the Gateway is down, then revalidates", async () => {

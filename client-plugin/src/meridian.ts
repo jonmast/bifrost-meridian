@@ -101,6 +101,32 @@ export function applyMeridianHeaders(
   setHeader(headers, "x-opencode-agent-mode", internalMode)
 }
 
+/**
+ * The wait, in ms, that Meridian put in a failed request's error frame.
+ *
+ * Meridian streams a rate limit as an SSE `error` frame on a 200 whose headers
+ * left before the limit was known, so it can't send `Retry-After` and puts the
+ * seconds to wait in the frame's `error.retry_after` instead. OpenCode reads
+ * waits from headers only, but keeps the frame as the Session error's
+ * `response.body`.
+ */
+export function meridianRetryAfterMs(error: unknown): number | undefined {
+  const body = isRecord(error) && isRecord(error.response) ? error.response.body : undefined
+  if (typeof body !== "string") return undefined
+  let frame: unknown
+  try {
+    frame = JSON.parse(body)
+  } catch {
+    return undefined
+  }
+  const seconds = isRecord(frame) && isRecord(frame.error) ? frame.error.retry_after : undefined
+  return typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : undefined
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
 function deleteHeader(headers: Record<string, string>, name: string): void {
   const lower = name.toLowerCase()
   for (const key of Object.keys(headers)) {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { applyMeridianHeaders, fallbackAgentTraits } from "./meridian.js"
+import { applyMeridianHeaders, fallbackAgentTraits, meridianRetryAfterMs } from "./meridian.js"
 
 const primary = { mode: "primary" as const }
 const subagent = { mode: "subagent" as const }
@@ -95,5 +95,27 @@ describe("applyMeridianHeaders", () => {
     expect(fallbackAgentTraits("general").mode).toBe("subagent")
     expect(fallbackAgentTraits("build").mode).toBe("primary")
     expect(fallbackAgentTraits("custom").mode).toBe("primary")
+  })
+})
+
+describe("meridianRetryAfterMs", () => {
+  const streamed = (error: Record<string, unknown>) => ({
+    type: "provider.rate-limit",
+    message: "rate_limit_error: Claude Max rate limit reached. Wait a moment and try again.",
+    status: 200,
+    response: { body: JSON.stringify({ type: "error", error }) },
+  })
+
+  test("reads the wait from Meridian's SSE error frame", () => {
+    const error = streamed({ type: "rate_limit_error", message: "Claude Max rate limit reached.", retry_after: 2585 })
+    expect(meridianRetryAfterMs(error)).toBe(2_585_000)
+  })
+
+  test("has no wait without a positive retry_after", () => {
+    expect(meridianRetryAfterMs(streamed({ type: "rate_limit_error", message: "x" }))).toBeUndefined()
+    expect(meridianRetryAfterMs(streamed({ type: "rate_limit_error", retry_after: 0 }))).toBeUndefined()
+    expect(meridianRetryAfterMs(streamed({ type: "rate_limit_error", retry_after: "60" }))).toBeUndefined()
+    expect(meridianRetryAfterMs({ type: "provider.rate-limit", message: "x" })).toBeUndefined()
+    expect(meridianRetryAfterMs({ type: "provider.internal", message: "x", response: { body: "not json" } })).toBeUndefined()
   })
 })

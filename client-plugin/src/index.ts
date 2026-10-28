@@ -11,7 +11,7 @@ import {
   type DiscoveredProvider,
 } from "./catalog.js"
 import { PARENT_SESSION_HEADER, SESSION_HEADER, withRequestID } from "@jonmast/bifrost-client-shared/telemetry"
-import { applyMeridianHeaders, fallbackAgentTraits, type AgentTraits } from "./meridian.js"
+import { applyMeridianHeaders, fallbackAgentTraits, meridianRetryAfterMs, type AgentTraits } from "./meridian.js"
 
 export const DEFAULT_GATEWAY_URL = "https://bifrost.homelab.jonmast.com"
 export const DEFAULT_QUOTA_URL = "https://quota.homelab.jonmast.com"
@@ -170,6 +170,18 @@ export default Plugin.define({
         { providerID },
       )
     }
+
+    // Without this, a Claude rate limit retries on OpenCode's own backoff
+    // (about 80 s in all) and fails long before Meridian said it would lift.
+    await ctx.session.hook(
+      "retry",
+      (event) => {
+        const wait = meridianRetryAfterMs(event.error)
+        if (event.decision.retry && wait !== undefined && wait > event.decision.delay)
+          event.decision = { retry: true, delay: wait }
+      },
+      { providerID: CLAUDE_PROVIDER_ID },
+    )
 
     const report = diagnostics()
     let inFlight = false
