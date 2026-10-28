@@ -1,4 +1,5 @@
-# CI only: enable the canary Plugin so the "enabled Plugin exists in the image" check has something to check.
+# CI only: enable the built-in Plugins (canary and pocket-id) so the "enabled
+# Plugin exists in the image" check covers them.
 bifrost:
   bifrost:
     plugins:
@@ -7,3 +8,14 @@ bifrost:
           enabled: true
           path: /app/plugins/hello-world.so
           config: {}
+        - name: pocket-id
+          enabled: true
+          path: /app/plugins/pocket-id.so
+          config:
+            issuer: https://id.jonmast.com
+            audience: https://bifrost.homelab.jonmast.com
+            mappings:
+              - subject: 00000000-0000-0000-0000-000000000001
+                client_id: 00000000-0000-0000-0000-000000000002
+                virtual_key: jon-opencode
+                label: Jon, OpenCode

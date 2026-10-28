@@ -10,7 +10,8 @@ image=${1:?usage: $0 <image>}
 port=${SMOKE_PORT:-18080}
 # Dashboard auth is off, so Bifrost 2.2.6's OSS setup lock makes every non-public
 # /api call require this bootstrap token. It renders as config.json's setup_token
-# and clients send it as X-Bifrost-Setup-Token.
+# and as BIFROST_SETUP_TOKEN, which Plugins read, and clients send it as
+# X-Bifrost-Setup-Token.
 setup_token="smoke-test-setup-token"
 name="bifrost-smoke-$$"
 data=$(mktemp -d)
@@ -26,18 +27,28 @@ if [ -z "$plugins" ]; then
 	exit 1
 fi
 
+# Plugins whose Init validates config get a minimal valid one.
+plugin_config() {
+	case $1 in
+	pocket-id)
+		echo '{"issuer": "https://id.example.com", "audience": "https://bifrost.example.com", "mappings": [{"subject": "smoke", "client_id": "smoke", "virtual_key": "smoke"}]}'
+		;;
+	*) echo '{}' ;;
+	esac
+}
+
 {
 	printf '{"setup_token": "%s", "plugins": [' "$setup_token"
 	sep=''
 	for p in $plugins; do
-		printf '%s{"name": "%s", "enabled": true, "path": "/app/plugins/%s.so", "config": {}}\n' "$sep" "$p" "$p"
+		printf '%s{"name": "%s", "enabled": true, "path": "/app/plugins/%s.so", "config": %s}\n' "$sep" "$p" "$p" "$(plugin_config "$p")"
 		sep=','
 	done
 	echo ']}'
 } >"$data/config.json"
 chmod -R a+rwX "$data"
 
-docker run -d --name "$name" -p "127.0.0.1:$port:8080" -v "$data:/app/data" "$image" >/dev/null
+docker run -d --name "$name" -p "127.0.0.1:$port:8080" -e BIFROST_SETUP_TOKEN="$setup_token" -v "$data:/app/data" "$image" >/dev/null
 
 base="http://127.0.0.1:$port"
 i=0

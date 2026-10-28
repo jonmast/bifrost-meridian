@@ -126,6 +126,8 @@ bifrost:
       # Enabled subset of the Plugins built into the image. Each entry:
       #   {name: <dir>, enabled: true, path: /app/plugins/<dir>.so, config: {}}
       # CI checks every path exists in the image under test.
+      # The image also ships `pocket-id` (Pocket ID sign-in), off by default;
+      # README.md documents its config.
       custom: []
       # Built-in otel plugin: traces every request to Phoenix, project `bifrost`,
       # one trace per OpenCode session. Passthrough spans carry session, latency,

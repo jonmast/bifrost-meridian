@@ -18,7 +18,7 @@ Gateway image: Bifrost (the `bifrost/` submodule, pinned at a stable `transports
 
 ## Adding a Plugin
 
-Create `plugins/<name>/main.go` (a `main` package; `GetName()` must return `<name>`) and `plugins/internal/<name>/`. Every directory under `plugins/` except `internal/` must be a Plugin. CI builds it, loads it and fails if it isn't `active`.
+Create `plugins/<name>/main.go` (a `main` package; `GetName()` must return `<name>`) and `plugins/internal/<name>/`. Every directory under `plugins/` except `internal/` must be a Plugin. CI builds it, loads it and fails if it isn't `active`. The smoke test loads every Plugin with `config: {}`; a Plugin whose `Init` needs config gets a minimal valid one in `scripts/smoke-test.sh`.
 
 ## Checks
 

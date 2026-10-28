@@ -16,7 +16,7 @@ Umbrella chart for the stack. It deploys the Gateway, Meridian and Sextant, the 
   - Traefik ranks longer rules first, so the prefixes win over `/`, and a prefix added by a later Bifrost upgrade falls behind auth until added to the list. Bare prefixes without the trailing slash (`/v1`) also fall behind auth; clients always call a sub-path.
 - A `postgres-init` init container (`ghcr.io/onedr0p/postgres-init:16`) creates the Gateway's role and database.
 - Image `ghcr.io/jonmast/bifrost-with-plugins:dev`, stamped at release.
-- No Plugins enabled (`bifrost.bifrost.plugins.custom: []`). The image ships the hello-world canary, which stays off.
+- No Plugins enabled (`bifrost.bifrost.plugins.custom: []`). The image ships the hello-world canary, which stays off, and [`pocket-id`](#pocket-id-sign-in-plugin) (Pocket ID sign-in), also off by default.
 - Meridian takes the Gateway's `anthropic` provider slot: one key `env.MERIDIAN_API_KEY` for models `*`, `base_url` `http://meridian:3456`, `allow_private_network: true` (without it the Gateway returns a bare 502) and a 600 s request timeout. Clients send Claude requests to `/anthropic_passthrough` with unprefixed model IDs.
 - An `opencode-go` provider (Bifrost's native OpenCode Go provider, default base URL `https://opencode.ai/zen/go`), keyed `env.OPENCODE_GO_API_KEY` from `bifrost-secrets` for all models. Clients use `<gateway>/v1` with models `opencode-go/<model>`.
 - An `opencode-jev` custom provider (`base_provider_type: typesafe`, base URL `https://opencode.ai/inference/systemone`) serving Jev (`jev-1.13`, `jev-1.13-free`) from OpenCode's System One endpoint, with the same `env.OPENCODE_GO_API_KEY`. It allows decisions only: clients call `<gateway>/v1/decisions` with models `opencode-jev/<model>`.
@@ -55,7 +55,44 @@ Umbrella chart for the stack. It deploys the Gateway, Meridian and Sextant, the 
 | `quota-service.ingress.{app,ui}.hosts[0].host` / `.tls[0]` | Sextant host and TLS Secret (default `quota.homelab.jonmast.com` / `quota-tls`). Overriding a list replaces it, so set the host and TLS lists of both Ingresses. |
 | `quota-service.controllers.quota-service.containers.app.env.BIFROST_DASHBOARD_URL` | The Gateway dashboard Sextant's UI links to (default `https://bifrost.homelab.jonmast.com`). Keep it in sync with `routes.host`; CI checks they agree. |
 | `quota-service.controllers.quota-service.containers.app.image.tag` | Sextant image, normally left as released |
-| `bifrost.bifrost.plugins.custom` | Plugins to enable: `{name: <dir>, enabled: true, path: /app/plugins/<dir>.so, config: {}}`. Each `path` must exist in the image; CI checks this. |
+| `bifrost.bifrost.plugins.custom` | Plugins to enable: `{name: <dir>, enabled: true, path: /app/plugins/<dir>.so, config: {}}`. Each `path` must exist in the image; CI checks this. `pocket-id` takes the config in [its section](#pocket-id-sign-in-plugin). |
+
+## Pocket ID sign-in Plugin
+
+`pocket-id` is built into the image and off by default. It runs in Bifrost's pre-auth phase on every inference request: when `Authorization: Bearer` or `x-api-key` carries a Pocket ID access token (a JWT: three dot-separated segments, not starting `sk-bf-`), it checks the RS256 signature against the issuer's JWKS, `iss`, `aud`, `exp`/`nbf` and a `client_id` that appears in the mappings, then swaps the token for the Virtual Key mapped to that user and client: it sets `x-bf-vk` to the key's value and blanks the JWT headers, so Bifrost authenticates, logs and governs the request as for a pasted key and the token never reaches an Upstream. An invalid token gets 401, a valid token with no mapping or with a mapped Virtual Key that is missing or inactive gets 403, and an unreachable issuer or management API gets 503; each rejection is logged with its reason and the token's `sub` and `client_id`, never the token. Requests without a JWT pass through untouched, so pasted Virtual Keys keep working.
+
+| Config | Meaning | Default |
+|---|---|---|
+| `issuer` | Pocket ID URL. Its discovery document (`/.well-known/openid-configuration`) supplies the JWKS; a token's `iss` must equal it exactly. | required |
+| `audience` | The Gateway's Pocket ID API resource; a token's `aud` must contain it. | required |
+| `mappings` | What to swap. At least one entry. | required |
+| `mappings[].subject` | The user's Pocket ID `sub`, which never changes. A `(subject, client_id)` pair may appear once. | required |
+| `mappings[].client_id` | The Pocket ID client, one per Client Plugin | required |
+| `mappings[].virtual_key` | The mapped Virtual Key's **name**, as created in the dashboard | required |
+| `mappings[].label` | Free text, for readability | `""` |
+| `gateway_url` | The Gateway's address for management-API calls | `http://127.0.0.1:$APP_PORT`, `http://127.0.0.1:8080` when `APP_PORT` is unset |
+
+Overriding `plugins.custom` replaces the whole list, so copy any other entries you have:
+
+```yaml
+bifrost:
+  bifrost:
+    plugins:
+      custom:
+        - name: pocket-id
+          enabled: true
+          path: /app/plugins/pocket-id.so
+          config:
+            issuer: https://id.jonmast.com
+            audience: https://bifrost.homelab.jonmast.com
+            mappings:
+              - subject: 00000000-0000-0000-0000-000000000001
+                client_id: 00000000-0000-0000-0000-000000000002
+                virtual_key: jon-opencode
+                label: Jon, OpenCode
+```
+
+It needs no new Secret: it reuses `BIFROST_SETUP_TOKEN` from `bifrost-setup-token` to resolve Virtual Key values by name through the Gateway's management API, and its `Init` fails if that variable is unset. Bifrost stops accepting the setup token once dashboard auth is on, so then every swap gets a 503. With the Plugin on, every JWT in those two headers must be a Pocket ID token, so a client can't pass its own JWT-shaped provider credential (a ChatGPT token on `/chatgpt_passthrough`, say). `bifrost-inference` stays without forward-auth, since the Gateway checks the token. See [ADR 0007](../../docs/adr/0007-pocket-id-token-swapped-for-virtual-key-in-plugin.md).
 
 ## Secrets
 
@@ -81,4 +118,4 @@ The chart creates no Secrets. `k8s-conf` provides these in the release namespace
 scripts/check-chart.sh <image> [values.yaml...]
 ```
 
-Builds dependencies, lints, renders with `ci/site-values.yaml`, validates with kubeconform and asserts that the Gateway runs `<image>`, every enabled Plugin exists in it, no Secret is rendered, Meridian's PVC is the only volume, every Secret reference uses a name above, the `otel` plugin config and its auth Secret are as described, Virtual Keys are enforced with none rendered, both Gateway Ingresses route as described, the Gateway and Sextant share the setup token, Sextant runs `$QUOTA_IMAGE` (if set), reads the Secrets above and the Gateway's Service and dashboard, probes `/healthz`, and its two Ingresses route as described (and the chart won't render the UI one without a middleware), and both Meridian containers run `$MERIDIAN_IMAGE` (if set; always a `ghcr.io/jonmast/meridian` image). CI runs it against the locally built image with `ci/plugins-values.yaml`, which enables the canary. Needs helm, kubeconform, docker and mikefarah `yq` v4.
+Builds dependencies, lints, renders with `ci/site-values.yaml`, validates with kubeconform and asserts that the Gateway runs `<image>`, every enabled Plugin exists in it, no Secret is rendered, Meridian's PVC is the only volume, every Secret reference uses a name above, the `otel` plugin config and its auth Secret are as described, Virtual Keys are enforced with none rendered, both Gateway Ingresses route as described, the Gateway and Sextant share the setup token, Sextant runs `$QUOTA_IMAGE` (if set), reads the Secrets above and the Gateway's Service and dashboard, probes `/healthz`, and its two Ingresses route as described (and the chart won't render the UI one without a middleware), and both Meridian containers run `$MERIDIAN_IMAGE` (if set; always a `ghcr.io/jonmast/meridian` image). CI runs it against the locally built image with `ci/plugins-values.yaml`, which enables the canary and `pocket-id`. Needs helm, kubeconform, docker and mikefarah `yq` v4.
