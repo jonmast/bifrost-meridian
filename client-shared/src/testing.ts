@@ -180,7 +180,7 @@ export function stubPocketID(
       if (req.method === "POST" && url.pathname === "/api/oidc/device/authorize") {
         const params = new URLSearchParams(await req.text())
         requests.push({ endpoint: "device", params })
-        if (params.get("client_id") !== clientID) return invalidGrant(401, "invalid_client")
+        if (params.get("client_id") !== clientID) return oauthError(401, "invalid_client")
 
         let userCode = randomUserCode()
         while ([...devices.values()].some((entry) => entry.userCode === userCode)) userCode = randomUserCode()
@@ -199,7 +199,7 @@ export function stubPocketID(
       if (req.method === "POST" && url.pathname === "/api/oidc/token") {
         const params = new URLSearchParams(await req.text())
         requests.push({ endpoint: "token", params })
-        if (params.get("client_id") !== clientID) return invalidGrant(401, "invalid_client")
+        if (params.get("client_id") !== clientID) return oauthError(401, "invalid_client")
 
         const grant = params.get("grant_type")
         if (grant === "authorization_code") {
@@ -212,7 +212,7 @@ export function stubPocketID(
             params.get("resource") !== entry.resource ||
             challenge !== entry.challenge
           ) {
-            return invalidGrant(400, "invalid_grant")
+            return oauthError(400, "invalid_grant")
           }
           entry.used = true
           return Response.json(issueTokens())
@@ -220,30 +220,30 @@ export function stubPocketID(
 
         if (grant === "urn:ietf:params:oauth:grant-type:device_code") {
           const entry = devices.get(params.get("device_code") ?? "")
-          if (!entry) return invalidGrant(400, "invalid_grant")
+          if (!entry) return oauthError(400, "invalid_grant")
           if (slowDowns > 0) {
             slowDowns -= 1
-            return invalidGrant(400, "slow_down")
+            return oauthError(400, "slow_down")
           }
-          if (entry.status === "pending") return invalidGrant(400, "authorization_pending")
-          if (entry.status === "denied") return invalidGrant(400, "access_denied")
-          if (entry.status === "expired") return invalidGrant(400, "expired_token")
+          if (entry.status === "pending") return oauthError(400, "authorization_pending")
+          if (entry.status === "denied") return oauthError(400, "access_denied")
+          if (entry.status === "expired") return oauthError(400, "expired_token")
           if (entry.status === "approved") {
-            if (params.get("resource") !== entry.resource) return invalidGrant(400, "invalid_grant")
+            if (params.get("resource") !== entry.resource) return oauthError(400, "invalid_grant")
             entry.status = "used"
             return Response.json(issueTokens())
           }
-          return invalidGrant(400, "invalid_grant")
+          return oauthError(400, "invalid_grant")
         }
 
         if (grant === "refresh_token") {
           const entry = refreshTokens.get(params.get("refresh_token") ?? "")
-          if (revoked || !entry || entry.used) return invalidGrant(400, "invalid_grant")
+          if (revoked || !entry || entry.used) return oauthError(400, "invalid_grant")
           entry.used = true
           return Response.json(issueTokens())
         }
 
-        return invalidGrant(400, "unsupported_grant_type")
+        return oauthError(400, "unsupported_grant_type")
       }
 
       return new Response("not found", { status: 404 })
@@ -310,7 +310,7 @@ export function stubPocketID(
   }
 }
 
-function invalidGrant(status: number, error: string) {
+function oauthError(status: number, error: string) {
   return Response.json({ error }, { status })
 }
 

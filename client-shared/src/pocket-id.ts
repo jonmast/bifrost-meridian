@@ -230,7 +230,7 @@ export async function startDeviceLogin(
     DEFAULT_REQUEST_TIMEOUT_MS,
   )
   if (!authorization.response.ok) {
-    throw deviceAuthorizationError(authorization.response.status, authorization.body)
+    throw requestError("device authorization", authorization.response.status, authorization.body)
   }
 
   const { device_code: deviceCode, user_code: userCode, verification_uri: verificationURI } = authorization.body
@@ -245,31 +245,24 @@ export async function startDeviceLogin(
     throw new Error("Pocket ID returned an incomplete device authorization")
   }
 
-  const expiresIn = numberField(authorization.body.expires_in) ?? 300
-  const interval = numberField(authorization.body.interval) ?? 5
+  const expiresIn = positiveNumberField(authorization.body.expires_in) ?? 300
+  const interval = positiveNumberField(authorization.body.interval) ?? 5
   const expiresAt = Date.now() + expiresIn * 1000
   const complete = authorization.body.verification_uri_complete
   const verificationURIComplete = typeof complete === "string" && complete !== "" ? complete : undefined
   const signal = options.signal
   const sleep = options.sleep ?? abortableSleep
 
-  let resolveTokens!: (tokens: PocketIDTokens) => void
-  let rejectTokens!: (error: Error) => void
-  const tokens = new Promise<PocketIDTokens>((resolve, reject) => {
-    resolveTokens = resolve
-    rejectTokens = reject
-  })
-  void tokens.catch(() => {})
-
-  void (async () => {
+  const tokens = (async () => {
     let pollInterval = interval
     for (;;) {
       throwIfCancelled(signal)
-      if (Date.now() + pollInterval * 1000 > expiresAt) throw new Error(DEVICE_CODE_EXPIRED)
+      const remaining = expiresAt - Date.now()
+      if (remaining <= 0) throw new Error(DEVICE_CODE_EXPIRED)
       try {
-        await sleep(pollInterval * 1000, signal)
+        await sleep(Math.min(pollInterval * 1000, remaining), signal)
       } catch (error) {
-        if (signal?.aborted) throw new Error(DEVICE_LOGIN_CANCELLED)
+        throwIfCancelled(signal)
         throw error
       }
       throwIfCancelled(signal)
@@ -288,21 +281,22 @@ export async function startDeviceLogin(
           signal,
         )
       } catch (error) {
-        if (signal?.aborted) throw new Error(DEVICE_LOGIN_CANCELLED)
+        throwIfCancelled(signal)
         throw error
       }
       const { response, body } = result
       if (response.ok) return parseTokens(body)
-      if (body.error === "authorization_pending") continue
-      if (body.error === "slow_down") {
-        pollInterval += 5
+      if (body.error === "authorization_pending" || body.error === "slow_down") {
+        if (Date.now() >= expiresAt) throw new Error(DEVICE_CODE_EXPIRED)
+        if (body.error === "slow_down") pollInterval += 5
         continue
       }
       if (body.error === "access_denied") throw new Error("Pocket ID sign-in was denied")
       if (body.error === "expired_token") throw new Error(DEVICE_CODE_EXPIRED)
-      throw tokenRequestError(response.status, body)
+      throw requestError("token request", response.status, body)
     }
-  })().then(resolveTokens, rejectTokens)
+  })()
+  void tokens.catch(() => {})
 
   return {
     userCode,
@@ -354,7 +348,7 @@ async function performRefresh(config: PocketIDConfig, refreshToken: string): Pro
     const detail = oauthDetail(body)
     throw new LoginRefusedError(`Pocket ID refused the refresh token${detail ? `: ${detail}` : ""}`)
   }
-  if (!response.ok) throw tokenRequestError(response.status, body)
+  if (!response.ok) throw requestError("token request", response.status, body)
   return parseTokens(body, refreshToken)
 }
 
@@ -374,7 +368,7 @@ async function exchangeCode(
     },
     input.timeoutMs,
   )
-  if (!response.ok) throw tokenRequestError(response.status, body)
+  if (!response.ok) throw requestError("token request", response.status, body)
   return parseTokens(body)
 }
 
@@ -395,19 +389,19 @@ async function tokenRequest(
   return { response, body: isRecord(body) ? body : {} }
 }
 
-function tokenRequestError(status: number, body: Record<string, unknown>): Error {
+/** The token or device authorization endpoint's HTTP failure; `what` names the request in the message. */
+function requestError(
+  what: "token request" | "device authorization",
+  status: number,
+  body: Record<string, unknown>,
+): Error {
   const detail = oauthDetail(body)
-  return new Error(`Pocket ID token request failed with HTTP ${status}${detail ? `: ${detail}` : ""}`)
+  return new Error(`Pocket ID ${what} failed with HTTP ${status}${detail ? `: ${detail}` : ""}`)
 }
 
-function deviceAuthorizationError(status: number, body: Record<string, unknown>): Error {
-  const detail = oauthDetail(body)
-  return new Error(`Pocket ID device authorization failed with HTTP ${status}${detail ? `: ${detail}` : ""}`)
-}
-
-/** `value` as a finite, non-negative number of seconds, or undefined. */
-function numberField(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
+/** `value` as a finite, positive number of seconds, or undefined. */
+function positiveNumberField(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined
 }
 
 function throwIfCancelled(signal: AbortSignal | undefined) {

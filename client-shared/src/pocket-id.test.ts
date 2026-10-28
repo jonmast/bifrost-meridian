@@ -124,15 +124,41 @@ describe("device code login", () => {
     await expect(login.tokens).rejects.toThrow(/expired/)
   })
 
-  test("stops before polling when the code expires locally", async () => {
+  test("polls once more at the deadline, then reports the code expired", async () => {
     const pocketID = setup({ deviceExpiresIn: 1, deviceInterval: 2 })
     const sleeps: number[] = []
-    const login = await startDeviceLogin(config(pocketID), { sleep: recordingSleep(sleeps) })
+    const login = await startDeviceLogin(config(pocketID), {
+      sleep: async (ms) => {
+        sleeps.push(ms)
+        await Bun.sleep(ms)
+      },
+    })
 
     expect(login.interval).toBe(2)
     await expect(login.tokens).rejects.toThrow(/expired/)
-    expect(sleeps).toEqual([])
-    expect(tokenPolls(pocketID)).toHaveLength(0)
+    expect(sleeps).toHaveLength(1)
+    expect(sleeps[0]).toBeGreaterThan(0)
+    expect(sleeps[0]).toBeLessThanOrEqual(1000)
+    expect(tokenPolls(pocketID)).toHaveLength(1)
+  })
+
+  test("falls back to a positive interval and expiry", async () => {
+    const pocketID = setup({ deviceInterval: 0, deviceExpiresIn: 0 })
+    const controller = new AbortController()
+    const login = await startDeviceLogin(config(pocketID), {
+      signal: controller.signal,
+      sleep: recordingSleep([]),
+    })
+
+    expect(login.interval).toBe(5)
+    expect(login.expiresAt - Date.now()).toBeGreaterThan(299_000)
+
+    const settled = login.tokens.then(
+      () => new Error("signed in"),
+      (error: Error) => error,
+    )
+    controller.abort()
+    expect((await settled).message).toMatch(/cancel/)
   })
 
   test("stops polling when the signal aborts", async () => {
