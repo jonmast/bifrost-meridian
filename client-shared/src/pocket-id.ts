@@ -5,6 +5,7 @@
 
 import { createServer } from "node:http"
 import type { IncomingMessage, ServerResponse } from "node:http"
+import { isRecord } from "./catalog.js"
 
 export const DEFAULT_POCKET_ID_ISSUER = "https://id.jonmast.com"
 export const DEFAULT_POCKET_ID_RESOURCE = "https://bifrost.homelab.jonmast.com"
@@ -20,8 +21,6 @@ export type PocketIDConfig = {
   clientID: string
   /** The Gateway's audience, sent as `resource` on every authorize and token request. */
   resource: string
-  /** Per HTTP request to Pocket ID. */
-  timeoutMs?: number
 }
 
 /** What a login or refresh yields. `expires` is epoch milliseconds. */
@@ -37,8 +36,8 @@ export type BrowserLogin = {
   url: string
   /** Resolves once the loopback callback has been hit and the code exchanged; rejects on a bad callback, an `error` callback, a failed exchange or the timeout. */
   tokens: Promise<PocketIDTokens>
-  /** Stops the callback server; a pending `tokens` rejects. Idempotent. */
-  close(): void
+  /** When the login times out and its callback server stops, epoch milliseconds. */
+  expiresAt: number
 }
 
 type Endpoints = { authorization: string; token: string }
@@ -47,12 +46,9 @@ const discoveries = new Map<string, Promise<Endpoints>>()
 const refreshes = new Map<string, Promise<PocketIDTokens>>()
 
 /** Opens a browser login against Pocket ID and waits for its loopback callback. */
-export async function startBrowserLogin(
-  config: PocketIDConfig,
-  options: { timeoutMs?: number } = {},
-): Promise<BrowserLogin> {
+export async function startBrowserLogin(config: PocketIDConfig): Promise<BrowserLogin> {
   const issuer = normalizeIssuer(config.issuer)
-  const endpoints = await discover(issuer, timeoutFor(config))
+  const endpoints = await discover(issuer, DEFAULT_REQUEST_TIMEOUT_MS)
   const verifier = randomBase64URL()
   const challenge = await pkceChallenge(verifier)
   const state = randomBase64URL()
@@ -82,7 +78,7 @@ export async function startBrowserLogin(
     if (serverClosed) return
     serverClosed = true
     server.close()
-    if (force) closeAllConnections(server)
+    if (force) server.closeAllConnections()
   }
 
   function settle(result: PocketIDTokens | Error, force = false) {
@@ -107,25 +103,22 @@ export async function startBrowserLogin(
     handled = true
 
     const params = url.searchParams
+    const fail = (message: string) => {
+      respond(response, 400, page(message))
+      settle(new Error(message))
+    }
+
+    if (params.get("state") !== state) {
+      return fail("Pocket ID sign-in failed: the callback's state did not match")
+    }
     const error = params.get("error")
     if (error) {
       const description = params.get("error_description") || error
-      respond(response, 400, page(`Pocket ID sign-in failed: ${description}`))
-      settle(new Error(`Pocket ID sign-in failed: ${description}`))
-      return
-    }
-    if (params.get("state") !== state) {
-      const message = "Pocket ID sign-in failed: the callback's state did not match"
-      respond(response, 400, page(message))
-      settle(new Error(message))
-      return
+      return fail(`Pocket ID sign-in failed: ${description}`)
     }
     const code = params.get("code")
     if (!code) {
-      const message = "Pocket ID sign-in failed: the callback had no code"
-      respond(response, 400, page(message))
-      settle(new Error(message))
-      return
+      return fail("Pocket ID sign-in failed: the callback had no code")
     }
 
     try {
@@ -135,7 +128,7 @@ export async function startBrowserLogin(
         clientID: config.clientID,
         verifier,
         resource: config.resource,
-        timeoutMs: timeoutFor(config),
+        timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
       })
       if (done) return
       respond(response, 200, page("Signed in to the Gateway with Pocket ID. You can close this tab."))
@@ -174,16 +167,14 @@ export async function startBrowserLogin(
   url.searchParams.set("code_challenge_method", "S256")
   url.searchParams.set("resource", config.resource)
 
-  timer = setTimeout(
-    () => settle(new Error("Pocket ID sign-in timed out"), true),
-    options.timeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS,
-  )
-  unrefTimer(timer)
+  const expiresAt = Date.now() + DEFAULT_LOGIN_TIMEOUT_MS
+  timer = setTimeout(() => settle(new Error("Pocket ID sign-in timed out"), true), DEFAULT_LOGIN_TIMEOUT_MS)
+  timer.unref()
 
   return {
     url: url.toString(),
     tokens,
-    close: () => settle(new Error("Pocket ID sign-in was cancelled"), true),
+    expiresAt,
   }
 }
 
@@ -201,7 +192,7 @@ export function refreshTokens(config: PocketIDConfig, refreshToken: string): Pro
       const timer = setTimeout(() => {
         if (refreshes.get(key) === pending) refreshes.delete(key)
       }, REFRESH_GRACE_MS)
-      unrefTimer(timer)
+      timer.unref()
     },
     () => {
       if (refreshes.get(key) === pending) refreshes.delete(key)
@@ -211,7 +202,7 @@ export function refreshTokens(config: PocketIDConfig, refreshToken: string): Pro
 }
 
 async function performRefresh(config: PocketIDConfig, refreshToken: string): Promise<PocketIDTokens> {
-  const endpoints = await discover(normalizeIssuer(config.issuer), timeoutFor(config))
+  const endpoints = await discover(normalizeIssuer(config.issuer), DEFAULT_REQUEST_TIMEOUT_MS)
   const { response, body } = await tokenRequest(
     endpoints.token,
     {
@@ -220,7 +211,7 @@ async function performRefresh(config: PocketIDConfig, refreshToken: string): Pro
       client_id: config.clientID,
       resource: config.resource,
     },
-    timeoutFor(config),
+    DEFAULT_REQUEST_TIMEOUT_MS,
   )
 
   if (response.status === 400 || response.status === 401) {
@@ -331,18 +322,18 @@ async function fetchDiscovery(issuer: string, timeoutMs: number): Promise<Endpoi
   const body: unknown = await response.json().catch(() => undefined)
   const authorization = isRecord(body) ? body.authorization_endpoint : undefined
   const token = isRecord(body) ? body.token_endpoint : undefined
+  const reportedIssuer = isRecord(body) ? body.issuer : undefined
   if (typeof authorization !== "string" || typeof token !== "string") {
     throw new Error("Pocket ID discovery did not report its authorization and token endpoints")
+  }
+  if (normalizeIssuer(String(reportedIssuer)) !== issuer) {
+    throw new Error("Pocket ID discovery reported a different issuer")
   }
   return { authorization, token }
 }
 
 function normalizeIssuer(issuer: string): string {
   return issuer.endsWith("/") ? issuer.slice(0, -1) : issuer
-}
-
-function timeoutFor(config: PocketIDConfig): number {
-  return config.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
 }
 
 async function pkceChallenge(verifier: string): Promise<string> {
@@ -394,20 +385,6 @@ function escapeHTML(value: string): string {
   return value.replace(/[&<>"']/g, (character) => HTML_ESCAPES[character] ?? character)
 }
 
-function unrefTimer(timer: ReturnType<typeof setTimeout>) {
-  const unref = (timer as { unref?: () => void }).unref
-  if (typeof unref === "function") unref.call(timer)
-}
-
-function closeAllConnections(server: ReturnType<typeof createServer>) {
-  const close = (server as { closeAllConnections?: () => void }).closeAllConnections
-  if (typeof close === "function") close.call(server)
-}
-
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
 }

@@ -73,7 +73,7 @@ export function readOptions(input?: Record<string, unknown>): ClientPluginOption
   return {
     gatewayURL: normalizeGatewayURL(stringOption(input?.gatewayURL) ?? DEFAULT_GATEWAY_URL),
     quotaURL: normalizeGatewayURL(stringOption(input?.quotaURL) ?? DEFAULT_QUOTA_URL),
-    pocketIDIssuer: normalizeGatewayURL(stringOption(input?.pocketIDIssuer) ?? DEFAULT_POCKET_ID_ISSUER),
+    pocketIDIssuer: stringOption(input?.pocketIDIssuer) ?? DEFAULT_POCKET_ID_ISSUER,
     pocketIDClientID: stringOption(input?.pocketIDClientID),
     pocketIDResource: stringOption(input?.pocketIDResource) ?? DEFAULT_POCKET_ID_RESOURCE,
     modelMetadataURL:
@@ -90,6 +90,9 @@ export default Plugin.define({
   id: "opencode-bifrost",
   setup: async (ctx) => {
     const options = readOptions(ctx.options)
+
+    /** Pocket ID refused the last refresh; a failed discovery then says to sign in again. */
+    let loginRefused = false
 
     // Registered first so `opencode auth login` works even when discovery
     // fails for want of a key.
@@ -110,7 +113,11 @@ export default Plugin.define({
             mode: "auto",
             url: login.url,
             instructions: "Approve the sign-in with Pocket ID in your browser.",
-            callback: login.tokens.then((tokens) => toCredential(tokens)),
+            expiresAt: login.expiresAt,
+            callback: login.tokens.then((tokens) => {
+              loginRefused = false
+              return toCredential(tokens)
+            }),
           }
         },
         // OpenCode calls this when it resolves a credential due within 5
@@ -118,9 +125,13 @@ export default Plugin.define({
         // can refresh twice at once with the same rotating refresh token.
         refresh: async (credential) => {
           try {
-            return toCredential(await refreshTokens(pocketIDConfig(options), credential.refresh), credential)
+            const refreshed = toCredential(await refreshTokens(pocketIDConfig(options), credential.refresh), credential)
+            loginRefused = false
+            return refreshed
           } catch (error) {
-            throw error instanceof LoginRefusedError ? new Error(SIGN_IN_AGAIN, { cause: error }) : error
+            if (!(error instanceof LoginRefusedError)) throw error
+            loginRefused = true
+            throw new Error(SIGN_IN_AGAIN, { cause: error })
           }
         },
         label: (credential) => stringOption(credential.metadata?.username),
@@ -226,7 +237,7 @@ export default Plugin.define({
         async (event) => {
           const request = withRequestID(event.request)
           const credential = await readCredential(ctx)
-          if (credential) setCredential(request.headers, providerID, credential.token)
+          if (credential) setCredential(request.headers, providerID, credential.value)
           event.request = request
         },
         { providerID },
@@ -260,9 +271,10 @@ export default Plugin.define({
     const discoverOnce = async () => {
       const credential = await readCredential(ctx)
       const key = virtualKey(credential)
-      const fresh = await discover(options, credential?.token).catch((error: unknown) => {
+      const fresh = await discover(options, credential?.value).catch((error: unknown) => {
         const detail = error instanceof Error ? error.message : String(error)
-        report.failed(credential?.kind === "oauth" && /HTTP 401\b/.test(detail) ? SIGN_IN_AGAIN : detail)
+        const loginOver = loginRefused || (credential?.kind === "oauth" && /HTTP 401\b/.test(detail))
+        report.failed(loginOver ? SIGN_IN_AGAIN : detail)
         return undefined
       })
       if (!fresh) return
@@ -278,10 +290,10 @@ export default Plugin.define({
     }
     let inFlight = false
     let rerun = false
-    /** With `again`, a discovery already running is followed by another, since it may predate the sign-in. */
-    const revalidate = async (again = false) => {
+    /** After a sign-in, a discovery already running is followed by another, since it may predate the sign-in. */
+    const revalidate = async (afterSignIn = false) => {
       if (inFlight) {
-        rerun ||= again
+        rerun ||= afterSignIn
         return
       }
       inFlight = true
@@ -334,7 +346,7 @@ async function discover(options: ClientPluginOptions, apiKey: string | undefined
   return buildProviders(options.gatewayURL, discovered)
 }
 
-type GatewayCredential = { kind: "key" | "oauth"; token: string }
+type GatewayCredential = { kind: "key" | "oauth"; value: string }
 
 /** The stored Virtual Key or Pocket ID access token; OpenCode refreshes the token first if it is due. */
 async function readCredential(ctx: Pick<Plugin.Context, "integration">): Promise<GatewayCredential | undefined> {
@@ -343,12 +355,12 @@ async function readCredential(ctx: Pick<Plugin.Context, "integration">): Promise
     if (!connection) return
     const credential = await ctx.integration.connection.resolve(connection)
     if (credential?.type === "key") {
-      const token = stringOption(credential.key)
-      return token ? { kind: "key", token } : undefined
+      const value = stringOption(credential.key)
+      return value ? { kind: "key", value } : undefined
     }
     if (credential?.type === "oauth" && credential.methodID === POCKET_ID_METHOD_ID) {
-      const token = stringOption(credential.access)
-      return token ? { kind: "oauth", token } : undefined
+      const value = stringOption(credential.access)
+      return value ? { kind: "oauth", value } : undefined
     }
   } catch {
     return
@@ -356,7 +368,7 @@ async function readCredential(ctx: Pick<Plugin.Context, "integration">): Promise
 }
 
 function virtualKey(credential: GatewayCredential | undefined) {
-  return credential?.kind === "key" ? credential.token : undefined
+  return credential?.kind === "key" ? credential.value : undefined
 }
 
 function pocketIDConfig(options: ClientPluginOptions): PocketIDConfig {
@@ -379,7 +391,11 @@ function toCredential(tokens: PocketIDTokens, previous?: Credential.OAuth): Cred
   }
 }
 
-/** The Gateway Plugin's own test: a Virtual Key starts `sk-bf-`, a JWT has three segments. */
+/**
+ * The epic's rule (#92) for telling the two apart in the Gateway: a Virtual
+ * Key starts `sk-bf-`, a Pocket ID token is a JWT of three segments. Judged
+ * from what was sent, since a refused refresh leaves no credential to read.
+ */
 function isPocketIDToken(value: string | undefined) {
   return value !== undefined && !value.startsWith("sk-bf-") && value.split(".").length === 3
 }

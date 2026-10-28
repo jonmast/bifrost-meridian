@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test, type Mock } from "bun:test"
 import { createAnthropic } from "@ai-sdk/anthropic"
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible"
 import { PARENT_SESSION_HEADER, REQUEST_ID_HEADER, SESSION_HEADER } from "@jonmast/bifrost-client-shared/telemetry"
@@ -1114,6 +1114,19 @@ describe("Pocket ID sign-in", () => {
     pocketID.revoke()
     host.auth.oauth = { ...host.auth.oauth, expires: Date.now() }
     await expect(host.resolve()).rejects.toThrow(SIGN_IN_AGAIN)
+  })
+
+  test("logs the sign-in-again message when discovery fails on a lapsed login", async () => {
+    const { pocketID, host } = signInSetup({ refreshMs: 50 })
+    await start(host)
+    await host.signIn(pocketID)
+    await eventually(() => expect(host.providers.size).toBe(2))
+
+    const warn = console.warn as unknown as Mock<typeof console.warn>
+    warn.mockClear()
+    pocketID.revoke()
+    host.auth.oauth = { ...host.auth.oauth, expires: Date.now() }
+    await eventually(() => expect(warn.mock.calls.flat().join("\n")).toMatch(SIGN_IN_AGAIN))
   })
 
   test("asks to sign in again when the Gateway rejects the token", async () => {
