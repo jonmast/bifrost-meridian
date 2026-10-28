@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -21,28 +22,51 @@ import (
 // issuer's metadata, which surfaces as 503 rather than a rejected token.
 var errIssuerUnavailable = errors.New("issuer unavailable")
 
-const maxResponseBytes = 1 << 20
+const (
+	maxResponseBytes = 1 << 20
+
+	// keyRefetchInterval is how long a failed fetch or an unknown-kid refetch
+	// keeps later requests from trying the issuer again.
+	keyRefetchInterval = 30 * time.Second
+)
 
 // httpClient serves both the issuer and the management API. The default
 // transport keeps HTTP(S)_PROXY and NO_PROXY working.
 var httpClient = http.Client{Timeout: 5 * time.Second}
 
-// keySource fetches the issuer's signing keys.
+// keySource caches the issuer's signing keys and the outcome of the last
+// fetch that failed or followed an unknown kid.
 type keySource struct {
 	issuer string
 	client *http.Client
+
+	mu          sync.Mutex
+	keys        map[string]*rsa.PublicKey
+	lastAttempt time.Time
+	lastErr     error
 }
 
 func (s *keySource) verificationKeys(ctx context.Context, token *jwt.Token) (any, error) {
-	keys, err := s.signingKeys(ctx)
-	if err != nil {
-		return nil, err
+	kid, _ := token.Header["kid"].(string)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.keys == nil {
+		if !s.lastAttempt.IsZero() && time.Since(s.lastAttempt) < keyRefetchInterval {
+			return nil, s.lastErr
+		}
+		keys, err := s.fetchSigningKeys(ctx)
+		if err != nil {
+			s.lastAttempt, s.lastErr = time.Now(), err
+			return nil, err
+		}
+		s.keys, s.lastErr = keys, nil
 	}
 
-	kid, _ := token.Header["kid"].(string)
 	if kid == "" {
-		set := jwt.VerificationKeySet{Keys: make([]jwt.VerificationKey, 0, len(keys))}
-		for _, key := range keys {
+		set := jwt.VerificationKeySet{Keys: make([]jwt.VerificationKey, 0, len(s.keys))}
+		for _, key := range s.keys {
 			set.Keys = append(set.Keys, key)
 		}
 		if len(set.Keys) == 0 {
@@ -51,11 +75,25 @@ func (s *keySource) verificationKeys(ctx context.Context, token *jwt.Token) (any
 		return set, nil
 	}
 
-	key, ok := keys[kid]
-	if !ok {
+	key, ok := s.keys[kid]
+	if ok {
+		return key, nil
+	}
+
+	if time.Since(s.lastAttempt) < keyRefetchInterval {
 		return nil, fmt.Errorf("unknown signing key %q", kid)
 	}
-	return key, nil
+	s.lastAttempt = time.Now()
+	keys, err := s.fetchSigningKeys(ctx)
+	if err != nil {
+		s.lastErr = err
+		return nil, err
+	}
+	s.keys, s.lastErr = keys, nil
+	if key, ok := keys[kid]; ok {
+		return key, nil
+	}
+	return nil, fmt.Errorf("unknown signing key %q", kid)
 }
 
 type discoveryDocument struct {
@@ -75,7 +113,7 @@ type jsonWebKey struct {
 	E   string `json:"e"`
 }
 
-func (s *keySource) signingKeys(ctx context.Context) (map[string]*rsa.PublicKey, error) {
+func (s *keySource) fetchSigningKeys(ctx context.Context) (map[string]*rsa.PublicKey, error) {
 	discoveryURL := strings.TrimRight(s.issuer, "/") + "/.well-known/openid-configuration"
 	var discovery discoveryDocument
 	if err := getJSON(ctx, s.client, discoveryURL, nil, &discovery); err != nil {

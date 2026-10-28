@@ -6,6 +6,7 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"math/big"
@@ -13,6 +14,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -68,10 +70,11 @@ func jwk(kid string, key *rsa.PublicKey) map[string]any {
 type fakeIssuer struct {
 	server *httptest.Server
 
-	keys     map[string]*rsa.PublicKey
-	requests atomic.Int32
+	requests     atomic.Int32
+	jwksRequests atomic.Int32
 
 	mu              sync.Mutex
+	keys            map[string]*rsa.PublicKey
 	discoveryIssuer string
 	jwksURI         string
 	discoveryStatus int
@@ -103,15 +106,17 @@ func newFakeIssuer(t *testing.T, signingKeys map[string]*rsa.PublicKey) *fakeIss
 	})
 	mux.HandleFunc("/jwks", func(w http.ResponseWriter, _ *http.Request) {
 		f.requests.Add(1)
+		f.jwksRequests.Add(1)
 		f.mu.Lock()
 		status := f.jwksStatus
+		signingKeys := maps.Clone(f.keys)
 		f.mu.Unlock()
 		if status != 0 {
 			w.WriteHeader(status)
 			return
 		}
-		jwks := make([]map[string]any, 0, len(f.keys))
-		for kid, key := range f.keys {
+		jwks := make([]map[string]any, 0, len(signingKeys))
+		for kid, key := range signingKeys {
 			jwks = append(jwks, jwk(kid, key))
 		}
 		writeJSON(w, map[string]any{"keys": jwks})
@@ -129,6 +134,18 @@ func (f *fakeIssuer) close() {
 
 func (f *fakeIssuer) requestsSeen() int { return int(f.requests.Load()) }
 
+func (f *fakeIssuer) jwksRequestsSeen() int { return int(f.jwksRequests.Load()) }
+
+// publish adds or replaces a signing key the issuer serves.
+func (f *fakeIssuer) publish(kid string, key *rsa.PublicKey) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.keys == nil {
+		f.keys = make(map[string]*rsa.PublicKey)
+	}
+	f.keys[kid] = key
+}
+
 // managedKey is one Virtual Key the fake management API knows about.
 type managedKey struct {
 	name     string
@@ -140,6 +157,7 @@ type managedKey struct {
 type gatewayRequest struct {
 	search string
 	limit  string
+	offset string
 	token  string
 }
 
@@ -177,6 +195,43 @@ func (f *fakeGateway) setStatus(status int) {
 	f.status = status
 }
 
+// remove deletes a key, as the dashboard would.
+func (f *fakeGateway) remove(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.keys = slices.DeleteFunc(f.keys, func(key managedKey) bool { return key.name == name })
+}
+
+// deactivate marks a key inactive, as the dashboard would.
+func (f *fakeGateway) deactivate(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.keys {
+		if f.keys[i].name == name {
+			f.keys[i].inactive = true
+		}
+	}
+}
+
+// add publishes a key the management API did not list before.
+func (f *fakeGateway) add(key managedKey) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.keys = append(f.keys, key)
+}
+
+func queryInt(values url.Values, name string, fallback int) int {
+	raw := values.Get(name)
+	if raw == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil || parsed < 0 {
+		return fallback
+	}
+	return parsed
+}
+
 func (f *fakeGateway) handle(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/api/governance/virtual-keys" {
 		http.NotFound(w, r)
@@ -187,6 +242,7 @@ func (f *fakeGateway) handle(w http.ResponseWriter, r *http.Request) {
 	f.requests = append(f.requests, gatewayRequest{
 		search: r.URL.Query().Get("search"),
 		limit:  r.URL.Query().Get("limit"),
+		offset: r.URL.Query().Get("offset"),
 		token:  r.Header.Get("X-Bifrost-Setup-Token"),
 	})
 	status := f.status
@@ -203,12 +259,14 @@ func (f *fakeGateway) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	search := strings.ToLower(r.URL.Query().Get("search"))
+	limit := queryInt(r.URL.Query(), "limit", 100)
+	offset := queryInt(r.URL.Query(), "offset", 0)
 	type entry struct {
 		Name     string `json:"name"`
 		Value    string `json:"value"`
 		IsActive *bool  `json:"is_active,omitempty"`
 	}
-	entries := make([]entry, 0, len(keys))
+	matches := make([]entry, 0, len(keys))
 	for _, key := range keys {
 		if search != "" && !strings.Contains(strings.ToLower(key.name), search) {
 			continue
@@ -218,9 +276,19 @@ func (f *fakeGateway) handle(w http.ResponseWriter, r *http.Request) {
 			inactive := false
 			e.IsActive = &inactive
 		}
-		entries = append(entries, e)
+		matches = append(matches, e)
 	}
-	writeJSON(w, map[string]any{"virtual_keys": entries, "count": len(entries), "total_count": len(entries)})
+	page := []entry{}
+	if offset < len(matches) {
+		page = matches[offset:min(offset+limit, len(matches))]
+	}
+	writeJSON(w, map[string]any{
+		"virtual_keys": page,
+		"count":        len(page),
+		"total_count":  len(matches),
+		"limit":        limit,
+		"offset":       offset,
+	})
 }
 
 func (f *fakeGateway) requestsSeen() []gatewayRequest {
@@ -388,6 +456,39 @@ func (h *harness) call(req *schemas.HTTPRequest) *schemas.HTTPResponse {
 		h.t.Fatalf("hook returned error: %v", err)
 	}
 	return resp
+}
+
+// respond runs the response-headers hook on req as authentication saw it, with
+// header names canonicalised the way fasthttp does. It also asserts the hook
+// left the response headers alone.
+func (h *harness) respond(req *schemas.HTTPRequest, status int) {
+	h.t.Helper()
+	var headers map[string]string
+	if req != nil {
+		headers = make(map[string]string, len(req.Headers))
+		for key, value := range req.Headers {
+			headers[http.CanonicalHeaderKey(key)] = value
+		}
+	}
+	forwarded := &schemas.HTTPRequest{Method: http.MethodPost, Path: "/v1/chat/completions", Headers: headers}
+	resp := &schemas.HTTPResponseMetadata{StatusCode: status, Headers: map[string]string{}}
+	if err := h.plugin.HTTPTransportResponseHeadersHook(testutil.NewContext(), forwarded, resp); err != nil {
+		h.t.Fatalf("response hook returned error: %v", err)
+	}
+	if len(resp.Headers) != 0 {
+		h.t.Fatalf("response hook changed headers: %v", resp.Headers)
+	}
+}
+
+// rejectionReasons lists the reasons the Plugin logged for rejected requests.
+func (h *harness) rejectionReasons() []string {
+	var reasons []string
+	for _, line := range h.logLines() {
+		if reason, ok := line["reason"].(string); ok {
+			reasons = append(reasons, reason)
+		}
+	}
+	return reasons
 }
 
 type errorEnvelope struct {
@@ -1220,6 +1321,426 @@ func TestIssuerFailuresAreUnavailable(t *testing.T) {
 				t.Fatalf("management API calls = %d, want 0", n)
 			}
 		})
+	}
+}
+
+func TestRepeatTokenMakesNoFurtherCalls(t *testing.T) {
+	h := newHarness(t)
+	token := h.token()
+
+	req := newRequest(map[string]string{"Authorization": "Bearer " + token})
+	if resp := h.call(req); resp != nil {
+		t.Fatalf("first response = %+v, want nil", resp)
+	}
+	issuerRequests := h.issuer.requestsSeen()
+	if issuerRequests != 2 {
+		t.Fatalf("issuer requests = %d, want discovery plus JWKS", issuerRequests)
+	}
+
+	for i := 0; i < 4; i++ {
+		req := newRequest(map[string]string{"Authorization": "Bearer " + token})
+		if resp := h.call(req); resp != nil {
+			t.Fatalf("repeat %d response = %+v, want nil", i+2, resp)
+		}
+		if got := req.Headers["x-bf-vk"]; got != teamA.value {
+			t.Fatalf("repeat %d x-bf-vk = %q, want %q", i+2, got, teamA.value)
+		}
+	}
+	if n := h.issuer.requestsSeen(); n != issuerRequests {
+		t.Fatalf("issuer requests after repeats = %d, want %d", n, issuerRequests)
+	}
+	if n := len(h.gateway.requestsSeen()); n != 1 {
+		t.Fatalf("management API calls after repeats = %d, want 1", n)
+	}
+}
+
+func TestDifferentTokenForSameMappingReusesCachedVirtualKey(t *testing.T) {
+	h := newHarness(t)
+	if resp := h.callWithToken(h.token()); resp != nil {
+		t.Fatalf("first response = %+v, want nil", resp)
+	}
+
+	// A different jti keeps the second token distinct despite the same claims.
+	req := newRequest(map[string]string{"Authorization": "Bearer " + h.token(func(c *tokenClaims) { c.ID = "second-token" })})
+	if resp := h.call(req); resp != nil {
+		t.Fatalf("second response = %+v, want nil", resp)
+	}
+	if got := req.Headers["x-bf-vk"]; got != teamA.value {
+		t.Fatalf("x-bf-vk = %q, want %q", got, teamA.value)
+	}
+	if n := len(h.gateway.requestsSeen()); n != 1 {
+		t.Fatalf("management API calls = %d, want 1", n)
+	}
+}
+
+// swapOnce warms the Virtual Key cache with a first request and returns the
+// token plus the request after its pre-auth hook ran.
+func (h *harness) swapOnce() (string, *schemas.HTTPRequest) {
+	h.t.Helper()
+	token := h.token()
+	req := newRequest(map[string]string{"Authorization": "Bearer " + token})
+	if resp := h.call(req); resp != nil {
+		h.t.Fatalf("first response = %+v, want nil", resp)
+	}
+	if got := req.Headers["x-bf-vk"]; got != teamA.value {
+		h.t.Fatalf("first x-bf-vk = %q, want %q", got, teamA.value)
+	}
+	return token, req
+}
+
+// wantForbidden asserts the second request was rejected with the Plugin's
+// generic message and the given logged reason.
+func (h *harness) wantForbidden(token, reason string) {
+	h.t.Helper()
+	resp := h.callWithToken(token)
+	if resp == nil {
+		h.t.Fatal("response = nil, want 403")
+	}
+	if resp.StatusCode != http.StatusForbidden {
+		h.t.Fatalf("status = %d, want 403", resp.StatusCode)
+	}
+	if got := decodeErrorBody(h.t, resp).Error.Message; got != "no active Virtual Key is mapped to this Pocket ID user and client" {
+		h.t.Fatalf("message = %q", got)
+	}
+	if reasons := h.rejectionReasons(); !slices.Equal(reasons, []string{reason}) {
+		h.t.Fatalf("logged reasons = %v, want [%s]", reasons, reason)
+	}
+}
+
+func TestDeletedVirtualKeyIsRefetchedAfterTheResponseSignal(t *testing.T) {
+	h := newHarness(t)
+	token, swapped := h.swapOnce()
+
+	h.gateway.remove(teamA.name)
+	h.respond(swapped, http.StatusUnauthorized)
+
+	h.wantForbidden(token, "virtual key not found")
+	if n := len(h.gateway.requestsSeen()); n != 2 {
+		t.Fatalf("management API calls = %d, want 2", n)
+	}
+}
+
+func TestDeactivatedVirtualKeyIsRefetchedAfterTheResponseSignal(t *testing.T) {
+	h := newHarness(t)
+	token, swapped := h.swapOnce()
+
+	h.gateway.deactivate(teamA.name)
+	h.respond(swapped, http.StatusForbidden)
+
+	h.wantForbidden(token, "virtual key inactive")
+	if n := len(h.gateway.requestsSeen()); n != 2 {
+		t.Fatalf("management API calls = %d, want 2", n)
+	}
+}
+
+func TestResponseWithoutASignalKeepsTheCachedVirtualKey(t *testing.T) {
+	h := newHarness(t)
+	token, swapped := h.swapOnce()
+
+	for _, status := range []int{http.StatusOK, http.StatusTooManyRequests, http.StatusInternalServerError} {
+		h.respond(swapped, status)
+	}
+
+	req := newRequest(map[string]string{"Authorization": "Bearer " + token})
+	if resp := h.call(req); resp != nil {
+		t.Fatalf("response = %+v, want nil", resp)
+	}
+	if got := req.Headers["x-bf-vk"]; got != teamA.value {
+		t.Fatalf("x-bf-vk = %q, want %q", got, teamA.value)
+	}
+	if n := len(h.gateway.requestsSeen()); n != 1 {
+		t.Fatalf("management API calls = %d, want 1", n)
+	}
+}
+
+func TestVirtualKeyThatComesBackIsPickedUp(t *testing.T) {
+	h := newHarness(t)
+	token, swapped := h.swapOnce()
+
+	h.gateway.remove(teamA.name)
+	h.respond(swapped, http.StatusUnauthorized)
+	h.gateway.add(teamA)
+
+	req := newRequest(map[string]string{"Authorization": "Bearer " + token})
+	if resp := h.call(req); resp != nil {
+		t.Fatalf("response = %+v, want nil", resp)
+	}
+	if got := req.Headers["x-bf-vk"]; got != teamA.value {
+		t.Fatalf("x-bf-vk = %q, want %q", got, teamA.value)
+	}
+	if n := len(h.gateway.requestsSeen()); n != 2 {
+		t.Fatalf("management API calls = %d, want 2", n)
+	}
+}
+
+func TestManagementAPIOutageWithAColdCacheIsUnavailable(t *testing.T) {
+	h := newHarness(t)
+	token := h.token()
+	h.gateway.close()
+
+	resp := h.callWithToken(token)
+	if resp == nil {
+		t.Fatal("response = nil, want 503")
+	}
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", resp.StatusCode)
+	}
+	assertLogsKeepSecrets(t, h, token)
+	lines := h.logLines()
+	if len(lines) != 1 {
+		t.Fatalf("log lines = %d (%v), want 1", len(lines), lines)
+	}
+	if lines[0]["level"] != "ERROR" {
+		t.Fatalf("level = %v, want ERROR", lines[0]["level"])
+	}
+	if reason, _ := lines[0]["reason"].(string); !strings.Contains(reason, "virtual key lookup unavailable") {
+		t.Fatalf("logged reason = %q, want it to contain the lookup failure", reason)
+	}
+}
+
+func TestManagementAPIOutageLeavesACachedVirtualKeyUsable(t *testing.T) {
+	h := newHarness(t)
+	token, _ := h.swapOnce()
+	h.gateway.close()
+
+	req := newRequest(map[string]string{"Authorization": "Bearer " + token})
+	if resp := h.call(req); resp != nil {
+		t.Fatalf("response = %+v, want nil", resp)
+	}
+	if got := req.Headers["x-bf-vk"]; got != teamA.value {
+		t.Fatalf("x-bf-vk = %q, want %q", got, teamA.value)
+	}
+	if n := len(h.gateway.requestsSeen()); n != 1 {
+		t.Fatalf("management API calls = %d, want 1", n)
+	}
+}
+
+func TestVirtualKeyLookupPagesPastSubstringMatches(t *testing.T) {
+	keys := make([]managedKey, 0, 151)
+	for i := 0; i < 150; i++ {
+		name := fmt.Sprintf("team-a-%d", i)
+		keys = append(keys, managedKey{name: name, value: "sk-bf-" + name})
+	}
+	keys = append(keys, teamA)
+	h := newHarness(t, func(c *harnessConfig) { c.virtualKeys = keys })
+
+	req := newRequest(map[string]string{"Authorization": "Bearer " + h.token()})
+	if resp := h.call(req); resp != nil {
+		t.Fatalf("response = %+v, want nil", resp)
+	}
+	if got := req.Headers["x-bf-vk"]; got != teamA.value {
+		t.Fatalf("x-bf-vk = %q, want %q", got, teamA.value)
+	}
+
+	seen := h.gateway.requestsSeen()
+	if len(seen) != 2 {
+		t.Fatalf("management API calls = %v, want two pages", seen)
+	}
+	for i, wantOffset := range []string{"0", "100"} {
+		if seen[i].search != teamA.name || seen[i].limit != "100" || seen[i].offset != wantOffset {
+			t.Fatalf("page %d request = %+v, want search %q limit 100 offset %s", i+1, seen[i], teamA.name, wantOffset)
+		}
+	}
+}
+
+func TestResponseHookIgnoresRequestsThePluginDidNotSwap(t *testing.T) {
+	h := newHarness(t)
+	token, _ := h.swapOnce()
+
+	h.respond(newRequest(map[string]string{"X-Bf-Vk": "sk-bf-pasted"}), http.StatusUnauthorized)
+	h.respond(newRequest(nil), http.StatusUnauthorized)
+
+	req := newRequest(map[string]string{"Authorization": "Bearer " + token})
+	if resp := h.call(req); resp != nil {
+		t.Fatalf("response = %+v, want nil", resp)
+	}
+	if got := req.Headers["x-bf-vk"]; got != teamA.value {
+		t.Fatalf("x-bf-vk = %q, want %q", got, teamA.value)
+	}
+	if n := len(h.gateway.requestsSeen()); n != 1 {
+		t.Fatalf("management API calls = %d, want 1", n)
+	}
+}
+
+func TestResponseHookToleratesMissingInputs(t *testing.T) {
+	h := newHarness(t)
+	for _, test := range []struct {
+		name string
+		req  *schemas.HTTPRequest
+		resp *schemas.HTTPResponseMetadata
+	}{
+		{name: "neither request nor response"},
+		{name: "no request", resp: &schemas.HTTPResponseMetadata{StatusCode: http.StatusUnauthorized}},
+		{name: "no response", req: newRequest(nil)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if err := h.plugin.HTTPTransportResponseHeadersHook(testutil.NewContext(), test.req, test.resp); err != nil {
+				t.Fatalf("response hook returned error: %v", err)
+			}
+		})
+	}
+}
+
+func TestCachedTokenStopsWorkingWhenItExpires(t *testing.T) {
+	h := newHarness(t)
+	token := h.token(expiredAt(time.Now().Add(-28 * time.Second)))
+
+	if resp := h.callWithToken(token); resp != nil {
+		t.Fatalf("first response = %+v, want nil", resp)
+	}
+
+	time.Sleep(2100 * time.Millisecond)
+
+	resp := h.callWithToken(token)
+	if resp == nil {
+		t.Fatal("second response = nil, want 401")
+	}
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", resp.StatusCode)
+	}
+	if got := decodeErrorBody(t, resp).Error.Message; got != "invalid Pocket ID token: token expired" {
+		t.Fatalf("message = %q, want token expired", got)
+	}
+}
+
+func TestNewTokenWithCachedKeyMakesNoIssuerRequest(t *testing.T) {
+	h := newHarness(t)
+	if resp := h.callWithToken(h.token()); resp != nil {
+		t.Fatalf("first response = %+v, want nil", resp)
+	}
+	before := h.issuer.requestsSeen()
+
+	req := newRequest(map[string]string{"Authorization": "Bearer " + h.token(func(c *tokenClaims) { c.Subject = "user-2" })})
+	if resp := h.call(req); resp != nil {
+		t.Fatalf("second response = %+v, want nil", resp)
+	}
+	if got := req.Headers["x-bf-vk"]; got != teamB.value {
+		t.Fatalf("x-bf-vk = %q, want %q", got, teamB.value)
+	}
+	if after := h.issuer.requestsSeen(); after != before {
+		t.Fatalf("issuer requests = %d, want %d", after, before)
+	}
+}
+
+func TestUnknownKidRefetchesOncePerInterval(t *testing.T) {
+	h := newHarness(t)
+	if resp := h.callWithToken(h.token()); resp != nil {
+		t.Fatalf("first response = %+v, want nil", resp)
+	}
+	if n := h.issuer.jwksRequestsSeen(); n != 1 {
+		t.Fatalf("JWKS requests = %d, want 1", n)
+	}
+
+	unknownKid := func(kid string) *schemas.HTTPResponse {
+		token := h.sign(jwt.SigningMethodRS256, keys().primary, kid, h.defaultMapClaims())
+		return h.callWithToken(token)
+	}
+
+	resp := unknownKid("key-unknown-1")
+	if resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("response = %+v, want 401", resp)
+	}
+	if got := decodeErrorBody(t, resp).Error.Message; got != "invalid Pocket ID token: unknown signing key" {
+		t.Fatalf("message = %q, want unknown signing key", got)
+	}
+	if n := h.issuer.jwksRequestsSeen(); n != 2 {
+		t.Fatalf("JWKS requests = %d, want 2 after one refetch", n)
+	}
+
+	for _, kid := range []string{"key-unknown-2", "key-unknown-3", "key-unknown-4", "key-unknown-5", "key-unknown-6"} {
+		resp := unknownKid(kid)
+		if resp == nil || resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("%s response = %+v, want 401", kid, resp)
+		}
+		if got := decodeErrorBody(t, resp).Error.Message; got != "invalid Pocket ID token: unknown signing key" {
+			t.Fatalf("%s message = %q, want unknown signing key", kid, got)
+		}
+	}
+	if n := h.issuer.jwksRequestsSeen(); n != 2 {
+		t.Fatalf("JWKS requests after burst = %d, want 2", n)
+	}
+}
+
+func TestRotatedSigningKeyIsFetched(t *testing.T) {
+	h := newHarness(t)
+	if resp := h.callWithToken(h.token()); resp != nil {
+		t.Fatalf("first response = %+v, want nil", resp)
+	}
+	if n := h.issuer.jwksRequestsSeen(); n != 1 {
+		t.Fatalf("JWKS requests = %d, want 1", n)
+	}
+
+	h.issuer.publish("key-3", &keys().other.PublicKey)
+
+	token := h.sign(jwt.SigningMethodRS256, keys().other, "key-3", h.defaultMapClaims())
+	req := newRequest(map[string]string{"Authorization": "Bearer " + token})
+	if resp := h.call(req); resp != nil {
+		t.Fatalf("rotated response = %+v, want nil", resp)
+	}
+	if got := req.Headers["x-bf-vk"]; got != teamA.value {
+		t.Fatalf("x-bf-vk = %q, want %q", got, teamA.value)
+	}
+	if n := h.issuer.jwksRequestsSeen(); n != 2 {
+		t.Fatalf("JWKS requests = %d, want 2 after rotation", n)
+	}
+}
+
+func TestCachedKeysSurviveIssuerOutage(t *testing.T) {
+	h := newHarness(t)
+	token := h.token()
+	if resp := h.callWithToken(token); resp != nil {
+		t.Fatalf("first response = %+v, want nil", resp)
+	}
+	before := h.issuer.requestsSeen()
+	h.issuer.close()
+
+	if resp := h.callWithToken(token); resp != nil {
+		t.Fatalf("same token response = %+v, want nil", resp)
+	}
+
+	req := newRequest(map[string]string{"Authorization": "Bearer " + h.token(func(c *tokenClaims) { c.Subject = "user-2" })})
+	if resp := h.call(req); resp != nil {
+		t.Fatalf("new key-1 token response = %+v, want nil", resp)
+	}
+	if got := req.Headers["x-bf-vk"]; got != teamB.value {
+		t.Fatalf("key-1 x-bf-vk = %q, want %q", got, teamB.value)
+	}
+
+	req = newRequest(map[string]string{"Authorization": "Bearer " + h.sign(jwt.SigningMethodRS256, keys().other, "key-2", h.defaultMapClaims())})
+	if resp := h.call(req); resp != nil {
+		t.Fatalf("key-2 token response = %+v, want nil", resp)
+	}
+	if got := req.Headers["x-bf-vk"]; got != teamA.value {
+		t.Fatalf("key-2 x-bf-vk = %q, want %q", got, teamA.value)
+	}
+
+	if after := h.issuer.requestsSeen(); after != before {
+		t.Fatalf("issuer requests = %d, want %d", after, before)
+	}
+}
+
+func TestIssuerFailureIsNotRetriedWithinInterval(t *testing.T) {
+	h := newHarness(t)
+	h.issuer.mu.Lock()
+	h.issuer.discoveryStatus = http.StatusBadGateway
+	h.issuer.mu.Unlock()
+
+	token := h.token()
+	resp := h.callWithToken(token)
+	if resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("response = %+v, want 503", resp)
+	}
+	attempts := h.issuer.requestsSeen()
+	if attempts != 1 {
+		t.Fatalf("issuer requests = %d, want 1", attempts)
+	}
+
+	resp = h.callWithToken(token)
+	if resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("second response = %+v, want 503", resp)
+	}
+	if n := h.issuer.requestsSeen(); n != attempts {
+		t.Fatalf("issuer requests = %d, want %d without a retry", n, attempts)
 	}
 }
 

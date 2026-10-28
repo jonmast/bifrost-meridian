@@ -31,6 +31,16 @@ func HTTPTransportPreAuthHook(ctx *schemas.BifrostContext, req *schemas.HTTPRequ
 	return p.HTTPTransportPreAuthHook(ctx, req)
 }
 
+// HTTPTransportResponseHeadersHook drops a cached Virtual Key value when the
+// response shows Bifrost could not use it.
+func HTTPTransportResponseHeadersHook(ctx *schemas.BifrostContext, req *schemas.HTTPRequest, resp *schemas.HTTPResponseMetadata) error {
+	p := plugin.Load()
+	if p == nil {
+		return nil
+	}
+	return p.HTTPTransportResponseHeadersHook(ctx, req, resp)
+}
+
 func Cleanup() error { return nil }
 
 func main() {}

@@ -29,14 +29,23 @@ const (
 	virtualKeyPrefix    = "sk-bf-"
 )
 
-// Plugin holds the validated configuration and the two resolution components.
+// parserLeeway is both the parser's clock-skew allowance and the token cache's
+// expiry grace, so a cached token is never accepted longer than the parser
+// would accept it.
+const parserLeeway = 30 * time.Second
+
+// Plugin holds the validated configuration, the resolution components and the
+// checked-token cache. Token checks and Virtual Key lookups are cached, so
+// repeat requests make no upstream calls; the response hook drops a cached
+// Virtual Key value when Bifrost could not use it.
 type Plugin struct {
-	parser      *jwt.Parser
-	mappings    map[mappingKey]mapping
-	clients     map[string]struct{}
-	signingKeys *keySource
-	virtualKeys *virtualKeyResolver
-	logger      *slog.Logger
+	parser        *jwt.Parser
+	mappings      map[mappingKey]mapping
+	clients       map[string]struct{}
+	signingKeys   *keySource
+	virtualKeys   *virtualKeyResolver
+	checkedTokens tokenCache
+	logger        *slog.Logger
 }
 
 // New builds a Plugin from the config Bifrost passes to Init.
@@ -54,7 +63,7 @@ func New(config any, getenv func(string) string, logs io.Writer) (*Plugin, error
 			jwt.WithValidMethods([]string{"RS256"}),
 			jwt.WithIssuer(settings.issuer),
 			jwt.WithAudience(settings.audience),
-			jwt.WithLeeway(30*time.Second),
+			jwt.WithLeeway(parserLeeway),
 			jwt.WithExpirationRequired(),
 		),
 		mappings:    settings.mappings,
@@ -86,23 +95,34 @@ func (p *Plugin) HTTPTransportPreAuthHook(ctx *schemas.BifrostContext, req *sche
 		requestCtx = ctx
 	}
 
+	now := time.Now()
 	var claims idClaims
-	var keyErr error
-	token, err := p.parser.ParseWithClaims(found.token, &claims, func(token *jwt.Token) (any, error) {
-		keys, err := p.signingKeys.verificationKeys(requestCtx, token)
+	if cached, ok := p.checkedTokens.get(found.token, now); ok {
+		claims.Subject = cached.subject
+		claims.ClientID = cached.clientID
+	} else {
+		var keyErr error
+		token, err := p.parser.ParseWithClaims(found.token, &claims, func(token *jwt.Token) (any, error) {
+			keys, err := p.signingKeys.verificationKeys(requestCtx, token)
+			if err != nil {
+				keyErr = err
+			}
+			return keys, err
+		})
+		if keyErr != nil {
+			if errors.Is(keyErr, errIssuerUnavailable) {
+				return p.rejection(http.StatusServiceUnavailable, keyErr.Error(), claims, ""), nil
+			}
+			return p.rejection(http.StatusUnauthorized, "unknown signing key", claims, ""), nil
+		}
 		if err != nil {
-			keyErr = err
+			return p.rejection(http.StatusUnauthorized, rejectionReason(err, token), claims, ""), nil
 		}
-		return keys, err
-	})
-	if keyErr != nil {
-		if errors.Is(keyErr, errIssuerUnavailable) {
-			return p.rejection(http.StatusServiceUnavailable, keyErr.Error(), claims, ""), nil
-		}
-		return p.rejection(http.StatusUnauthorized, "unknown signing key", claims, ""), nil
-	}
-	if err != nil {
-		return p.rejection(http.StatusUnauthorized, rejectionReason(err, token), claims, ""), nil
+		p.checkedTokens.put(found.token, checkedToken{
+			subject:    claims.Subject,
+			clientID:   claims.ClientID,
+			validUntil: claims.ExpiresAt.Time.Add(parserLeeway),
+		}, now)
 	}
 
 	switch {
@@ -137,6 +157,27 @@ func (p *Plugin) HTTPTransportPreAuthHook(ctx *schemas.BifrostContext, req *sche
 	}
 	applySwap(req.Headers, value, found.carriers)
 	return nil, nil
+}
+
+// HTTPTransportResponseHeadersHook drops a cached Virtual Key value when Bifrost
+// refused the request carrying it: governance answers 401 for a value it does
+// not know (a deleted key) and 403 for an inactive one. req is the request as
+// authentication saw it, so its x-bf-vk is the value the swap set. Transport
+// hooks can't read values the pre-auth hook put on its context, so the value
+// is the only link back. It never changes the response.
+func (p *Plugin) HTTPTransportResponseHeadersHook(_ *schemas.BifrostContext, req *schemas.HTTPRequest, resp *schemas.HTTPResponseMetadata) error {
+	if req == nil || resp == nil {
+		return nil
+	}
+	if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden {
+		return nil
+	}
+	for key, value := range req.Headers {
+		if strings.EqualFold(key, virtualKeyHeader) && value != "" {
+			p.virtualKeys.forget(value)
+		}
+	}
+	return nil
 }
 
 // foundToken is the JWT a request carries, if any, plus the headers holding it.
