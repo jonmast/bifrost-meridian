@@ -5,6 +5,7 @@ go 1.27.0
 require (
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/maximhq/bifrost/core v1.12.0
+	golang.org/x/sync v0.22.0
 )
 
 require (

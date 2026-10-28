@@ -7,6 +7,9 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
+	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 var (
@@ -17,10 +20,15 @@ var (
 )
 
 const (
-	// virtualKeyPageSize is the page the management API search returns.
+	// virtualKeyPageSize is the page size the Plugin asks the management API
+	// for, not the page the API returns.
 	virtualKeyPageSize = 100
 	// maxVirtualKeyPages bounds how far a lookup pages through results.
 	maxVirtualKeyPages = 100
+	// virtualKeyRecheckInterval is how long a value Bifrost refused but a
+	// recheck found still valid keeps later refusals from forcing another
+	// lookup.
+	virtualKeyRecheckInterval = 30 * time.Second
 )
 
 // virtualKeyResolver maps a Virtual Key name to its value, remembering the
@@ -33,10 +41,16 @@ type virtualKeyResolver struct {
 
 	mu     sync.RWMutex
 	values map[string]string
+	// dropped remembers the value a status signal removed for each name, so a
+	// refetch that finds the same value again can start its quiet window.
+	dropped map[string]string
+	// quiet holds values Bifrost refused that a recheck found still valid,
+	// until when further signals for them are ignored.
+	quiet map[string]time.Time
 
-	// fetch serialises cache misses so concurrent requests for one name share
-	// a single management API lookup.
-	fetch sync.Mutex
+	// fetch shares one lookup per name, so concurrent misses for a name cost
+	// one management API request.
+	fetch singleflight.Group
 }
 
 type virtualKeyList struct {
@@ -55,17 +69,46 @@ func (r *virtualKeyResolver) resolve(ctx context.Context, name string) (string, 
 		return value, nil
 	}
 
-	r.fetch.Lock()
-	defer r.fetch.Unlock()
-	// Another request may have filled the cache while this one waited.
+	waiter := r.fetch.DoChan(name, func() (any, error) {
+		return r.resolveUncached(context.WithoutCancel(ctx), name)
+	})
+	select {
+	case <-ctx.Done():
+		return "", fmt.Errorf("%w: %w", errVirtualKeysUnavailable, ctx.Err())
+	case result := <-waiter:
+		if result.Err != nil {
+			return "", result.Err
+		}
+		return result.Val.(string), nil
+	}
+}
+
+// resolveUncached looks the name up and caches its value. A failure is shared
+// with the callers waiting on the same name, and nothing is cached.
+func (r *virtualKeyResolver) resolveUncached(ctx context.Context, name string) (string, error) {
 	if value, ok := r.cached(name); ok {
 		return value, nil
 	}
-
 	value, err := r.lookup(ctx, name)
+	if errors.Is(err, errVirtualKeyNotFound) || errors.Is(err, errVirtualKeyInactive) {
+		// The refusal that dropped the name was justified, so a later
+		// lookup finding the value again must not quiet the next one.
+		r.mu.Lock()
+		delete(r.dropped, name)
+		r.mu.Unlock()
+	}
 	if err != nil {
 		return "", err
 	}
+	r.store(name, value)
+	return value, nil
+}
+
+// store caches a value. When a status signal dropped this name and the lookup
+// found the same value again, Bifrost refused a key that is still valid, so
+// further signals for that value are ignored for a while.
+func (r *virtualKeyResolver) store(name, value string) {
+	now := time.Now()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -73,19 +116,73 @@ func (r *virtualKeyResolver) resolve(ctx context.Context, name string) (string, 
 		r.values = make(map[string]string)
 	}
 	r.values[name] = value
-	return value, nil
+	if dropped := r.dropped[name]; dropped != "" {
+		if dropped == value {
+			if r.quiet == nil {
+				r.quiet = make(map[string]time.Time)
+			}
+			r.quiet[value] = now.Add(virtualKeyRecheckInterval)
+		}
+		delete(r.dropped, name)
+	}
 }
 
-// forget drops every name cached with value, so the next request for it
-// refetches.
+// forget drops every name cached with value after Bifrost refused it, so the
+// next request refetches. A value a recheck found still valid is left alone
+// for virtualKeyRecheckInterval: 403 also answers a blocked model or a
+// passthrough Upstream's own refusal, which would otherwise cost a lookup per
+// request. Values that were never cached leave no trace.
 func (r *virtualKeyResolver) forget(value string) {
+	now := time.Now()
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if until, ok := r.quiet[value]; ok {
+		if now.Before(until) {
+			return
+		}
+		delete(r.quiet, value)
+	}
 	for name, cached := range r.values {
-		if cached == value {
-			delete(r.values, name)
+		if cached != value {
+			continue
+		}
+		delete(r.values, name)
+		if r.dropped == nil {
+			r.dropped = make(map[string]string)
+		}
+		r.dropped[name] = value
+	}
+}
+
+// forgetRenamed drops cached names other than name whose value is value:
+// governance resolved value under name, so an older name for that value is
+// stale without Bifrost ever refusing the value. Renames are not throttled.
+func (r *virtualKeyResolver) forgetRenamed(value, name string) {
+	if !r.hasStaleName(value, name) {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for cachedName, cached := range r.values {
+		if cached == value && cachedName != name {
+			delete(r.values, cachedName)
+			delete(r.dropped, cachedName)
 		}
 	}
+}
+
+// hasStaleName keeps the per-chunk post hook to a read lock when there is
+// nothing to drop.
+func (r *virtualKeyResolver) hasStaleName(value, name string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for cachedName, cached := range r.values {
+		if cached == value && cachedName != name {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *virtualKeyResolver) cached(name string) (string, bool) {

@@ -36,8 +36,9 @@ const parserLeeway = 30 * time.Second
 
 // Plugin holds the validated configuration, the resolution components and the
 // checked-token cache. Token checks and Virtual Key lookups are cached, so
-// repeat requests make no upstream calls; the response hook drops a cached
-// Virtual Key value when Bifrost could not use it.
+// repeat requests make no calls to Pocket ID or the management API; the
+// response and post hooks drop a cached Virtual Key value when Bifrost could
+// not use it or resolved it under another name.
 type Plugin struct {
 	parser        *jwt.Parser
 	mappings      map[mappingKey]mapping
@@ -178,6 +179,19 @@ func (p *Plugin) HTTPTransportResponseHeadersHook(_ *schemas.BifrostContext, req
 		}
 	}
 	return nil
+}
+
+// PostLLMHook drops a cached value governance resolved under another name, so a
+// renamed Virtual Key is refetched; Bifrost keeps accepting the old value.
+func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if ctx != nil {
+		value, _ := ctx.Value(schemas.BifrostContextKeyVirtualKey).(string)
+		name, _ := ctx.Value(schemas.BifrostContextKeyGovernanceVirtualKeyName).(string)
+		if value != "" && name != "" {
+			p.virtualKeys.forgetRenamed(value, name)
+		}
+	}
+	return resp, bifrostErr, nil
 }
 
 // foundToken is the JWT a request carries, if any, plus the headers holding it.

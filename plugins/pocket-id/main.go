@@ -41,6 +41,16 @@ func HTTPTransportResponseHeadersHook(ctx *schemas.BifrostContext, req *schemas.
 	return p.HTTPTransportResponseHeadersHook(ctx, req, resp)
 }
 
+// PostLLMHook drops a cached Virtual Key value when governance resolved it
+// under another name, so a renamed key is refetched.
+func PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	p := plugin.Load()
+	if p == nil {
+		return resp, bifrostErr, nil
+	}
+	return p.PostLLMHook(ctx, resp, bifrostErr)
+}
+
 func Cleanup() error { return nil }
 
 func main() {}

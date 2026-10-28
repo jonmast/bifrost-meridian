@@ -16,18 +16,26 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/sync/singleflight"
 )
 
 // errIssuerUnavailable marks a server-side failure fetching or trusting the
 // issuer's metadata, which surfaces as 503 rather than a rejected token.
 var errIssuerUnavailable = errors.New("issuer unavailable")
 
+// errUnknownSigningKey marks a kid the issuer does not publish.
+var errUnknownSigningKey = errors.New("unknown signing key")
+
 const (
 	maxResponseBytes = 1 << 20
 
-	// keyRefetchInterval is how long a failed fetch or an unknown-kid refetch
-	// keeps later requests from trying the issuer again.
+	// keyRefetchInterval is how long a failed fetch or a refetch after an
+	// unknown kid keeps later requests from trying the issuer again.
 	keyRefetchInterval = 30 * time.Second
+
+	// keyMaxAge is how long fetched signing keys are trusted before the next
+	// uncached token refreshes them.
+	keyMaxAge = time.Hour
 )
 
 // httpClient serves both the issuer and the management API. The default
@@ -42,31 +50,53 @@ type keySource struct {
 
 	mu          sync.Mutex
 	keys        map[string]*rsa.PublicKey
+	fetchedAt   time.Time
 	lastAttempt time.Time
 	lastErr     error
+
+	// fetch shares one refetch between every request waiting for it, so a
+	// stalled issuer never holds a lock the other requests need.
+	fetch singleflight.Group
 }
 
 func (s *keySource) verificationKeys(ctx context.Context, token *jwt.Token) (any, error) {
 	kid, _ := token.Header["kid"].(string)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	keys, fetchedAt, lastAttempt, lastErr := s.snapshot()
+	now := time.Now()
 
-	if s.keys == nil {
-		if !s.lastAttempt.IsZero() && time.Since(s.lastAttempt) < keyRefetchInterval {
-			return nil, s.lastErr
-		}
-		keys, err := s.fetchSigningKeys(ctx)
+	// A token without a kid needs the complete set, and an unknown kid may
+	// mean rotation. Both are worth a refetch once the keys are old or the kid
+	// is new, unless the last attempt is still throttled.
+	needFetch := keys == nil || now.Sub(fetchedAt) >= keyMaxAge
+	if !needFetch && kid != "" {
+		_, known := keys[kid]
+		needFetch = !known
+	}
+	if needFetch && !withinThrottle(lastAttempt, now) {
+		refetched, err := s.refresh(ctx, keys != nil)
 		if err != nil {
-			s.lastAttempt, s.lastErr = time.Now(), err
-			return nil, err
+			if keys == nil {
+				return nil, err
+			}
+			// Pocket ID being down must not break tokens signed with a key
+			// that is already cached.
+			lastErr = err
+		} else {
+			keys, lastErr = refetched, nil
 		}
-		s.keys, s.lastErr = keys, nil
+	}
+
+	if keys == nil {
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, fmt.Errorf("%w: no signing keys fetched", errIssuerUnavailable)
 	}
 
 	if kid == "" {
-		set := jwt.VerificationKeySet{Keys: make([]jwt.VerificationKey, 0, len(s.keys))}
-		for _, key := range s.keys {
+		set := jwt.VerificationKeySet{Keys: make([]jwt.VerificationKey, 0, len(keys))}
+		for _, key := range keys {
 			set.Keys = append(set.Keys, key)
 		}
 		if len(set.Keys) == 0 {
@@ -75,25 +105,95 @@ func (s *keySource) verificationKeys(ctx context.Context, token *jwt.Token) (any
 		return set, nil
 	}
 
-	key, ok := s.keys[kid]
-	if ok {
+	if key, ok := keys[kid]; ok {
 		return key, nil
 	}
-
-	if time.Since(s.lastAttempt) < keyRefetchInterval {
-		return nil, fmt.Errorf("unknown signing key %q", kid)
+	// A refetch another request completed while this one was throttled may
+	// have brought the kid.
+	if key, ok := s.cachedKey(kid); ok {
+		return key, nil
 	}
-	s.lastAttempt = time.Now()
+	if lastErr != nil {
+		// An issuer outage answers 503, so a bad refetch doesn't look like an
+		// unknown key to every client.
+		return nil, lastErr
+	}
+	return nil, unknownSigningKey(kid)
+}
+
+// snapshot reads the cache state under the lock. The keys map is replaced, not
+// mutated, so the caller can read it after unlocking.
+func (s *keySource) snapshot() (keys map[string]*rsa.PublicKey, fetchedAt, lastAttempt time.Time, lastErr error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.keys, s.fetchedAt, s.lastAttempt, s.lastErr
+}
+
+func (s *keySource) cachedKey(kid string) (*rsa.PublicKey, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key, ok := s.keys[kid]
+	return key, ok
+}
+
+// refresh fetches the keys once for every caller waiting on them. The fetch
+// runs without the triggering request's cancellation, so one client giving up
+// cannot fail it; each caller stops waiting when its own ctx ends.
+func (s *keySource) refresh(ctx context.Context, refetch bool) (map[string]*rsa.PublicKey, error) {
+	waiter := s.fetch.DoChan("keys", func() (any, error) {
+		return s.fetchAndStore(context.WithoutCancel(ctx), refetch)
+	})
+	select {
+	case <-ctx.Done():
+		return nil, fmt.Errorf("%w: %w", errIssuerUnavailable, ctx.Err())
+	case result := <-waiter:
+		if result.Err != nil {
+			return nil, result.Err
+		}
+		return result.Val.(map[string]*rsa.PublicKey), nil
+	}
+}
+
+// fetchAndStore holds the lock only to update state, never across the network
+// calls.
+func (s *keySource) fetchAndStore(ctx context.Context, refetch bool) (map[string]*rsa.PublicKey, error) {
+	// A caller that read the state before another caller's fetch finished
+	// reuses that fetch's outcome instead of starting a second one.
+	s.mu.Lock()
+	if withinThrottle(s.lastAttempt, time.Now()) || (!refetch && s.keys != nil) {
+		keys, err := s.keys, s.lastErr
+		s.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return keys, nil
+	}
+	s.mu.Unlock()
+
 	keys, err := s.fetchSigningKeys(ctx)
+	now := time.Now()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// A successful initial fetch leaves the throttle alone, so the first
+	// token with a new kid still triggers a refetch.
+	if err != nil || refetch {
+		s.lastAttempt = now
+	}
 	if err != nil {
 		s.lastErr = err
 		return nil, err
 	}
-	s.keys, s.lastErr = keys, nil
-	if key, ok := keys[kid]; ok {
-		return key, nil
-	}
-	return nil, fmt.Errorf("unknown signing key %q", kid)
+	s.keys, s.fetchedAt, s.lastErr = keys, now, nil
+	return keys, nil
+}
+
+func withinThrottle(last, now time.Time) bool {
+	return !last.IsZero() && now.Sub(last) < keyRefetchInterval
+}
+
+func unknownSigningKey(kid string) error {
+	return fmt.Errorf("%w: %q", errUnknownSigningKey, kid)
 }
 
 type discoveryDocument struct {

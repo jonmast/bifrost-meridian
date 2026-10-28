@@ -2,6 +2,7 @@ package pocketid_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
@@ -79,6 +80,7 @@ type fakeIssuer struct {
 	jwksURI         string
 	discoveryStatus int
 	jwksStatus      int
+	jwksGate        chan struct{}
 
 	closeOnce sync.Once
 }
@@ -109,8 +111,12 @@ func newFakeIssuer(t *testing.T, signingKeys map[string]*rsa.PublicKey) *fakeIss
 		f.jwksRequests.Add(1)
 		f.mu.Lock()
 		status := f.jwksStatus
+		gate := f.jwksGate
 		signingKeys := maps.Clone(f.keys)
 		f.mu.Unlock()
+		if gate != nil {
+			<-gate
+		}
 		if status != 0 {
 			w.WriteHeader(status)
 			return
@@ -146,6 +152,20 @@ func (f *fakeIssuer) publish(kid string, key *rsa.PublicKey) {
 	f.keys[kid] = key
 }
 
+// stallJWKS makes JWKS responses wait until the returned release function runs.
+func (f *fakeIssuer) stallJWKS(t *testing.T) (release func()) {
+	t.Helper()
+	gate := make(chan struct{})
+	f.mu.Lock()
+	f.jwksGate = gate
+	f.mu.Unlock()
+
+	var once sync.Once
+	release = func() { once.Do(func() { close(gate) }) }
+	t.Cleanup(release)
+	return release
+}
+
 // managedKey is one Virtual Key the fake management API knows about.
 type managedKey struct {
 	name     string
@@ -171,6 +191,7 @@ type fakeGateway struct {
 	keys     []managedKey
 	status   int
 	requests []gatewayRequest
+	gate     chan struct{}
 
 	closeOnce sync.Once
 }
@@ -220,6 +241,32 @@ func (f *fakeGateway) add(key managedKey) {
 	f.keys = append(f.keys, key)
 }
 
+// rename changes a key's name, as the dashboard would.
+func (f *fakeGateway) rename(oldName, newName string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.keys {
+		if f.keys[i].name == oldName {
+			f.keys[i].name = newName
+		}
+	}
+}
+
+// stall makes management API lookups wait until the returned release function
+// runs, after they were recorded.
+func (f *fakeGateway) stall(t *testing.T) (release func()) {
+	t.Helper()
+	gate := make(chan struct{})
+	f.mu.Lock()
+	f.gate = gate
+	f.mu.Unlock()
+
+	var once sync.Once
+	release = func() { once.Do(func() { close(gate) }) }
+	t.Cleanup(release)
+	return release
+}
+
 func queryInt(values url.Values, name string, fallback int) int {
 	raw := values.Get(name)
 	if raw == "" {
@@ -245,6 +292,13 @@ func (f *fakeGateway) handle(w http.ResponseWriter, r *http.Request) {
 		offset: r.URL.Query().Get("offset"),
 		token:  r.Header.Get("X-Bifrost-Setup-Token"),
 	})
+	gate := f.gate
+	f.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
+
+	f.mu.Lock()
 	status := f.status
 	keys := append([]managedKey(nil), f.keys...)
 	f.mu.Unlock()
@@ -673,6 +727,18 @@ func headerValues(headers map[string]string, name string) []string {
 		}
 	}
 	return values
+}
+
+// waitFor polls cond until it holds, failing the test after a short deadline.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func TestRequestsWithoutPocketIDTokenPassThrough(t *testing.T) {
@@ -1473,6 +1539,118 @@ func TestVirtualKeyThatComesBackIsPickedUp(t *testing.T) {
 	}
 }
 
+func TestStatusSignalsAreThrottledWhileTheValueStaysValid(t *testing.T) {
+	h := newHarness(t)
+	token, swapped := h.swapOnce()
+
+	// Bifrost refused the value even though the management API still returns
+	// it, as a blocked model or a passthrough Upstream's own 401/403 would.
+	h.respond(swapped, http.StatusForbidden)
+	req := newRequest(map[string]string{"Authorization": "Bearer " + token})
+	if resp := h.call(req); resp != nil {
+		t.Fatalf("response = %+v, want nil", resp)
+	}
+	if got := req.Headers["x-bf-vk"]; got != teamA.value {
+		t.Fatalf("x-bf-vk = %q, want %q", got, teamA.value)
+	}
+	if n := len(h.gateway.requestsSeen()); n != 2 {
+		t.Fatalf("management API calls = %d, want one recheck", n)
+	}
+
+	// The same refusal again must not cost another lookup.
+	h.respond(req, http.StatusForbidden)
+	req = newRequest(map[string]string{"Authorization": "Bearer " + token})
+	if resp := h.call(req); resp != nil {
+		t.Fatalf("response = %+v, want nil", resp)
+	}
+	if got := req.Headers["x-bf-vk"]; got != teamA.value {
+		t.Fatalf("x-bf-vk = %q, want %q", got, teamA.value)
+	}
+	if n := len(h.gateway.requestsSeen()); n != 2 {
+		t.Fatalf("management API calls = %d, want the recheck throttled", n)
+	}
+}
+
+func TestSignalAfterAJustifiedRefusalIsNotThrottled(t *testing.T) {
+	h := newHarness(t)
+	token, swapped := h.swapOnce()
+	wantStatus := func(want int) {
+		t.Helper()
+		resp := h.callWithToken(token)
+		switch {
+		case want == 0 && resp != nil:
+			t.Fatalf("response = %+v, want nil", resp)
+		case want != 0 && (resp == nil || resp.StatusCode != want):
+			t.Fatalf("response = %+v, want %d", resp, want)
+		}
+	}
+
+	h.gateway.deactivate(teamA.name)
+	h.respond(swapped, http.StatusForbidden)
+	wantStatus(http.StatusForbidden)
+
+	h.gateway.remove(teamA.name)
+	h.gateway.add(teamA)
+	wantStatus(0)
+
+	h.gateway.remove(teamA.name)
+	h.respond(swapped, http.StatusUnauthorized)
+	wantStatus(http.StatusForbidden)
+
+	if reasons := h.rejectionReasons(); !slices.Equal(reasons, []string{"virtual key inactive", "virtual key not found"}) {
+		t.Fatalf("logged reasons = %v", reasons)
+	}
+	if n := len(h.gateway.requestsSeen()); n != 4 {
+		t.Fatalf("management API calls = %d, want 4", n)
+	}
+}
+
+func TestCancelledLookupDoesNotWaitForTheManagementAPI(t *testing.T) {
+	h := newHarness(t)
+	release := h.gateway.stall(t)
+
+	firstToken := h.token(func(c *tokenClaims) { c.Subject = "user-2"; c.ID = "lookup-first" })
+	firstReq := newRequest(map[string]string{"Authorization": "Bearer " + firstToken})
+	first := make(chan *schemas.HTTPResponse, 1)
+	go func() {
+		resp, _ := h.plugin.HTTPTransportPreAuthHook(testutil.NewContext(), firstReq)
+		first <- resp
+	}()
+	waitFor(t, "the first lookup to reach the management API", func() bool {
+		return len(h.gateway.requestsSeen()) == 1
+	})
+
+	// A client that gave up must not hold a lock the first request owns.
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	cancel()
+	secondReq := newRequest(map[string]string{"Authorization": "Bearer " + h.token(func(c *tokenClaims) { c.Subject = "user-2"; c.ID = "lookup-second" })})
+	second := make(chan *schemas.HTTPResponse, 1)
+	go func() {
+		resp, _ := h.plugin.HTTPTransportPreAuthHook(ctx, secondReq)
+		second <- resp
+	}()
+	select {
+	case resp := <-second:
+		if resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("cancelled lookup response = %+v, want 503", resp)
+		}
+	case <-time.After(2 * time.Second):
+		release()
+		t.Fatal("cancelled lookup waited for the management API")
+	}
+
+	release()
+	if resp := <-first; resp != nil {
+		t.Fatalf("first lookup response = %+v, want nil", resp)
+	}
+	if got := firstReq.Headers["x-bf-vk"]; got != teamB.value {
+		t.Fatalf("first lookup x-bf-vk = %q, want %q", got, teamB.value)
+	}
+	if n := len(h.gateway.requestsSeen()); n != 1 {
+		t.Fatalf("management API calls = %d, want the waiter to share the stalled lookup", n)
+	}
+}
+
 func TestManagementAPIOutageWithAColdCacheIsUnavailable(t *testing.T) {
 	h := newHarness(t)
 	token := h.token()
@@ -1576,6 +1754,86 @@ func TestResponseHookToleratesMissingInputs(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			if err := h.plugin.HTTPTransportResponseHeadersHook(testutil.NewContext(), test.req, test.resp); err != nil {
 				t.Fatalf("response hook returned error: %v", err)
+			}
+		})
+	}
+}
+
+// resolvedNameContext is the context Bifrost hands the post hook: the request's
+// x-bf-vk value plus the name governance resolved it to.
+func resolvedNameContext(value, name string) *schemas.BifrostContext {
+	ctx := testutil.NewContext()
+	ctx.SetValue(schemas.BifrostContextKeyVirtualKey, value)
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyName, name)
+	return ctx
+}
+
+func TestRenamedVirtualKeyIsRefetchedAfterThePostHook(t *testing.T) {
+	h := newHarness(t)
+	token, _ := h.swapOnce()
+
+	h.gateway.rename(teamA.name, "team-a-renamed")
+
+	resp, bifrostErr, err := h.plugin.PostLLMHook(resolvedNameContext(teamA.value, "team-a-renamed"), nil, nil)
+	if err != nil || resp != nil || bifrostErr != nil {
+		t.Fatalf("PostLLMHook = (%v, %v, %v), want the inputs unchanged", resp, bifrostErr, err)
+	}
+
+	h.wantForbidden(token, "virtual key not found")
+	if n := len(h.gateway.requestsSeen()); n != 2 {
+		t.Fatalf("management API calls = %d, want 2", n)
+	}
+}
+
+func TestPostHookKeepsTheCacheWithoutARename(t *testing.T) {
+	tests := []struct {
+		name string
+		ctx  func() *schemas.BifrostContext
+	}{
+		{name: "nil context", ctx: func() *schemas.BifrostContext { return nil }},
+		{name: "no context values", ctx: testutil.NewContext},
+		{name: "same name", ctx: func() *schemas.BifrostContext {
+			return resolvedNameContext(teamA.value, teamA.name)
+		}},
+		{name: "value not cached", ctx: func() *schemas.BifrostContext {
+			return resolvedNameContext("sk-bf-pasted", "someone-else")
+		}},
+		{name: "missing resolved name", ctx: func() *schemas.BifrostContext {
+			ctx := testutil.NewContext()
+			ctx.SetValue(schemas.BifrostContextKeyVirtualKey, teamA.value)
+			return ctx
+		}},
+		{name: "missing value", ctx: func() *schemas.BifrostContext {
+			ctx := testutil.NewContext()
+			ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyName, "team-a-renamed")
+			return ctx
+		}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			h := newHarness(t)
+			token, _ := h.swapOnce()
+
+			wantResp := &schemas.BifrostResponse{}
+			wantErr := &schemas.BifrostError{}
+			resp, bifrostErr, err := h.plugin.PostLLMHook(test.ctx(), wantResp, wantErr)
+			if err != nil {
+				t.Fatalf("PostLLMHook returned error: %v", err)
+			}
+			if resp != wantResp || bifrostErr != wantErr {
+				t.Fatalf("PostLLMHook inputs changed: (%p, %p), want (%p, %p)", resp, bifrostErr, wantResp, wantErr)
+			}
+
+			req := newRequest(map[string]string{"Authorization": "Bearer " + token})
+			if resp := h.call(req); resp != nil {
+				t.Fatalf("response = %+v, want nil", resp)
+			}
+			if got := req.Headers["x-bf-vk"]; got != teamA.value {
+				t.Fatalf("x-bf-vk = %q, want %q", got, teamA.value)
+			}
+			if n := len(h.gateway.requestsSeen()); n != 1 {
+				t.Fatalf("management API calls = %d, want the cache kept", n)
 			}
 		})
 	}
@@ -1741,6 +1999,87 @@ func TestIssuerFailureIsNotRetriedWithinInterval(t *testing.T) {
 	}
 	if n := h.issuer.requestsSeen(); n != attempts {
 		t.Fatalf("issuer requests = %d, want %d without a retry", n, attempts)
+	}
+}
+
+func TestStalledRefetchDoesNotBlockCachedKeys(t *testing.T) {
+	h := newHarness(t)
+	if resp := h.callWithToken(h.token()); resp != nil {
+		t.Fatalf("warm response = %+v, want nil", resp)
+	}
+	if n := h.issuer.jwksRequestsSeen(); n != 1 {
+		t.Fatalf("JWKS requests = %d, want 1", n)
+	}
+
+	release := h.issuer.stallJWKS(t)
+	unknownToken := h.sign(jwt.SigningMethodRS256, keys().primary, "key-unknown", h.defaultMapClaims())
+	refetch := make(chan *schemas.HTTPResponse, 1)
+	go func() {
+		req := newRequest(map[string]string{"Authorization": "Bearer " + unknownToken})
+		resp, _ := h.plugin.HTTPTransportPreAuthHook(testutil.NewContext(), req)
+		refetch <- resp
+	}()
+	waitFor(t, "the refetch to reach the issuer", func() bool {
+		return h.issuer.jwksRequestsSeen() == 2
+	})
+
+	// A new token whose kid is already cached must not wait for the refetch.
+	knownReq := newRequest(map[string]string{"Authorization": "Bearer " + h.token(func(c *tokenClaims) { c.ID = "while-stalled" })})
+	known := make(chan *schemas.HTTPResponse, 1)
+	go func() {
+		resp, _ := h.plugin.HTTPTransportPreAuthHook(testutil.NewContext(), knownReq)
+		known <- resp
+	}()
+	select {
+	case resp := <-known:
+		if resp != nil {
+			t.Fatalf("known-kid response = %+v, want nil", resp)
+		}
+	case <-time.After(2 * time.Second):
+		release()
+		t.Fatal("a token with a cached kid waited for the stalled refetch")
+	}
+	if got := knownReq.Headers["x-bf-vk"]; got != teamA.value {
+		t.Fatalf("known-kid x-bf-vk = %q, want %q", got, teamA.value)
+	}
+
+	release()
+	select {
+	case resp := <-refetch:
+		if resp == nil || resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("unknown kid response = %+v, want 401", resp)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the refetch did not finish after release")
+	}
+}
+
+func TestUnknownKidAfterAFailedFetchIsUnavailable(t *testing.T) {
+	h := newHarness(t)
+	if resp := h.callWithToken(h.token()); resp != nil {
+		t.Fatalf("warm response = %+v, want nil", resp)
+	}
+	h.issuer.mu.Lock()
+	h.issuer.jwksStatus = http.StatusInternalServerError
+	h.issuer.mu.Unlock()
+
+	for _, kid := range []string{"key-unknown-1", "key-unknown-2"} {
+		resp := h.callWithToken(h.sign(jwt.SigningMethodRS256, keys().primary, kid, h.defaultMapClaims()))
+		if resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("%s response = %+v, want 503 while the issuer is down", kid, resp)
+		}
+	}
+	if n := h.issuer.jwksRequestsSeen(); n != 2 {
+		t.Fatalf("JWKS requests = %d, want only the first refetch", n)
+	}
+	reasons := h.rejectionReasons()
+	if len(reasons) != 2 {
+		t.Fatalf("logged reasons = %v, want two rejections", reasons)
+	}
+	for _, reason := range reasons {
+		if !strings.Contains(reason, "issuer unavailable") {
+			t.Fatalf("logged reason = %q, want the issuer failure", reason)
+		}
 	}
 }
 
