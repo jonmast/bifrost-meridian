@@ -55,6 +55,10 @@ const (
 	// optional refs in the chart, so the harness supplies them explicitly.
 	minioAccessKeyEnv = "BIFROST_OBJECT_STORAGE_ACCESS_KEY_ID"
 	minioSecretKeyEnv = "BIFROST_OBJECT_STORAGE_SECRET_ACCESS_KEY"
+
+	// setupTokenEnv is the env var the chart's setup_token references. Plugins
+	// read it from their environment, so it must hold setupToken below.
+	setupTokenEnv = "BIFROST_SETUP_TOKEN"
 )
 
 // httpClient bounds every call to the Gateway so a hung Gateway fails the test.
@@ -85,8 +89,10 @@ type Gateway struct {
 }
 
 // setupToken authorizes management-API calls while dashboard auth is off and no
-// admin exists (Bifrost 2.2.6's OSS management-API setup lock). The site-values
-// template renders it as config.json's setup_token via bifrost.bifrost.setupToken.
+// admin exists (Bifrost 2.2.6's OSS management-API setup lock). The chart
+// renders config.json's setup_token as env.BIFROST_SETUP_TOKEN, and the harness
+// gives that env var this value, so the Gateway, its Plugins and the harness's
+// management calls share one token.
 const setupToken = "e2e-setup-token"
 
 // templateData is what values templates can reference.
@@ -96,7 +102,6 @@ type templateData struct {
 	MinIOEndpoint     string
 	TraceCollectorURL string
 	DatasheetURL      string
-	SetupToken        string
 }
 
 // Image is the Gateway image under test (E2E_IMAGE, default bifrost-meridian:dev).
@@ -167,7 +172,6 @@ func Start(t *testing.T, opts Options) *Gateway {
 		MinIOEndpoint:     "http://" + minioAlias + ":9000",
 		TraceCollectorURL: collector.URL + "/v1/traces",
 		DatasheetURL:      sheet.URL,
-		SetupToken:        setupToken,
 	})
 
 	env, err := resolveEnv(r.Env)
@@ -286,7 +290,8 @@ func (g *Gateway) render(extra []string, data templateData) *rendered {
 }
 
 // resolveEnv plays the kubelet: literal env values pass through, and each
-// required Secret reference gets a fresh random value. Optional references
+// required Secret reference gets a fresh random value, except the setup token,
+// which the Gateway, its Plugins and the harness share. Optional references
 // stay unset, except the MinIO credentials the harness provides.
 func resolveEnv(vars []envVar) (map[string]string, error) {
 	env := map[string]string{}
@@ -294,6 +299,8 @@ func resolveEnv(vars []envVar) (map[string]string, error) {
 		switch {
 		case v.SecretRef == nil:
 			env[v.Name] = v.Value
+		case v.Name == setupTokenEnv:
+			env[v.Name] = setupToken
 		case !v.SecretRef.Optional || v.Name == minioAccessKeyEnv || v.Name == minioSecretKeyEnv:
 			env[v.Name] = randomSecret()
 		}
@@ -302,6 +309,9 @@ func resolveEnv(vars []envVar) (map[string]string, error) {
 		if env[name] == "" {
 			return nil, fmt.Errorf("rendered Gateway env has no %s; is object storage wired to a Secret?", name)
 		}
+	}
+	if env[setupTokenEnv] == "" {
+		return nil, fmt.Errorf("rendered Gateway env has no %s; is the setup token wired to a Secret?", setupTokenEnv)
 	}
 	return env, nil
 }

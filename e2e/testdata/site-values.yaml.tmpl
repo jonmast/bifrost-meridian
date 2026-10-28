@@ -10,9 +10,6 @@ bifrost:
         endpoint: {{ .MinIOEndpoint }}
         bucket: bifrost-logs
   bifrost:
-    # Dashboard auth is off, so Bifrost 2.2.6's OSS setup lock gates every
-    # management-API call on this token (see setupToken in ../gateway.go).
-    setupToken: {{ .SetupToken }}
     plugins:
       otel:
         config:

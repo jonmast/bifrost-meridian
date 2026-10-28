@@ -1,0 +1,23 @@
+# Test-only: enable the pocket-id Plugin and point it at the "pocket-id" stub
+# issuer, with one mapping per client the test mints tokens for. The issuer,
+# audience, subject, client IDs and Virtual Key names must match the literals
+# in pocket_id_test.go.
+bifrost:
+  bifrost:
+    plugins:
+      custom:
+        - name: pocket-id
+          enabled: true
+          path: /app/plugins/pocket-id.so
+          config:
+            issuer: {{ upstream "pocket-id" }}
+            audience: https://bifrost.e2e.test
+            mappings:
+              - subject: e2e-user
+                client_id: e2e-opencode
+                virtual_key: e2e-opencode
+                label: "e2e user, OpenCode"
+              - subject: e2e-user
+                client_id: e2e-pi
+                virtual_key: e2e-pi
+                label: "e2e user, Pi"
