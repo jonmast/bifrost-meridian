@@ -655,3 +655,115 @@ describe("Client Plugin", () => {
     ])
   })
 })
+
+describe("generate request identity defaults", () => {
+  test("registers the defaults on the Claude provider only", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 }, key: VIRTUAL_KEY })
+    await start(host)
+
+    expect(host.providers.get(CLAUDE_PROVIDER_ID)!.settings.headers).toEqual({
+      "x-opencode-agent-mode": "subagent",
+      "x-opencode-agent-name": "generate",
+    })
+    expect(host.providers.get(GO_PROVIDER_ID)!.settings.headers).toBeUndefined()
+  })
+
+  test("a request with no hook applied reaches the Gateway with the defaults", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 }, key: VIRTUAL_KEY })
+    await start(host)
+
+    const claude = host.providers.get(CLAUDE_PROVIDER_ID)!.settings
+    const anthropic = createAnthropic({
+      baseURL: claude.baseURL as string,
+      apiKey: claude.apiKey as string,
+      headers: claude.headers as Record<string, string>,
+    })
+    await anthropic("claude-sonnet-4-6").doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] } as any)
+
+    const go = host.providers.get(GO_PROVIDER_ID)!.settings
+    const openai = createOpenAICompatible({
+      name: "go",
+      baseURL: go.baseURL as string,
+      apiKey: go.apiKey as string,
+      headers: go.headers as Record<string, string> | undefined,
+    })
+    await openai("opencode-go/kimi-k2").doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] } as any)
+
+    const messages = gateway.seen.find((r) => r.path === "/anthropic_passthrough/v1/messages")!
+    expect(messages.headers.get("x-opencode-agent-mode")).toBe("subagent")
+    expect(messages.headers.get("x-opencode-agent-name")).toBe("generate")
+
+    const chat = gateway.seen.find((r) => r.path === "/v1/chat/completions")!
+    expect(chat.headers.get("x-opencode-agent-mode")).toBeNull()
+    expect(chat.headers.get("x-opencode-agent-name")).toBeNull()
+  })
+
+  test("hooked Session requests reach the Gateway with the hook's values, not the defaults", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 }, key: VIRTUAL_KEY })
+    await start(host)
+
+    const claude = host.providers.get(CLAUDE_PROVIDER_ID)!.settings
+    const anthropic = createAnthropic({
+      baseURL: claude.baseURL as string,
+      apiKey: claude.apiKey as string,
+      headers: claude.headers as Record<string, string>,
+    })
+
+    const cases: Array<{ request: Parameters<typeof host.modelRequest>[0]; expected: Record<string, string | null> }> = [
+      {
+        request: { sessionID: "ses_1", providerID: CLAUDE_PROVIDER_ID },
+        expected: {
+          "x-opencode-agent-mode": "primary",
+          "x-opencode-agent-name": "build",
+          "x-opencode-session": "ses_1",
+        },
+      },
+      {
+        request: { sessionID: "ses_1", providerID: CLAUDE_PROVIDER_ID, agent: "heavy" },
+        expected: {
+          "x-opencode-agent-mode": "subagent",
+          "x-opencode-agent-name": "heavy",
+          "x-opencode-session": "ses_1",
+        },
+      },
+      {
+        request: { sessionID: "ses_1", providerID: CLAUDE_PROVIDER_ID, agent: "title", kind: "title" },
+        expected: {
+          "x-opencode-agent-mode": "subagent",
+          "x-opencode-agent-name": "title",
+          "x-meridian-source": "subagent-title",
+          "x-opencode-session": null,
+        },
+      },
+      {
+        request: { sessionID: "ses_1", providerID: CLAUDE_PROVIDER_ID, agent: "compaction", kind: "compaction" },
+        expected: {
+          "x-opencode-agent-mode": "primary",
+          "x-opencode-agent-name": "compaction",
+          "x-meridian-source": "subagent-compaction",
+          "x-opencode-session": "ses_1",
+        },
+      },
+    ]
+
+    for (const c of cases) {
+      const headers = await host.modelRequest(c.request)
+      await anthropic("claude-sonnet-4-6").doGenerate({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+        headers,
+      } as any)
+    }
+
+    const sent = gateway.seen.filter((r) => r.path === "/anthropic_passthrough/v1/messages")
+    expect(sent).toHaveLength(cases.length)
+    cases.forEach((c, i) => {
+      for (const [name, value] of Object.entries(c.expected)) expect(sent[i]!.headers.get(name)).toBe(value)
+    })
+  })
+})

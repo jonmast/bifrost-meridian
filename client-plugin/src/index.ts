@@ -37,6 +37,13 @@ export const INTEGRATION_ID = "bifrost"
 const CATALOG_CACHE_KEY = "catalog"
 const LOG_PREFIX = "[opencode-bifrost]"
 
+/**
+ * OpenCode's stateless generate API calls the model without running any
+ * plugin hook, so these give its requests Meridian's OpenCode identity. A
+ * Session request's `model.request` headers override them.
+ */
+const GENERATE_IDENTITY_HEADERS = { "x-opencode-agent-mode": "subagent", "x-opencode-agent-name": "generate" }
+
 export type ClientPluginOptions = {
   gatewayURL: string
   /** Used by the Quota command (a later ticket). */
@@ -96,7 +103,11 @@ export default Plugin.define({
           p.integrationID = INTEGRATION_ID as unknown as typeof p.integrationID
           // `apiKey` is sent natively by each SDK: `x-api-key` by Anthropic,
           // `Authorization: Bearer` by OpenAI-compatible.
-          p.settings = { ...p.settings, baseURL: provider.baseURL, ...(apiKey ? { apiKey } : {}) }
+          const headers =
+            provider.providerID === CLAUDE_PROVIDER_ID
+              ? { headers: { ...(p.settings?.headers as Record<string, string> | undefined), ...GENERATE_IDENTITY_HEADERS } }
+              : {}
+          p.settings = { ...p.settings, baseURL: provider.baseURL, ...(apiKey ? { apiKey } : {}), ...headers }
         })
         for (const model of provider.models) {
           draft.models.update(provider.providerID, model.id, (m) => {
