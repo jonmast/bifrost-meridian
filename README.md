@@ -14,7 +14,7 @@ Gateway image: Bifrost (the `bifrost/` submodule, pinned at a stable `transports
 - `Dockerfile`: Bifrost's transports Dockerfile, linked dynamically so it can load Plugins.
 - `client-plugin/`: the OpenCode Client Plugin (TS/Bun). See `client-plugin/README.md` to install and configure it.
 - `pi-extension/`: the Pi extension, the Client Plugin for Pi (TS/Bun). See `pi-extension/README.md` to install and configure it.
-- `client-shared/`: code both Client Plugins bundle (Gateway and models.dev discovery, Go reasoning variants, the Quota Service client). Never published. The root `package.json` makes the three a Bun workspace with one `bun.lock`.
+- `client-shared/`: code both Client Plugins bundle (Gateway and models.dev discovery, Go reasoning variants, the Telemetry Hub client, the Pocket ID login). Never published. The root `package.json` makes the three a Bun workspace with one `bun.lock`.
 
 ## Adding a Plugin
 

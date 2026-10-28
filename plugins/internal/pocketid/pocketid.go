@@ -77,7 +77,7 @@ func New(config any, getenv func(string) string, logs io.Writer) (*Plugin, error
 
 // HTTPTransportPreAuthHook inspects the request for a Pocket ID access token,
 // verifies it, and swaps it for the Virtual Key mapped to its subject and
-// client. Requests without a JWT pass through untouched.
+// client. Requests without one pass through untouched.
 func (p *Plugin) HTTPTransportPreAuthHook(ctx *schemas.BifrostContext, req *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
 	if req == nil {
 		return nil, nil
@@ -194,7 +194,7 @@ func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	return resp, bifrostErr, nil
 }
 
-// foundToken is the JWT a request carries, if any, plus the headers holding it.
+// foundToken is the Pocket ID token a request carries, if any, plus the headers holding it.
 type foundToken struct {
 	token    string
 	carriers []string
