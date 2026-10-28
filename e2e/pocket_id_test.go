@@ -65,7 +65,7 @@ func TestPocketIDTokenSwappedForVirtualKey(t *testing.T) {
 	})
 	issuer := gw.Upstream(pocketIDIssuer).URL
 
-	// The Plugin resolves each mapping by name per request, so the Virtual Keys
+	// The Plugin resolves each mapping by name on first use, so the Virtual Keys
 	// only need to exist before the first swapped request.
 	gw.CreateVirtualKey(pocketIDClientOpenCode)
 	gw.CreateVirtualKey(pocketIDClientPi)
@@ -203,6 +203,58 @@ func TestPocketIDTokenSwappedForVirtualKey(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("%s with a pasted Virtual Key: status %s, want 200: %s", routes[0].name, resp.Status, body)
 		}
+	})
+
+	// One token covers every step: the Plugin caches the Virtual Key value, so
+	// the first request after a change reaches Bifrost with the stale value and
+	// Bifrost refuses it itself (403 inactive, 401 unknown). That response makes
+	// the Plugin drop the value, so the next request is refused by the Plugin
+	// after one refetch.
+	t.Run("Virtual Key changes are picked up", func(t *testing.T) {
+		const pluginMessage = "no active Virtual Key is mapped to this Pocket ID user and client"
+		token := mint(map[string]any{"client_id": pocketIDClientPi})
+		request := func() (*http.Response, []byte) { return send(routes[0], token, "") }
+		expectStatus := func(label string, want int) {
+			t.Helper()
+			resp, body := request()
+			if resp.StatusCode != want {
+				t.Fatalf("%s: status %s, want %d: %s", label, resp.Status, want, body)
+			}
+		}
+		expectBifrostRefusal := func(label string, want int) {
+			t.Helper()
+			resp, body := request()
+			if resp.StatusCode != want || bytes.Contains(body, []byte(pluginMessage)) {
+				t.Fatalf("%s: status %s, want %d from Bifrost, not the Plugin: %s", label, resp.Status, want, body)
+			}
+		}
+		expectPluginRefusal := func(label string) {
+			t.Helper()
+			resp, body := request()
+			if resp.StatusCode != http.StatusForbidden || !bytes.Contains(body, []byte(pluginMessage)) {
+				t.Fatalf("%s: status %s, want 403 naming %q: %s", label, resp.Status, pluginMessage, body)
+			}
+		}
+
+		expectStatus("warm request", http.StatusOK)
+
+		gw.UpdateVirtualKey(pocketIDClientPi, map[string]any{"is_active": false})
+		expectBifrostRefusal("deactivated key", http.StatusForbidden)
+		expectPluginRefusal("deactivated key, refetched")
+
+		gw.UpdateVirtualKey(pocketIDClientPi, map[string]any{"is_active": true})
+		expectStatus("reactivated key", http.StatusOK)
+
+		before := upstreamCalls()
+		gw.DeleteVirtualKey(pocketIDClientPi)
+		resp, body := request()
+		if resp.StatusCode < 400 || resp.StatusCode >= 500 || bytes.Contains(body, []byte(pluginMessage)) {
+			t.Fatalf("deleted key: status %s, want 4xx from Bifrost, not the Plugin: %s", resp.Status, body)
+		}
+		if n := upstreamCalls() - before; n != 0 {
+			t.Errorf("deleted key reached the stub Upstreams %d times", n)
+		}
+		expectPluginRefusal("deleted key, refetched")
 	})
 
 	t.Run("Upstreams never see the token", func(t *testing.T) {

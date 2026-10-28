@@ -532,6 +532,91 @@ func (g *Gateway) CreateVirtualKey(name string) string {
 	return out.VirtualKey.Value
 }
 
+// virtualKeyID returns the management API ID of the Virtual Key named name.
+// The search is a substring match, so only an exact-name hit counts.
+func (g *Gateway) virtualKeyID(name string) string {
+	t := g.t
+	t.Helper()
+	endpoint := g.URL + "/api/governance/virtual-keys?search=" + url.QueryEscape(name) + "&limit=100"
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		t.Fatalf("find Virtual Key %q: %v", name, err)
+	}
+	req.Header.Set("X-Bifrost-Setup-Token", setupToken)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("find Virtual Key %q: %v", name, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("find Virtual Key %q: %s: %s", name, resp.Status, raw)
+	}
+	var out struct {
+		VirtualKeys []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"virtual_keys"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("find Virtual Key %q: %v: %s", name, err, raw)
+	}
+	for _, key := range out.VirtualKeys {
+		if key.Name == name {
+			return key.ID
+		}
+	}
+	t.Fatalf("find Virtual Key %q: no exact-name match in %s", name, raw)
+	return ""
+}
+
+// UpdateVirtualKey changes a Virtual Key through the management API, as the
+// operator would in the dashboard. changes is the JSON body, such as
+// {"is_active": false} or {"name": "renamed"}.
+func (g *Gateway) UpdateVirtualKey(name string, changes map[string]any) {
+	t := g.t
+	t.Helper()
+	body, _ := json.Marshal(changes)
+	endpoint := g.URL + "/api/governance/virtual-keys/" + url.PathEscape(g.virtualKeyID(name))
+	req, err := http.NewRequest(http.MethodPut, endpoint, bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("update Virtual Key %q: %v", name, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Bifrost-Setup-Token", setupToken)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("update Virtual Key %q: %v", name, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("update Virtual Key %q: %s: %s", name, resp.Status, raw)
+	}
+}
+
+// DeleteVirtualKey deletes a Virtual Key through the management API, as the
+// operator would in the dashboard.
+func (g *Gateway) DeleteVirtualKey(name string) {
+	t := g.t
+	t.Helper()
+	endpoint := g.URL + "/api/governance/virtual-keys/" + url.PathEscape(g.virtualKeyID(name))
+	req, err := http.NewRequest(http.MethodDelete, endpoint, nil)
+	if err != nil {
+		t.Fatalf("delete Virtual Key %q: %v", name, err)
+	}
+	req.Header.Set("X-Bifrost-Setup-Token", setupToken)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("delete Virtual Key %q: %v", name, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete Virtual Key %q: %s: %s", name, resp.Status, raw)
+	}
+}
+
 // Log polls the management API for the request log with ID id, as Sextant
 // reads it, until it exists or the wait runs out. Logs are written after the
 // response, so a request that just returned may not be logged yet.
