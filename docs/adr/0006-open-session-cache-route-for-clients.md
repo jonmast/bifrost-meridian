@@ -1,8 +1,8 @@
 # An open per-Session cache route for Clients
 
-Sextant serves `GET /v1/cache/{sessionID}` without auth, on the same Ingress as `/v1/quota` and `/v1/usage`. It returns one Session's **Cache Expiry** and how its newest request fared (hit or **Cache Miss**, its **Miss Cause**, the tokens it wrote), and nothing else. The OpenCode Client Plugin's TUI polls it for its cache widget: OpenCode's own message data has cache read and write totals but not the 5m/1h split, so only Sextant knows a Session's TTL. `/v1/sessions` stays behind forward-auth with the session cache UI, because it lists every Session's ID and carries Meridian's telemetry.
+Sextant serves `GET /v1/cache/{sessionID}` without auth, on the same Ingress as `/v1/quota` and `/v1/usage`. It returns one Session's **Cache Expiry** and how its newest request fared (hit or **Cache Miss**, its **Miss Cause**, the tokens it wrote), and nothing else. The OpenCode Client Plugin's TUI polls it for its cache widget, and the Pi extension for its footer cache status: OpenCode's own message data has cache read and write totals but not the 5m/1h split, so only Sextant knows a Session's TTL. `/v1/sessions` stays behind forward-auth with the session cache UI, because it lists every Session's ID and carries Meridian's telemetry.
 
-Asking for a Session needs its ID. OpenCode Session IDs aren't secret, but they aren't listed anywhere open either, and the route reveals token counts and timings, like `/v1/usage`, never content or models.
+Asking for a Session needs its ID. Neither OpenCode's nor Pi's Session IDs are secret, but they aren't listed anywhere open either, and the route reveals token counts and timings, like `/v1/usage`, never content or models.
 
 ## Considered Options
 

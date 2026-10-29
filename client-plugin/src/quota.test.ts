@@ -2,7 +2,13 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { RGBA } from "@opentui/core"
 import { testRender } from "@opentui/solid"
 import serverPlugin, { CLAUDE_PROVIDER_ID } from "./index.js"
-import { eventually, quotaBody as body, stubQuota } from "@jonmast/bifrost-client-shared/testing"
+import {
+  eventually,
+  liveQuotaBody,
+  quotaBody as body,
+  stubQuota,
+  usageSummaryBody,
+} from "@jonmast/bifrost-client-shared/testing"
 import clientPluginTui, { QUOTA_COMMAND_ID } from "./tui.js"
 
 spyOn(console, "warn").mockImplementation(() => {})
@@ -76,25 +82,9 @@ function fakeTui(options: Record<string, unknown>) {
   }
 }
 
-/**
- * `body()` with its 5h window 30% through, resetting in 2h 30m and running out
- * in 1h 30m on the real clock the dialog reads.
- */
-function liveBody(verdicts?: Parameters<typeof body>[0]) {
-  const b = body(verdicts)
-  const fiveHour = b.upstreams.claude!.windows["5h"]!
-  const at = (minutes: number) => new Date(Date.now() + minutes * 60_000 + 20_000).toISOString()
-  fiveHour.resets_at = at(150)
-  fiveHour.projected_exhaustion = at(90)
-  fiveHour.window_seconds = 5 * 3600
-  fiveHour.elapsed_fraction = 0.3
-  fiveHour.projected_used_percent = 112
-  return b
-}
-
 function stub() {
   const quota = stubQuota()
-  quota.state.body = liveBody()
+  quota.state.body = liveQuotaBody()
   return quota
 }
 
@@ -178,16 +168,7 @@ describe("Quota command", () => {
 test("adds today's traffic when the Quota Service has it", async () => {
   const quota = stub()
   cleanups.push(quota.stop)
-  quota.state.usage = {
-    since: new Date().toISOString(),
-    totals: { calls: 14_737, failures: 35, total_tokens: 507_414_315, input_tokens: 500, cache_read_tokens: 480, cache_write_tokens: 0, output_tokens: 0 },
-    last_30m: { rpm: 24.3, tpm: 1_419_612 },
-    top_models: [
-      { model: "", calls: 8602, tokens: 0 },
-      { model: "claude-opus-5-5", calls: 3015, tokens: 292_608_788, input_tokens: 290_000_000, cache_read_tokens: 275_500_000 },
-      { model: "deepseek-v4.1-flash", calls: 2959, tokens: 146_000_000 },
-    ],
-  }
+  quota.state.usage = usageSummaryBody()
   const tui = fakeTui({ quotaURL: quota.url, quotaPollMs: 0 })
   await startTui(tui)
 

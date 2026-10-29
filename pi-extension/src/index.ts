@@ -18,11 +18,15 @@ import {
   changeSeverity,
   errorMessage,
   getQuota,
+  getUsageSummary,
   refreshQuota,
   renderQuota,
   verdictTracker,
   type QuotaBody,
+  type QuotaReading,
 } from "@jonmast/bifrost-client-shared/quota"
+import { cacheStatus } from "./cache-status.js"
+import { QUOTA_OVERLAY_OPTIONS, QuotaOverlay } from "./quota-overlay.js"
 import { claudeHeaders, effortPayload, goHeaders, SUBAGENT_CHILD_ENV } from "./meridian.js"
 import {
   CLAUDE_API,
@@ -59,6 +63,10 @@ export type ExtensionDeps = {
   env?: Record<string, string | undefined>
   /** The credential `/login` stored, for discovery before a session (and its model registry) exists. */
   storedCredential?: () => Credential | undefined
+  /** How long after a turn the cache status refetches from Sextant, which copies the Gateway's logs every 30s. */
+  cacheLagMs?: number
+  /** The terminal's width, which sets how much of the cache status fits; `process.stdout.columns` when omitted. */
+  terminalColumns?: () => number
 }
 
 /** Group IDs in the catalog cache. */
@@ -200,12 +208,14 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
     }
 
     const quota = quotaFeature(pi, options)
+    const cache = cacheStatus(pi, options, { lagMs: deps.cacheLagMs, terminalColumns: deps.terminalColumns })
 
     let timers: ReturnType<typeof setInterval>[] = []
     const stop = () => {
       for (const timer of timers) clearInterval(timer)
       timers = []
       quota.stop()
+      cache.stop()
     }
 
     pi.on("session_start", (_event, ctx) => {
@@ -219,6 +229,7 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
         timers.push(setInterval(() => void revalidate(key), options.refreshMs))
       }
       quota.start(ctx)
+      cache.start(ctx)
     })
     pi.on("session_shutdown", stop)
 
@@ -253,13 +264,21 @@ function quotaFeature(pi: ExtensionAPI, options: ExtensionOptions) {
     description: "Refresh and show Quota for every Upstream and window",
     handler: async (_args, ctx) => {
       const ticket = verdicts.ticket()
+      const telemetry = { quotaURL: options.quotaURL, timeoutMs: options.quotaTimeoutMs }
+      // RPC has a UI but can't draw a component; print and JSON have neither.
+      const overlay = ctx.mode === "tui"
+      // Today's traffic is an extra: without it the overlay still shows the reading.
+      const usage = overlay ? getUsageSummary(telemetry).catch(() => undefined) : undefined
+      let reading: QuotaReading
       try {
-        const reading = await refreshQuota({ quotaURL: options.quotaURL, timeoutMs: options.quotaTimeoutMs })
-        observe(ticket, reading.body, ctx)
-        show(ctx, `Quota\n\n${renderQuota(reading)}`, "info")
+        reading = await refreshQuota(telemetry)
       } catch (error) {
-        show(ctx, `Telemetry Hub unavailable: ${errorMessage(error)}`, "error")
+        return show(ctx, `Telemetry Hub unavailable: ${errorMessage(error)}`, "error")
       }
+      observe(ticket, reading.body, ctx)
+      if (!overlay) return show(ctx, `Quota\n\n${renderQuota(reading)}`, "info")
+      const data = { reading, usage: await usage, now: new Date() }
+      await ctx.ui.custom<void>((_tui, theme, _keybindings, done) => new QuotaOverlay(theme, data, done), QUOTA_OVERLAY_OPTIONS)
     },
   })
 

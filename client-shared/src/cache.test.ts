@@ -66,26 +66,16 @@ describe("cacheView", () => {
 })
 
 describe("newestStep", () => {
-  const assistant = (completed: number | undefined, read: number, write: number) => ({
-    type: "assistant",
-    time: { created: 0, completed },
-    tokens: { cache: { read, write } },
-  })
+  const step = (endMs: number, read: number, write: number) => ({ endMs, tokens: { read, write } })
 
-  test("is the newest completed assistant message, judged against the one before it", () => {
-    const messages = [
-      assistant(ENDED + 2000, 8999, 12_000),
-      { type: "user", time: { created: 0 } },
-      assistant(ENDED, 8000, 1000),
-      // Still streaming.
-      assistant(undefined, 0, 0),
-    ]
-    expect(newestStep(messages)).toEqual({
+  test("is the newest step, judged against the one before it", () => {
+    const steps = [step(ENDED + 2000, 8999, 12_000), step(ENDED, 8000, 1000)]
+    expect(newestStep(steps)).toEqual({
       step: { endMs: ENDED + 2000, missed: true, written: 12_000 },
       tokens: { read: 8999, write: 12_000 },
     })
-    expect(newestStep([assistant(ENDED, 8000, 1000)])?.step).toEqual({ endMs: ENDED, missed: undefined, written: 1000 })
-    expect(newestStep([{ type: "user", time: { created: 0 } }])).toBeUndefined()
+    expect(newestStep([step(ENDED, 8000, 1000)])?.step).toEqual({ endMs: ENDED, missed: undefined, written: 1000 })
+    expect(newestStep([])).toBeUndefined()
   })
 })
 

@@ -22,6 +22,11 @@
         "solid-js": "1.9.17",
         "typescript": "^7.0.2",
       },
+      "peerDependencies": {
+        "@opentui/core": ">=0.5.12",
+        "@opentui/solid": ">=0.5.12",
+        "solid-js": ">=1.9.0",
+      },
     },
     "client-shared": {
       "name": "@jonmast/bifrost-client-shared",
@@ -37,6 +42,7 @@
       "devDependencies": {
         "@earendil-works/pi-ai": "0.99.2",
         "@earendil-works/pi-coding-agent": "0.99.2",
+        "@earendil-works/pi-tui": "0.99.2",
         "@jonmast/bifrost-client-shared": "workspace:*",
         "@types/bun": "^1.4.2",
         "typescript": "^7.0.2",
@@ -44,6 +50,7 @@
       "peerDependencies": {
         "@earendil-works/pi-ai": "*",
         "@earendil-works/pi-coding-agent": "*",
+        "@earendil-works/pi-tui": "*",
       },
     },
   },

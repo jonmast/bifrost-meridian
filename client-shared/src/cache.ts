@@ -48,8 +48,19 @@ const MISS_CAUSES: Record<MissCause, string> = {
   unknown: "Unknown",
 }
 
-/** A step's prompt cache tokens, as OpenCode reports them. */
+/** A step's prompt cache tokens, as the client reports them. */
 export type StepTokens = { read: number; write: number }
+
+/** Sextant copies the Gateway's logs every 30s; refetch once it has the step. */
+export const SEXTANT_LAG_MS = 35_000
+/** Terminal widths, in columns, from which the footer has room for each detail level. */
+export const FULL_MIN_WIDTH = 120
+export const COMPACT_MIN_WIDTH = 90
+
+/** How much of the cache view fits in a footer `columns` wide. */
+export function cacheDetail(columns: number): CacheDetail {
+  return columns >= FULL_MIN_WIDTH ? "full" : columns >= COMPACT_MIN_WIDTH ? "compact" : "minimal"
+}
 
 /** The client's newest step in a Session. */
 export type LocalStep = {
@@ -64,17 +75,15 @@ export function stepMissed(prev: StepTokens, step: StepTokens): boolean {
   return step.read < prev.read + prev.write
 }
 
-/** An OpenCode message, as far as the widget reads it: an assistant message is one step. */
-export type StepMessage = { type: string; time: { created: number; completed?: number }; tokens?: { cache: StepTokens } }
+/** A session's completed request, as the client can read it back from history. */
+export type Step = { endMs: number; tokens: StepTokens }
 
 /**
- * A Session's newest completed step among its messages, for when the client
- * saw no step end (it started after it), and its tokens to judge the next.
+ * A Session's newest completed step among `steps`, for when the client saw no
+ * step end (it started after it), and its tokens to judge the next.
  */
-export function newestStep(messages: readonly StepMessage[]): { step: LocalStep; tokens: StepTokens } | undefined {
-  const done = messages
-    .flatMap((m) => (m.type === "assistant" && m.time.completed !== undefined && m.tokens ? [{ endMs: m.time.completed, tokens: m.tokens.cache }] : []))
-    .sort((a, b) => a.endMs - b.endMs)
+export function newestStep(steps: readonly Step[]): { step: LocalStep; tokens: StepTokens } | undefined {
+  const done = [...steps].sort((a, b) => a.endMs - b.endMs)
   const last = done.at(-1)
   if (!last) return undefined
   const prev = done.at(-2)

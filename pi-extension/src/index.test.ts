@@ -5,8 +5,17 @@ import { join } from "node:path"
 import type { Api, AuthEvent, AuthPrompt, Credential, Model, Provider } from "@earendil-works/pi-ai"
 import { createModels, InMemoryCredentialStore } from "@earendil-works/pi-ai/compat"
 import { PARENT_SESSION_HEADER, REQUEST_ID_HEADER, SESSION_HEADER } from "@jonmast/bifrost-client-shared/telemetry"
-import { eventually, quotaBody, stubPocketID, stubQuota, type StubPocketID } from "@jonmast/bifrost-client-shared/testing"
-import { CATALOG_FILE, createBifrostExtension, KEY_ENV, OPTIONS_FILE, PROVIDER_ID } from "./index.js"
+import {
+  eventually,
+  liveQuotaBody,
+  quotaBody,
+  sessionCacheBody,
+  stubPocketID,
+  stubQuota,
+  usageSummaryBody,
+  type StubPocketID,
+} from "@jonmast/bifrost-client-shared/testing"
+import { CATALOG_FILE, createBifrostExtension, KEY_ENV, OPTIONS_FILE, PROVIDER_ID, type ExtensionDeps } from "./index.js"
 
 const VIRTUAL_KEY = "sk-bf-test-key"
 
@@ -147,6 +156,49 @@ function stubMetadata() {
 type Notification = { message: string; type?: string }
 type Handler = (event: any, ctx: any) => unknown
 
+/** Theme colors the extension may use; each is a 256-color index, so `tagged` can name it again. */
+const COLORS = ["text", "muted", "dim", "accent", "border", "success", "warning", "error"]
+
+/** Styles with real SGR sequences, which pi-tui's width helpers skip. */
+const theme = {
+  fg: (color: string, text: string) => {
+    const index = COLORS.indexOf(color)
+    if (index < 0) throw new Error(`unexpected theme color ${color}`)
+    return `\x1b[38;5;${index}m${text}\x1b[39m`
+  },
+  bold: (text: string) => `\x1b[1m${text}\x1b[22m`,
+  italic: (text: string) => `\x1b[3m${text}\x1b[23m`,
+  strikethrough: (text: string) => `\x1b[9m${text}\x1b[29m`,
+}
+
+/** Styled text with the styling removed. */
+const plain = (text: string | undefined) => text?.replace(/\x1b\[[0-9;]*m/g, "")
+
+/** Styled text with each color as `<name>…</>`, other styling removed. */
+const tagged = (text: string | undefined) =>
+  plain(text?.replace(/\x1b\[38;5;(\d+)m/g, (_, n) => `<${COLORS[Number(n)]}>`).replace(/\x1b\[39m/g, "</>"))
+
+/** A Bifrost Claude reply; `cacheRead`/`cacheWrite` go in its usage. */
+function assistantMessage(input: Record<string, unknown>) {
+  const { cacheRead = 0, cacheWrite = 0, ...rest } = input as { cacheRead?: number; cacheWrite?: number }
+  return {
+    role: "assistant",
+    content: [{ type: "text", text: "hi" }],
+    api: "anthropic-messages",
+    provider: PROVIDER_ID,
+    model: "anthropic/claude-opus-5-5",
+    usage: { input: 1, output: 1, cacheRead, cacheWrite, totalTokens: 2 + cacheRead + cacheWrite, cost: {} },
+    stopReason: "stop",
+    timestamp: Date.now(),
+    ...rest,
+  }
+}
+
+/** A session entry holding `message`, appended `agoMs` ago. */
+function messageEntry(agoMs: number, message: Record<string, unknown>) {
+  return { type: "message", id: crypto.randomUUID(), parentId: null, timestamp: new Date(Date.now() - agoMs).toISOString(), message }
+}
+
 /** A minimal Pi host: it keeps the last registered provider, the commands and the event handlers. */
 function fakePi() {
   const providers: Provider[] = []
@@ -161,13 +213,34 @@ function fakePi() {
       return () => {}
     },
   }
-  /** `registry` stands in for the session's model registry, e.g. a real pi-ai `Models`. */
-  const state = { hasUI: true, registry: undefined as { getProviderAuth: (provider: string) => Promise<unknown> } | undefined }
+  /** `registry` stands in for the session's model registry, e.g. a real pi-ai `Models`. `entries` are each session's branch. */
+  const state = {
+    mode: "tui" as "tui" | "rpc" | "json" | "print",
+    hasUI: true,
+    registry: undefined as { getProviderAuth: (provider: string) => Promise<unknown> } | undefined,
+    entries: {} as Record<string, unknown[]>,
+  }
+  /** Footer statuses by key, as styled text: see `theme`. */
+  const statuses = new Map<string, string>()
+  /** Components shown with `ui.custom`, newest last. */
+  const overlays: Array<{ component: { render(width: number): string[]; handleInput?(data: string): void }; options: unknown }> = []
+  const custom = (factory: (...args: any[]) => any, options?: unknown) =>
+    new Promise((resolve) => {
+      void Promise.resolve(factory({ requestRender: () => {} }, theme, {}, resolve)).then((component) =>
+        overlays.push({ component, options }),
+      )
+    })
   const ctx = (sessionId: string, key: string | undefined = VIRTUAL_KEY) => ({
+    mode: state.mode,
     hasUI: state.hasUI,
-    sessionManager: { getSessionId: () => sessionId },
+    sessionManager: { getSessionId: () => sessionId, getBranch: () => state.entries[sessionId] ?? [] },
     modelRegistry: state.registry ?? { getProviderAuth: async () => (key ? { auth: { apiKey: key } } : undefined) },
-    ui: { notify: (message: string, type?: string) => void notifications.push({ message, type }) },
+    ui: {
+      notify: (message: string, type?: string) => void notifications.push({ message, type }),
+      setStatus: (key: string, text: string | undefined) => void (text === undefined ? statuses.delete(key) : statuses.set(key, text)),
+      custom,
+      theme,
+    },
   })
   const emit = async (event: string, payload: unknown, context: unknown) => {
     for (const handler of handlers.get(event) ?? []) await handler(payload, context)
@@ -181,7 +254,15 @@ function fakePi() {
     provider: () => providers.at(-1)!,
     models: () => providers.at(-1)!.getModels() as readonly Model<Api>[],
     model: (id: string) => providers.at(-1)!.getModels().find((m) => m.id === id) as Model<Api> | undefined,
+    statuses,
+    overlays,
+    /** The newest overlay rendered at `width`, unstyled. */
+    shown: (width = 120) => overlays.at(-1)!.component.render(width).map((line) => plain(line)!),
+    press: (data: string) => overlays.at(-1)!.component.handleInput?.(data),
     startSession: (sessionId: string, key?: string) => emit("session_start", { type: "session_start" }, ctx(sessionId, key)),
+    /** A finished assistant message in `sessionId`, as Pi reports it. */
+    messageEnd: (sessionId: string, message: Record<string, unknown>) =>
+      emit("message_end", { type: "message_end", message: assistantMessage(message) }, ctx(sessionId)),
     shutdown: () => emit("session_shutdown", { type: "session_shutdown" }, undefined),
     runCommand: async (name: string, sessionId = "ses_1") => commands.get(name)!.handler("", ctx(sessionId)),
   }
@@ -224,6 +305,7 @@ async function load(input: {
   env?: Record<string, string | undefined>
   storedKey?: string | null
   stored?: () => Credential | undefined
+  deps?: Partial<ExtensionDeps>
 }) {
   const storedKey = input.storedKey === null ? undefined : (input.storedKey ?? VIRTUAL_KEY)
   const storedCredential =
@@ -234,6 +316,7 @@ async function load(input: {
     options: input.options,
     env: input.env ?? {},
     storedCredential,
+    ...input.deps,
   })
   await extension(pi.api as any)
   cleanups.push(pi.shutdown)
@@ -490,18 +573,97 @@ describe("Pi extension", () => {
 })
 
 describe("Quota", () => {
-  test("/quota refreshes and shows every Upstream and window", async () => {
+  test("/quota shows the refreshed reading in an overlay that esc closes", async () => {
     const { quota, agentDir, options } = setup()
+    quota.state.body = liveQuotaBody()
     const pi = await load({ agentDir, options })
-    await pi.runCommand("quota")
+    const running = pi.runCommand("quota")
+    await eventually(() => expect(pi.overlays).toHaveLength(1))
     expect(quota.calls).toEqual(["POST /v1/quota/refresh"])
-    const shown = pi.notifications.at(-1)!
-    expect(shown.type).toBe("info")
-    expect(shown.message).toContain("claude")
-    expect(shown.message).toContain("5h: 42.5%")
-    expect(shown.message).toContain("opencode-go")
-    expect(shown.message).toContain("last error: opencode.ai: HTTP 502")
-    expect(shown.message).toMatch(/weekly: .*\[stale\]/)
+    expect(pi.overlays[0]!.options).toMatchObject({ overlay: true })
+    const shown = pi.shown().join("\n")
+    expect(shown).toContain("claude")
+    expect(shown).toMatch(/5h +█{6}▓{3}░{11} +43% +● on track +resets in 2h 30m/)
+    expect(shown).toContain("deficit 13% · runs out in 1h 30m · →112% at reset")
+    expect(shown).toContain("opencode-go")
+    expect(shown).toMatch(/weekly +█{2}░{18} +10%/)
+    expect(shown).not.toContain("Not fresh")
+    expect(shown).not.toContain("today")
+    expect(pi.notifications).toEqual([])
+    pi.press("\x1b")
+    await running
+  })
+
+  test("the overlay shows stale, last error and not-fresh states", async () => {
+    const { quota, agentDir, options } = setup()
+    quota.state.fresh = false
+    const pi = await load({ agentDir, options })
+    void pi.runCommand("quota")
+    await eventually(() => expect(pi.overlays).toHaveLength(1))
+    const shown = pi.shown().join("\n")
+    expect(shown).toContain("Not fresh")
+    expect(shown).toContain("last error: opencode.ai: HTTP 502")
+    expect(shown).toMatch(/weekly .*\[stale\]/)
+  })
+
+  test("the overlay still shows the latest data when the refresh fails", async () => {
+    const { quota, agentDir, options } = setup()
+    quota.state.refreshStatus = 500
+    const pi = await load({ agentDir, options })
+    void pi.runCommand("quota")
+    await eventually(() => expect(pi.overlays).toHaveLength(1))
+    expect(quota.calls).toEqual(["POST /v1/quota/refresh", "GET /v1/quota"])
+    const shown = pi.shown().join("\n")
+    expect(shown).toContain("Refresh failed (POST /v1/quota/refresh: HTTP 500)")
+    expect(shown).toMatch(/5h .* 43%/)
+  })
+
+  test("the overlay adds today's traffic when the Telemetry Hub has it", async () => {
+    const { quota, agentDir, options } = setup()
+    quota.state.usage = usageSummaryBody()
+    const pi = await load({ agentDir, options })
+    void pi.runCommand("quota")
+    await eventually(() => expect(pi.overlays).toHaveLength(1))
+    const shown = pi.shown().join("\n")
+    expect(shown).toMatch(/15k calls +35 failed +507M tokens +96% cache read +24 rpm +1\.4M tpm/)
+    expect(shown).toMatch(/claude-opus-5-5 +█{20} 293M · 3k calls · 95% cache read/)
+    expect(shown).toMatch(/deepseek-v4\.1-flash +█{10}░{10} 146M · 3k calls +│$/m)
+  })
+
+  test("every overlay line fits its width", async () => {
+    const { quota, agentDir, options } = setup()
+    quota.state.body = liveQuotaBody()
+    quota.state.usage = usageSummaryBody()
+    const pi = await load({ agentDir, options })
+    void pi.runCommand("quota")
+    await eventually(() => expect(pi.overlays).toHaveLength(1))
+    for (const width of [60, 120]) {
+      const lines = pi.shown(width)
+      expect(lines.map((line) => line.length)).toEqual(lines.map(() => width))
+    }
+  })
+
+  test("prints the reading as text, in print and in RPC modes", async () => {
+    const { quota, agentDir, options } = setup()
+    const log = spyOn(console, "log").mockImplementation(() => {})
+    cleanups.push(() => log.mockRestore())
+    const pi = await load({ agentDir, options })
+    pi.state.mode = "print"
+    pi.state.hasUI = false
+    await pi.runCommand("quota")
+    expect(pi.overlays).toHaveLength(0)
+    // RPC reports a UI but can't draw a component.
+    pi.state.mode = "rpc"
+    pi.state.hasUI = true
+    await pi.runCommand("quota")
+    expect(pi.overlays).toHaveLength(0)
+    expect(quota.calls).toEqual(["POST /v1/quota/refresh", "POST /v1/quota/refresh"])
+    const printed = String(log.mock.calls.at(-1)?.[0])
+    expect(printed).toContain("claude")
+    expect(printed).toContain("5h: 42.5%")
+    expect(printed).toContain("opencode-go")
+    expect(printed).toContain("last error: opencode.ai: HTTP 502")
+    expect(printed).toMatch(/weekly: .*\[stale\]/)
   })
 
   test("/quota reports a Telemetry Hub that is down as an error", async () => {
@@ -540,6 +702,146 @@ describe("Quota", () => {
     await pi.startSession("ses_child")
     await Bun.sleep(60)
     expect(quota.calls).toEqual([])
+  })
+})
+
+describe("Cache status", () => {
+  const MIN = 60_000
+  const CACHE = "bifrost-cache"
+
+  test("shows the time since the session's last request over Sextant's TTL", async () => {
+    const { quota, agentDir, options } = setup()
+    quota.state.caches.ses_1 = sessionCacheBody({ endedAgoMs: 12 * MIN })
+    const pi = await load({ agentDir, options })
+    await pi.startSession("ses_1")
+    await eventually(() => expect(plain(pi.statuses.get(CACHE))).toMatch(/^cache 12m 0\ds \/ 1h$/))
+    expect(tagged(pi.statuses.get(CACHE))).toStartWith("<success>")
+    expect(quota.cacheCalls).toEqual(["ses_1"])
+  })
+
+  test("turns amber while Cooling and red, struck through, once Cold", async () => {
+    const { quota, agentDir, options } = setup()
+    quota.state.caches.ses_cooling = sessionCacheBody({ endedAgoMs: 4.75 * MIN, ttlSeconds: 300 })
+    quota.state.caches.ses_cold = sessionCacheBody({ endedAgoMs: 61 * MIN })
+    const cooling = await load({ agentDir, options })
+    await cooling.startSession("ses_cooling")
+    await eventually(() => expect(tagged(cooling.statuses.get(CACHE))).toMatch(/^<warning>cache 4m 4\ds \/ 5m<\/>$/))
+    const cold = await load({ agentDir, options })
+    await cold.startSession("ses_cold")
+    await eventually(() => expect(tagged(cold.statuses.get(CACHE))).toMatch(/^<error>cache 1h 01m \/ 1h<\/>$/))
+    expect(cold.statuses.get(CACHE)).toStartWith("\x1b[9m")
+  })
+
+  test("restarts the count when a turn ends, and refetches once Sextant has it", async () => {
+    const { quota, agentDir, options } = setup()
+    quota.state.caches.ses_1 = sessionCacheBody({ endedAgoMs: 12 * MIN })
+    const pi = await load({ agentDir, options, deps: { cacheLagMs: 50 } })
+    await pi.startSession("ses_1")
+    await eventually(() => expect(plain(pi.statuses.get(CACHE))).toStartWith("cache 12m"))
+    await pi.messageEnd("ses_1", { cacheRead: 40_000 })
+    expect(plain(pi.statuses.get(CACHE))).toBe("cache 0s / 1h")
+    await eventually(() => expect(quota.cacheCalls).toEqual(["ses_1", "ses_1"]))
+  })
+
+  test("shows a Cache Miss at once, then its Miss Cause from Sextant", async () => {
+    const { quota, agentDir, options } = setup()
+    const pi = await load({ agentDir, options, deps: { cacheLagMs: 50 } })
+    await pi.startSession("ses_1")
+    await pi.messageEnd("ses_1", { cacheRead: 40_000, cacheWrite: 2_000 })
+    await pi.messageEnd("ses_1", { cacheRead: 0, cacheWrite: 84_000 })
+    expect(plain(pi.statuses.get(CACHE))).toBe("cache 0s / ? · miss 84k")
+    expect(tagged(pi.statuses.get(CACHE))).toEndWith("<error> · miss 84k</>")
+    quota.state.caches.ses_1 = sessionCacheBody({ endedAgoMs: 0, missCause: "expired", written: 84_000 })
+    await eventually(() => expect(plain(pi.statuses.get(CACHE))).toBe("cache 0s / 1h · miss Expired 84k"))
+  })
+
+  test("follows only the viewed session's Bifrost replies", async () => {
+    const { quota, agentDir, options } = setup()
+    quota.state.caches.ses_1 = sessionCacheBody({ endedAgoMs: 12 * MIN })
+    const pi = await load({ agentDir, options, deps: { cacheLagMs: 20 } })
+    await pi.startSession("ses_1")
+    await eventually(() => expect(plain(pi.statuses.get(CACHE))).toStartWith("cache 12m"))
+    // An in-process pi-subagents child, then a reply from another provider.
+    await pi.messageEnd("ses_child", { cacheRead: 1_000 })
+    await pi.messageEnd("ses_1", { provider: "opencode-go", cacheRead: 1_000 })
+    await Bun.sleep(60)
+    expect(plain(pi.statuses.get(CACHE))).toStartWith("cache 12m")
+    expect(quota.cacheCalls).toEqual(["ses_1"])
+  })
+
+  test("a resumed session starts from its newest Bifrost reply", async () => {
+    const { agentDir, options } = setup()
+    const pi = await load({ agentDir, options })
+    pi.state.entries.ses_1 = [
+      messageEntry(9 * MIN, assistantMessage({ cacheRead: 40_000, cacheWrite: 2_000 })),
+      messageEntry(3 * MIN, assistantMessage({ cacheRead: 0, cacheWrite: 50_000 })),
+      messageEntry(1 * MIN, assistantMessage({ provider: "opencode-go", cacheRead: 9_000 })),
+      messageEntry(1 * MIN, { role: "user", content: "next", timestamp: Date.now() }),
+    ]
+    await pi.startSession("ses_1")
+    expect(plain(pi.statuses.get(CACHE))).toMatch(/^cache 3m 0\ds \/ \? · miss 50k$/)
+  })
+
+  test("stays out of the footer until the session has a Bifrost request", async () => {
+    const { quota, agentDir, options } = setup()
+    const pi = await load({ agentDir, options })
+    pi.state.entries.ses_1 = [messageEntry(MIN, assistantMessage({ provider: "opencode-go" }))]
+    await pi.startSession("ses_1")
+    await eventually(() => expect(quota.cacheCalls).toEqual(["ses_1"]))
+    await Bun.sleep(20)
+    expect(pi.statuses.has(CACHE)).toBe(false)
+    await pi.messageEnd("ses_1", { cacheRead: 0 })
+    expect(plain(pi.statuses.get(CACHE))).toBe("cache 0s / ?")
+  })
+
+  test("shortens in narrow terminals", async () => {
+    const { quota, agentDir, options } = setup()
+    quota.state.caches.ses_1 = sessionCacheBody({ endedAgoMs: 12 * MIN, missCause: "expired", written: 84_000 })
+    let columns = 100
+    const pi = await load({ agentDir, options, deps: { terminalColumns: () => columns } })
+    await pi.startSession("ses_1")
+    await eventually(() => expect(plain(pi.statuses.get(CACHE))).toMatch(/^12m 0\ds \/ 1h · miss Expired$/))
+    columns = 80
+    await eventually(() => expect(plain(pi.statuses.get(CACHE))).toBe("12m · miss"))
+  })
+
+  test("skips failed replies, as Sextant does", async () => {
+    const { agentDir, options } = setup()
+    const pi = await load({ agentDir, options })
+    pi.state.entries.ses_1 = [messageEntry(5 * MIN, assistantMessage({ cacheRead: 40_000 }))]
+    await pi.startSession("ses_1")
+    await pi.messageEnd("ses_1", { stopReason: "error", errorMessage: "rate limited" })
+    expect(plain(pi.statuses.get(CACHE))).toMatch(/^cache 5m 0\ds \/ \?$/)
+  })
+
+  test("clears itself and its pending refetch when the session shuts down", async () => {
+    const { quota, agentDir, options } = setup()
+    quota.state.caches.ses_1 = sessionCacheBody({ endedAgoMs: 12 * MIN })
+    const pi = await load({ agentDir, options, deps: { cacheLagMs: 30 } })
+    await pi.startSession("ses_1")
+    await pi.messageEnd("ses_1", { cacheRead: 1_000 })
+    await pi.shutdown()
+    await Bun.sleep(80)
+    expect(pi.statuses.has(CACHE)).toBe(false)
+    expect(quota.cacheCalls).toEqual(["ses_1"])
+  })
+
+  test("doesn't run outside a TUI or in a pi-subagents runner process", async () => {
+    const { quota, agentDir, options } = setup()
+    const headless = await load({ agentDir, options })
+    headless.state.mode = "print"
+    headless.state.hasUI = false
+    await headless.startSession("ses_1")
+    // RPC streams `setStatus` requests instead of drawing a footer.
+    const rpc = await load({ agentDir, options })
+    rpc.state.mode = "rpc"
+    await rpc.startSession("ses_rpc")
+    const child = await load({ agentDir, options, env: { PI_SUBAGENT_CHILD: "1" } })
+    await child.startSession("ses_child")
+    await child.messageEnd("ses_child", { cacheRead: 1_000 })
+    await Bun.sleep(40)
+    expect(quota.cacheCalls).toEqual([])
+    expect(headless.statuses.size + rpc.statuses.size + child.statuses.size).toBe(0)
   })
 })
 

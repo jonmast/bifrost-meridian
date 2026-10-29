@@ -3,22 +3,18 @@ import { TextAttributes, type MouseEvent } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
 import { createEffect, createSignal, on, Show } from "solid-js"
 import {
+  cacheDetail,
   cacheView,
-  type CacheDetail,
   getSessionCache,
   newestStep,
+  SEXTANT_LAG_MS,
   stepMissed,
   type CacheState,
   type LocalStep,
   type SessionCache,
+  type Step,
   type StepTokens,
 } from "@jonmast/bifrost-client-shared/cache"
-
-/** Sextant copies the Gateway's logs every 30s; refetch once it has the step. */
-const SEXTANT_LAG_MS = 35_000
-/** Terminal widths, in columns, from which the footer has room for each detail level. */
-const FULL_MIN_WIDTH = 120
-const COMPACT_MIN_WIDTH = 90
 
 type Context = Pick<Plugin.Context, "data" | "theme" | "ui">
 
@@ -58,7 +54,11 @@ export function registerCacheWidget(
     } catch {
       return
     }
-    const newest = newestStep(ctx.data.session.message.list(sessionID))
+    // An assistant message with a completion time is one step.
+    const past = ctx.data.session.message.list(sessionID).flatMap((m): Step[] =>
+      m.type === "assistant" && m.time.completed !== undefined && m.tokens ? [{ endMs: m.time.completed, tokens: m.tokens.cache }] : [],
+    )
+    const newest = newestStep(past)
     if (!newest || disposed || steps()[sessionID]) return
     previous.set(sessionID, newest.tokens)
     setSteps((all) => ({ ...all, [sessionID]: newest.step }))
@@ -106,10 +106,13 @@ export function registerCacheWidget(
       ),
     )
     const dimensions = useTerminalDimensions()
-    const detail = (): CacheDetail =>
-      dimensions().width >= FULL_MIN_WIDTH ? "full" : dimensions().width >= COMPACT_MIN_WIDTH ? "compact" : "minimal"
     const view = () =>
-      cacheView({ cache: caches()[props.sessionID], step: steps()[props.sessionID], now: now(), detail: detail() })
+      cacheView({
+        cache: caches()[props.sessionID],
+        step: steps()[props.sessionID],
+        now: now(),
+        detail: cacheDetail(dimensions().width),
+      })
     return (
       <box
         flexDirection="row"

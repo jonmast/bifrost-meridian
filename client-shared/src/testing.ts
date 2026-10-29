@@ -2,6 +2,7 @@
 
 import { createHash } from "node:crypto"
 
+import type { MissCause, SessionCache } from "./cache.js"
 import type { QuotaBody, UsageSummary } from "./quota.js"
 
 export const QUOTA_RESETS = "2026-09-27T15:00:00Z"
@@ -47,9 +48,68 @@ export function quotaBody(
   }
 }
 
-/** A stub Quota Service that records call order and can fail, hang or throttle refreshes. */
+/**
+ * `quotaBody()` with its 5h window 30% through, resetting in 2h 30m and
+ * running out in 1h 30m on the real clock a dialog reads.
+ */
+export function liveQuotaBody(verdicts?: Parameters<typeof quotaBody>[0]): QuotaBody {
+  const b = quotaBody(verdicts)
+  const fiveHour = b.upstreams.claude!.windows["5h"]!
+  const at = (minutes: number) => new Date(Date.now() + minutes * 60_000 + 20_000).toISOString()
+  fiveHour.resets_at = at(150)
+  fiveHour.projected_exhaustion = at(90)
+  fiveHour.window_seconds = 5 * 3600
+  fiveHour.elapsed_fraction = 0.3
+  fiveHour.projected_used_percent = 112
+  return b
+}
+
+/** A `GET /v1/usage/summary` body; its first model is unnamed, as for requests with no model. */
+export function usageSummaryBody(): UsageSummary {
+  return {
+    since: new Date().toISOString(),
+    totals: { calls: 14_737, failures: 35, total_tokens: 507_414_315, input_tokens: 500, cache_read_tokens: 480, cache_write_tokens: 0, output_tokens: 0 },
+    last_30m: { rpm: 24.3, tpm: 1_419_612 },
+    top_models: [
+      { model: "", calls: 8602, tokens: 0 },
+      { model: "claude-opus-5-5", calls: 3015, tokens: 292_608_788, input_tokens: 290_000_000, cache_read_tokens: 275_500_000 },
+      { model: "deepseek-v4.1-flash", calls: 2959, tokens: 146_000_000 },
+    ],
+  }
+}
+
+/**
+ * A `GET /v1/cache/{id}` body: the newest request ended `endedAgoMs` ago and
+ * wrote at `ttlSeconds` (unknown when `0`); a miss names its cause.
+ */
+export function sessionCacheBody(input: { endedAgoMs: number; ttlSeconds?: number; missCause?: MissCause; written?: number }): SessionCache {
+  const ended = Date.now() - input.endedAgoMs
+  const ttl = input.ttlSeconds ?? 3600
+  return {
+    cache_expiry: {
+      expires_at: ttl ? new Date(ended + ttl * 1000).toISOString() : null,
+      ttl_seconds: ttl,
+      ttl_source: ttl ? "write" : "unknown",
+      expired: ttl ? input.endedAgoMs >= ttl * 1000 : false,
+    },
+    last_request: {
+      at: new Date(ended - 1000).toISOString(),
+      ended_at: new Date(ended).toISOString(),
+      classification: input.missCause ? "miss" : "hit",
+      ...(input.missCause ? { miss_cause: input.missCause } : {}),
+      cache_write_tokens: input.written ?? 0,
+    },
+  }
+}
+
+/**
+ * A stub Telemetry Hub that records call order and can fail, hang or throttle
+ * refreshes. It serves `/v1/cache/{id}` from `state.caches` (404 otherwise),
+ * recording those Session IDs in `cacheCalls`, not `calls`.
+ */
 export function stubQuota() {
   const calls: string[] = []
+  const cacheCalls: string[] = []
   const state = {
     body: quotaBody(),
     fresh: true,
@@ -57,11 +117,19 @@ export function stubQuota() {
     down: false,
     hang: false,
     usage: undefined as UsageSummary | undefined,
+    caches: {} as Record<string, SessionCache>,
   }
   const server = Bun.serve({
     port: 0,
     async fetch(req) {
       const path = new URL(req.url).pathname
+      if (req.method === "GET" && path.startsWith("/v1/cache/")) {
+        const id = decodeURIComponent(path.slice("/v1/cache/".length))
+        cacheCalls.push(id)
+        if (state.down) return new Response("unavailable", { status: 503 })
+        const cache = state.caches[id]
+        return cache ? Response.json(cache) : Response.json({ error: "not found" }, { status: 404 })
+      }
       // The dialog's usage call runs beside the refresh, in no fixed order; tests watch the quota calls.
       if (path !== "/v1/usage/summary") calls.push(`${req.method} ${path}`)
       if (state.hang) await new Promise(() => {})
@@ -77,7 +145,7 @@ export function stubQuota() {
       return new Response("not found", { status: 404 })
     },
   })
-  return { url: `http://127.0.0.1:${server.port}`, calls, state, stop: () => server.stop(true) }
+  return { url: `http://127.0.0.1:${server.port}`, calls, cacheCalls, state, stop: () => server.stop(true) }
 }
 
 /** Retries `check` until it passes or the timeout runs out. */
