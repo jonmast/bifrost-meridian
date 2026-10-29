@@ -255,6 +255,10 @@ meridian:
             # Stable session-lock identity across restarts (one instance).
             - name: MERIDIAN_HOST_ID
               value: meridian
+            # Don't append a "Files changed:" summary to Pi (and other
+            # file-tracking adapters') final responses. Any non-empty value.
+            - name: MERIDIAN_NO_FILE_CHANGES
+              value: "1"
             # Official Meridian plugins: strip the harness's identifying prompt
             # fingerprints before Claude sees them (opencode / pi adapters).
             # The image entrypoint `npm install`s them into the PVC-backed
