@@ -10,7 +10,7 @@ Gateway image: Bifrost (the `bifrost/` submodule, pinned at a stable `transports
 - `go.work`: joins `bifrost/transports` and `plugins`.
 - `charts/bifrost-meridian/`: the umbrella chart. See its README for values and required Secrets.
 - `quota-service/`: the Quota Service, a separate Go module deliberately outside `go.work`, with its own `Dockerfile` (`ghcr.io/jonmast/quota-service`). See `quota-service/README.md`.
-- `meridian/`: the Meridian image (`ghcr.io/jonmast/meridian`): upstream's pinned image plus `patch-subagent-cache-ttl.mjs`, which gives subagent requests a 5m prompt cache TTL (ADR 0003). When a Meridian bump moves the patched line, the image build fails; update the anchor in the script.
+- `meridian/`: the Meridian image (`ghcr.io/jonmast/meridian`): upstream's pinned image plus two patches: `patch-subagent-cache-ttl.mjs`, which gives subagent requests a 5m prompt cache TTL (ADR 0003), and `patch-client-tool-changes.mjs`, which registers tools Pi adds mid-conversation (a fix carried until upstream Meridian has it). When a Meridian bump moves a patched line, the image build fails; update the anchor in the script.
 - `Dockerfile`: Bifrost's transports Dockerfile, linked dynamically so it can load Plugins.
 - `client-plugin/`: the OpenCode Client Plugin (TS/Bun). See `client-plugin/README.md` to install and configure it.
 - `pi-extension/`: the Pi extension, the Client Plugin for Pi (TS/Bun). See `pi-extension/README.md` to install and configure it.
