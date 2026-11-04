@@ -109,6 +109,19 @@ bifrost:
           base_provider_type: typesafe
           allowed_requests:
             decisions: true
+      # Anthropic's API on a pay-per-token key, served as anthropic-api/<model>.
+      # Meridian keeps the built-in anthropic slot and /anthropic_passthrough.
+      anthropic-api:
+        keys:
+          - name: anthropic-api
+            value: env.ANTHROPIC_API_KEY
+            models: ["*"]
+            weight: 1
+        network_config:
+          base_url: https://api.anthropic.com
+          default_request_timeout_in_seconds: 600
+        custom_provider_config:
+          base_provider_type: anthropic
       # Meridian takes the anthropic slot. Clients reach it through
       # /anthropic_passthrough with unprefixed Claude model IDs.
       anthropic:
@@ -169,6 +182,10 @@ bifrost:
         existingSecret: bifrost-secrets
         key: opencode_go_api_key
         envVar: OPENCODE_GO_API_KEY
+      anthropic-api:
+        existingSecret: bifrost-secrets
+        key: anthropic_api_key
+        envVar: ANTHROPIC_API_KEY
 
   storage:
     mode: postgres
