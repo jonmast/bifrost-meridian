@@ -243,12 +243,14 @@ describe("device code login", () => {
   })
 
   test("explains when Pocket ID offers no device endpoint", async () => {
+    // Discovery is cached per issuer and ports get reused, so a bare origin could
+    // hit an earlier stub's cached endpoints.
     const server = Bun.serve({
       port: 0,
       fetch(request) {
         const origin = new URL(request.url).origin
         return Response.json({
-          issuer: origin,
+          issuer: `${origin}/no-device`,
           authorization_endpoint: `${origin}/authorize`,
           token_endpoint: `${origin}/token`,
         })
@@ -257,7 +259,7 @@ describe("device code login", () => {
     cleanups.push(() => server.stop(true))
 
     await expect(
-      startDeviceLogin({ issuer: `http://127.0.0.1:${server.port}`, clientID: "client", resource: "resource" }),
+      startDeviceLogin({ issuer: `http://127.0.0.1:${server.port}/no-device`, clientID: "client", resource: "resource" }),
     ).rejects.toThrow(/does not offer device/)
   })
 })

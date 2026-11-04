@@ -259,6 +259,8 @@ export async function startDeviceLogin(
       throwIfCancelled(signal)
       const remaining = expiresAt - Date.now()
       if (remaining <= 0) throw new Error(DEVICE_CODE_EXPIRED)
+      // A timer can fire a little early, so the clock alone can't tell a poll at the deadline was the last.
+      const lastPoll = pollInterval * 1000 >= remaining
       try {
         await sleep(Math.min(pollInterval * 1000, remaining), signal)
       } catch (error) {
@@ -285,10 +287,12 @@ export async function startDeviceLogin(
         throwIfCancelled(signal)
         continue
       }
+      // An abort while the body is read leaves an empty body, which would read as a failed poll.
+      throwIfCancelled(signal)
       const { response, body } = result
       if (response.ok) return parseTokens(body)
       if (body.error === "authorization_pending" || body.error === "slow_down") {
-        if (Date.now() >= expiresAt) throw new Error(DEVICE_CODE_EXPIRED)
+        if (lastPoll || Date.now() >= expiresAt) throw new Error(DEVICE_CODE_EXPIRED)
         if (body.error === "slow_down") pollInterval += 5
         continue
       }
