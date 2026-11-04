@@ -48,7 +48,7 @@ Run `/login` in Pi, pick **Bifrost Gateway**, then **Sign in with Pocket ID**. P
 
 Pi stores the token and refreshes it itself when it is due within 5 minutes; in a session, discovery uses the token Pi resolves. The discovery that runs before the first session can't reach Pi's credential store, so it uses the stored access token only while it is still valid. An expired token is left to the session: that discovery is skipped, and the first session refreshes the token in Pi's store and discovers with it. When Pocket ID refuses the refresh, or the Gateway refuses the token, requests fail with a message telling you to sign in with Pocket ID again rather than a bare 401, and discovery logs the same message.
 
-Sign-in needs the `pocketIDClientID` option (below); without it, `/login` fails naming the option.
+Pi signs in as its own Pocket ID client, `432b337d-2b69-44b0-9bf2-462f7d455771`. Set the `pocketIDClientID` option (below) only to sign in as another client.
 
 ### With a Virtual Key
 
@@ -76,7 +76,7 @@ Options go in `~/.pi/agent/bifrost.json` (`$PI_CODING_AGENT_DIR/bifrost.json`), 
 | `coldWaitMs` | `3000` | How long loading with no cache waits for the first discovery |
 | `discoveryTimeoutMs` | `10000` | Timeout for each discovery request (`0` means the default) |
 | `pocketIDIssuer` | `https://id.jonmast.com` | Pocket ID issuer for sign-in |
-| `pocketIDClientID` | none | Client ID of Pi's client in Pocket ID; sign-in needs it |
+| `pocketIDClientID` | `432b337d-2b69-44b0-9bf2-462f7d455771` | Client ID of Pi's client in Pocket ID |
 | `pocketIDResource` | `https://bifrost.homelab.jonmast.com` | The Gateway's API resource in Pocket ID, which every token is issued for |
 
 Discovery failures are logged to stderr once when they start and once when they recover.

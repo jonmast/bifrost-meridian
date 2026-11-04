@@ -34,6 +34,8 @@ import {
 export const DEFAULT_GATEWAY_URL = "https://bifrost.homelab.jonmast.com"
 export const DEFAULT_QUOTA_URL = "https://quota.homelab.jonmast.com"
 const DEFAULT_METADATA_URL = "https://models.dev/api.json"
+/** OpenCode's client in Pocket ID: public, so not a secret. */
+export const DEFAULT_POCKET_ID_CLIENT_ID = "a4af4108-1656-4643-8233-5d4097c2df62"
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 10_000
 const DEFAULT_REFRESH_MS = 300_000
 /** How long a start with no cached catalog waits for the first discovery. */
@@ -63,8 +65,7 @@ export type ClientPluginOptions = {
   refreshMs: number
   coldWaitMs: number
   pocketIDIssuer: string
-  /** Unset until the Pocket ID client is registered; sign-in needs it. */
-  pocketIDClientID: string | undefined
+  pocketIDClientID: string
   /** The Gateway's API resource in Pocket ID, which every token is issued for. */
   pocketIDResource: string
 }
@@ -76,7 +77,7 @@ export function readOptions(input?: Record<string, unknown>): ClientPluginOption
     gatewayURL: normalizeGatewayURL(stringOption(input?.gatewayURL) ?? DEFAULT_GATEWAY_URL),
     quotaURL: normalizeGatewayURL(stringOption(input?.quotaURL) ?? DEFAULT_QUOTA_URL),
     pocketIDIssuer: stringOption(input?.pocketIDIssuer) ?? DEFAULT_POCKET_ID_ISSUER,
-    pocketIDClientID: stringOption(input?.pocketIDClientID),
+    pocketIDClientID: stringOption(input?.pocketIDClientID) ?? DEFAULT_POCKET_ID_CLIENT_ID,
     pocketIDResource: stringOption(input?.pocketIDResource) ?? DEFAULT_POCKET_ID_RESOURCE,
     modelMetadataURL:
       input?.modelMetadataURL === false ? false : (stringOption(input?.modelMetadataURL) ?? DEFAULT_METADATA_URL),
@@ -404,10 +405,6 @@ function virtualKey(credential: GatewayCredential | undefined) {
 }
 
 function pocketIDConfig(options: ClientPluginOptions): PocketIDConfig {
-  if (!options.pocketIDClientID)
-    throw new Error(
-      "Sign in with Pocket ID needs the Client Plugin's `pocketIDClientID` option: the client ID of OpenCode's client in Pocket ID.",
-    )
   return { issuer: options.pocketIDIssuer, clientID: options.pocketIDClientID, resource: options.pocketIDResource }
 }
 

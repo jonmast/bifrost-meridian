@@ -84,10 +84,6 @@ export function pocketIDAuth(options: ExtensionOptions, signedIn: (credential: O
 }
 
 function pocketIDConfig(options: ExtensionOptions): PocketIDConfig {
-  if (!options.pocketIDClientID)
-    throw new Error(
-      "Sign in with Pocket ID needs the `pocketIDClientID` option in bifrost.json: the client ID of Pi's client in Pocket ID.",
-    )
   return { issuer: options.pocketIDIssuer, clientID: options.pocketIDClientID, resource: options.pocketIDResource }
 }
 

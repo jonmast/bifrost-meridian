@@ -3,7 +3,13 @@ import { createAnthropic } from "@ai-sdk/anthropic"
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible"
 import { PARENT_SESSION_HEADER, REQUEST_ID_HEADER, SESSION_HEADER } from "@jonmast/bifrost-client-shared/telemetry"
 import { stubPocketID, type StubPocketID } from "@jonmast/bifrost-client-shared/testing"
-import plugin, { CLAUDE_PROVIDER_ID, GO_PROVIDER_ID, INTEGRATION_ID } from "./index.js"
+import plugin, {
+  CLAUDE_PROVIDER_ID,
+  DEFAULT_POCKET_ID_CLIENT_ID,
+  GO_PROVIDER_ID,
+  INTEGRATION_ID,
+  readOptions,
+} from "./index.js"
 import { SUMMARIZED_THINKING, THINKING_HEADER } from "./meridian.js"
 
 const VIRTUAL_KEY = "sk-bf-test-key"
@@ -1097,12 +1103,10 @@ describe("Pocket ID sign-in", () => {
     expect(pocketID.requests.some((r) => r.endpoint === "token")).toBe(false)
   })
 
-  test("explains which option is missing when no client ID is set", async () => {
-    const gateway = stubGateway(MODELS)
-    cleanups.push(gateway.down)
-    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 } })
-    await start(host)
-    await expect(host.pocketID().authorize({})).rejects.toThrow(/pocketIDClientID/)
+  test("signs in as OpenCode's Pocket ID client unless the options name another", () => {
+    expect(readOptions().pocketIDClientID).toBe(DEFAULT_POCKET_ID_CLIENT_ID)
+    expect(readOptions({ pocketIDClientID: "" }).pocketIDClientID).toBe(DEFAULT_POCKET_ID_CLIENT_ID)
+    expect(readOptions({ pocketIDClientID: "other" }).pocketIDClientID).toBe("other")
   })
 
   test("fills the model list right after sign-in, without a restart", async () => {

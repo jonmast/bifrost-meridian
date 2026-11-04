@@ -4,6 +4,8 @@ import { DEFAULT_POCKET_ID_ISSUER, DEFAULT_POCKET_ID_RESOURCE } from "@jonmast/b
 export const DEFAULT_GATEWAY_URL = "https://bifrost.homelab.jonmast.com"
 export const DEFAULT_QUOTA_URL = "https://quota.homelab.jonmast.com"
 const DEFAULT_METADATA_URL = "https://models.dev/api.json"
+/** Pi's client in Pocket ID: public, so not a secret. */
+export const DEFAULT_POCKET_ID_CLIENT_ID = "432b337d-2b69-44b0-9bf2-462f7d455771"
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 10_000
 const DEFAULT_REFRESH_MS = 300_000
 /** How long a start with no cached catalog waits for the first discovery. */
@@ -25,8 +27,7 @@ export type ExtensionOptions = {
   quotaPollMs: number
   quotaTimeoutMs: number
   pocketIDIssuer: string
-  /** Unset until the Pocket ID client is registered; sign-in needs it. */
-  pocketIDClientID: string | undefined
+  pocketIDClientID: string
   /** The Gateway's API resource in Pocket ID, which every token is issued for. */
   pocketIDResource: string
 }
@@ -45,7 +46,7 @@ export function readOptions(input?: Record<string, unknown>): ExtensionOptions {
     quotaPollMs: num(input?.quotaPollMs, DEFAULT_QUOTA_POLL_MS),
     quotaTimeoutMs: num(input?.quotaTimeoutMs, DEFAULT_QUOTA_TIMEOUT_MS) || DEFAULT_QUOTA_TIMEOUT_MS,
     pocketIDIssuer: stringOption(input?.pocketIDIssuer) ?? DEFAULT_POCKET_ID_ISSUER,
-    pocketIDClientID: stringOption(input?.pocketIDClientID),
+    pocketIDClientID: stringOption(input?.pocketIDClientID) ?? DEFAULT_POCKET_ID_CLIENT_ID,
     pocketIDResource: stringOption(input?.pocketIDResource) ?? DEFAULT_POCKET_ID_RESOURCE,
   }
 }

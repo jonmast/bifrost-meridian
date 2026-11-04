@@ -73,7 +73,7 @@ The access token lasts an hour. OpenCode refreshes it through the plugin wheneve
 
 If Pocket ID refuses the refresh (the login has lapsed or the user was removed from the group), or the Gateway rejects the token with a 401, OpenCode shows a message to sign in with Pocket ID again, not a bare 401. A Virtual Key's 401 is left as it is.
 
-Signing in needs `pocketIDClientID`, the client ID of OpenCode's Pocket ID client. It has no default yet, and without it the sign-in fails with a message naming the option.
+The plugin signs in as OpenCode's Pocket ID client, `a4af4108-1656-4643-8233-5d4097c2df62`. Set `pocketIDClientID` only to sign in as another client.
 
 On SSH, where there's no browser to open, pick **Device code** in the sign-in form. OpenCode shows a code and Pocket ID's verification URL; enter the code on any phone or laptop, and the plugin polls Pocket ID until you approve, honouring the interval Pocket ID asks for and backing off when it says `slow_down`. A poll that fails on the network or with a 5xx is retried at the same interval. A denied or expired code ends the login with an error. OpenCode gives plugins no way to cancel the login, so closing the form leaves the plugin polling until the code expires. The tokens are the same as a browser login's: the same `resource`, with the same refresh and headers.
 
@@ -94,7 +94,7 @@ and paste the key. OpenCode stores it in its own credential store. The providers
 | `gatewayURL` | `https://bifrost.homelab.jonmast.com` | Gateway base URL |
 | `quotaURL` | `https://quota.homelab.jonmast.com` | Quota Service base URL |
 | `pocketIDIssuer` | `https://id.jonmast.com` | Pocket ID's issuer URL, from which its OIDC discovery document is fetched |
-| `pocketIDClientID` | none | Client ID of OpenCode's Pocket ID client; needed to sign in with Pocket ID |
+| `pocketIDClientID` | `a4af4108-1656-4643-8233-5d4097c2df62` | Client ID of OpenCode's Pocket ID client |
 | `pocketIDResource` | `https://bifrost.homelab.jonmast.com` | The Gateway's API resource in Pocket ID, sent as `resource` |
 | `quotaPollMs` | `60000` | How often the TUI checks verdicts for the change toast; `0` turns it off |
 | `quotaTimeoutMs` | `10000` | Timeout for each Quota Service request (`0` means the default) |

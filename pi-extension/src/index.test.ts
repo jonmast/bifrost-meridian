@@ -15,7 +15,16 @@ import {
   usageSummaryBody,
   type StubPocketID,
 } from "@jonmast/bifrost-client-shared/testing"
-import { CATALOG_FILE, createBifrostExtension, KEY_ENV, OPTIONS_FILE, PROVIDER_ID, type ExtensionDeps } from "./index.js"
+import {
+  CATALOG_FILE,
+  createBifrostExtension,
+  KEY_ENV,
+  OPTIONS_FILE,
+  PROVIDER_ID,
+  readOptions,
+  type ExtensionDeps,
+} from "./index.js"
+import { DEFAULT_POCKET_ID_CLIENT_ID } from "./options.js"
 
 const VIRTUAL_KEY = "sk-bf-test-key"
 
@@ -1244,17 +1253,9 @@ describe("Pocket ID sign-in", () => {
     expect(pi.model("anthropic/claude-sonnet-4-6")).toBeDefined()
   })
 
-  test("explains which option is missing when no client ID is set", async () => {
-    const { agentDir, options } = setup()
-    const pi = await load({ agentDir, options })
-    const interaction = {
-      signal: new AbortController().signal,
-      prompt: async () => {
-        throw new Error("unexpected prompt")
-      },
-      notify: () => {},
-    }
-
-    await expect(pi.provider().auth.oauth!.login(interaction)).rejects.toThrow(/pocketIDClientID/)
+  test("signs in as Pi's Pocket ID client unless the options name another", () => {
+    expect(readOptions().pocketIDClientID).toBe(DEFAULT_POCKET_ID_CLIENT_ID)
+    expect(readOptions({ pocketIDClientID: "" }).pocketIDClientID).toBe(DEFAULT_POCKET_ID_CLIENT_ID)
+    expect(readOptions({ pocketIDClientID: "other" }).pocketIDClientID).toBe("other")
   })
 })
