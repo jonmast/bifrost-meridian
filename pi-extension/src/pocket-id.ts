@@ -5,8 +5,10 @@
 
 import type { OAuthAuth, OAuthCredential } from "@earendil-works/pi-ai"
 import {
+  isPocketIDPluginOff,
   isPocketIDToken,
   LoginRefusedError,
+  POCKET_ID_PLUGIN_OFF,
   refreshTokens,
   startBrowserLogin,
   startDeviceLogin,
@@ -102,8 +104,9 @@ type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Resp
 
 /**
  * Wraps `fetch` so a Gateway 401 on a Pocket ID token says to sign in again
- * instead of a bare 401. The body is in Anthropic's error shape, which the
- * OpenAI SDK also reads (`error.message`).
+ * instead of a bare 401, or, when the refusal says the Gateway's pocket-id
+ * Plugin is off, says that instead. The body is in Anthropic's error shape,
+ * which the OpenAI SDK also reads (`error.message`).
  */
 export function signInAgainFetch<F extends Fetch>(fetch: F): F {
   const wrapped: Fetch = async (input, init) => {
@@ -112,11 +115,9 @@ export function signInAgainFetch<F extends Fetch>(fetch: F): F {
     const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
     const sent = headers.get("x-api-key") ?? headers.get("authorization")?.replace(/^Bearer\s+/i, "")
     if (!isPocketIDToken(sent)) return response
-    await response.body?.cancel()
-    return Response.json(
-      { type: "error", error: { type: "authentication_error", message: SIGN_IN_AGAIN } },
-      { status: 401 },
-    )
+    const body = await response.text().catch(() => "")
+    const message = isPocketIDPluginOff(body) ? POCKET_ID_PLUGIN_OFF : SIGN_IN_AGAIN
+    return Response.json({ type: "error", error: { type: "authentication_error", message } }, { status: 401 })
   }
   return wrapped as F
 }

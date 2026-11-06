@@ -71,7 +71,9 @@ and pick **Sign in with Pocket ID**. OpenCode opens Pocket ID in the browser. On
 
 The access token lasts an hour. OpenCode refreshes it through the plugin whenever it reads the credential within 5 minutes of expiry, both when it resolves a model step and when the plugin reads it for a request. OpenCode 2.0.18 doesn't coordinate those reads, and Pocket ID rotates refresh tokens. So the plugin makes refresh single-flight: two refreshes with the same refresh token at once share one request to Pocket ID. As with a Virtual Key, the current token is read for every HTTP attempt and every discovery.
 
-If Pocket ID refuses the refresh (the login has lapsed or the user was removed from the group), or the Gateway rejects the token with a 401, OpenCode shows a message to sign in with Pocket ID again, not a bare 401. A Virtual Key's 401 is left as it is.
+If Pocket ID refuses the refresh (the login has lapsed or the user was removed from the group), or the Gateway rejects the token with a 401, OpenCode shows a message to sign in with Pocket ID again, not a bare 401. A 401 saying `virtual key is required` is the exception: the Gateway's pocket-id Plugin is off, signing in again can't fix that, so the message says so and suggests asking the Gateway's operator or using a Virtual Key. Discovery logs the same messages. A Virtual Key's 401 is left as it is.
+
+The Gateway names the Virtual Key it keeps for a Pocket ID login after the user, the client and this machine. The plugin sends the machine as `x-bifrost-machine` on every HTTP attempt and every discovery, whatever the credential: the hostname without its domain, lowercased, with anything but letters, digits and `-` turned into `-`. Set `machine` when the hostname isn't stable (a container's changes on every start), or to give several machines one name and so one Virtual Key.
 
 The plugin signs in as OpenCode's Pocket ID client, `a4af4108-1656-4643-8233-5d4097c2df62`. Set `pocketIDClientID` only to sign in as another client.
 
@@ -96,6 +98,7 @@ and paste the key. OpenCode stores it in its own credential store. The providers
 | `pocketIDIssuer` | `https://id.jonmast.com` | Pocket ID's issuer URL, from which its OIDC discovery document is fetched |
 | `pocketIDClientID` | `a4af4108-1656-4643-8233-5d4097c2df62` | Client ID of OpenCode's Pocket ID client |
 | `pocketIDResource` | `https://bifrost.homelab.jonmast.com` | The Gateway's API resource in Pocket ID, sent as `resource` |
+| `machine` | the hostname, without its domain | This machine's name for the Gateway, sent as `x-bifrost-machine`, cleaned up the same way (dots become `-`). A name with no letters or digits sends no header, rather than the hostname |
 | `quotaPollMs` | `60000` | How often the TUI checks verdicts for the change toast; `0` turns it off |
 | `quotaTimeoutMs` | `10000` | Timeout for each Quota Service request (`0` means the default) |
 | `modelMetadataURL` | `https://models.dev/api.json` | models.dev-compatible metadata; `false` skips it |

@@ -9,11 +9,15 @@ import {
 import modelsDev from "./fixtures/models-dev.json"
 import { GO_REASONING_FALLBACK } from "./variants.js"
 
+/** Headers of each model list request the stub Gateway served. */
+const listed: Headers[] = []
+
 /** Stub Gateway listing models the way Bifrost does: IDs only, no reasoning data. */
 const gateway = Bun.serve({
   port: 0,
   fetch(req) {
     if (new URL(req.url).pathname !== "/v1/models") return new Response("not found", { status: 404 })
+    listed.push(req.headers)
     return Response.json({
       object: "list",
       data: [
@@ -75,6 +79,19 @@ describe("discovery", () => {
     const [claude, go] = await discover("/api.json")
     expect(claude!.models.find((m) => m.id === "claude-sonnet-4-6")?.upstreamID).toBe("claude-sonnet-4-6")
     expect(go!.models.find((m) => m.id === "glm-5.3")?.upstreamID).toBe("opencode-go/glm-5.3")
+  })
+
+  test("sends the caller's headers to the Gateway beside the key", async () => {
+    await discoverModels({
+      gatewayURL,
+      apiKey: "sk-bf-test",
+      headers: { "x-bifrost-machine": "devbox" },
+      metadataURL: false,
+      timeoutMs: 2_000,
+    })
+    const sent = listed.at(-1)!
+    expect(sent.get("authorization")).toBe("Bearer sk-bf-test")
+    expect(sent.get("x-bifrost-machine")).toBe("devbox")
   })
 
   test("enriches from models.dev, including whether a model reasons", async () => {

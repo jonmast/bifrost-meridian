@@ -46,6 +46,20 @@ export function isPocketIDToken(value: string | null | undefined): boolean {
   return segments.length === 3 && segments.every((segment) => segment !== "")
 }
 
+/** What a Client Plugin shows for a 401 that `isPocketIDPluginOff` recognises. */
+export const POCKET_ID_PLUGIN_OFF =
+  "The Gateway didn't accept the Pocket ID token: its pocket-id Plugin is probably off, so signing in again won't help. Ask the Gateway's operator to turn it on, or use a Virtual Key."
+
+/**
+ * Whether a Gateway 401 on a Pocket ID token came from Bifrost's governance
+ * rather than the pocket-id Plugin: nothing swapped the token for a Virtual
+ * Key, so the Plugin is off. The Plugin's own refusals start
+ * `invalid Pocket ID token:` and mean the login is over.
+ */
+export function isPocketIDPluginOff(body: string): boolean {
+  return body.toLowerCase().includes("virtual key is required")
+}
+
 export type BrowserLogin = {
   /** The Pocket ID authorize URL to open in the browser. */
   url: string

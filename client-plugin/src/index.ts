@@ -13,14 +13,17 @@ import {
 import {
   DEFAULT_POCKET_ID_ISSUER,
   DEFAULT_POCKET_ID_RESOURCE,
+  isPocketIDPluginOff,
   isPocketIDToken,
   LoginRefusedError,
+  POCKET_ID_PLUGIN_OFF,
   refreshTokens,
   startBrowserLogin,
   startDeviceLogin,
   type PocketIDConfig,
   type PocketIDTokens,
 } from "@jonmast/bifrost-client-shared/pocket-id"
+import { MACHINE_HEADER, machineName } from "@jonmast/bifrost-client-shared/machine"
 import { PARENT_SESSION_HEADER, SESSION_HEADER, withRequestID } from "@jonmast/bifrost-client-shared/telemetry"
 import {
   applyMeridianHeaders,
@@ -68,6 +71,11 @@ export type ClientPluginOptions = {
   pocketIDClientID: string
   /** The Gateway's API resource in Pocket ID, which every token is issued for. */
   pocketIDResource: string
+  /**
+   * This machine's name, sent as `x-bifrost-machine`: the `machine` option, or
+   * else the hostname. `undefined` sends none.
+   */
+  machine: string | undefined
 }
 
 export function readOptions(input?: Record<string, unknown>): ClientPluginOptions {
@@ -84,6 +92,7 @@ export function readOptions(input?: Record<string, unknown>): ClientPluginOption
     discoveryTimeoutMs: num(input?.discoveryTimeoutMs, DEFAULT_DISCOVERY_TIMEOUT_MS) || DEFAULT_DISCOVERY_TIMEOUT_MS,
     refreshMs: num(input?.refreshMs, DEFAULT_REFRESH_MS),
     coldWaitMs: num(input?.coldWaitMs, DEFAULT_COLD_WAIT_MS),
+    machine: machineName(stringOption(input?.machine)),
   }
 }
 
@@ -263,7 +272,7 @@ export default Plugin.define({
 
     // Retries reuse the model request, so the request ID is set per HTTP attempt.
     // The credential is read then too, so a replaced key or a refreshed
-    // Pocket ID token is used at once.
+    // Pocket ID token is used at once. The machine goes with every credential.
     for (const providerID of OWNED_PROVIDERS) {
       await ctx.session.hook(
         "http.request",
@@ -271,18 +280,20 @@ export default Plugin.define({
           const request = withRequestID(event.request)
           const credential = await readCredential(ctx)
           if (credential) setCredential(request.headers, providerID, credential.value)
+          if (options.machine) request.headers.set(MACHINE_HEADER, options.machine)
           event.request = request
         },
         { providerID },
       )
-      // A Pocket ID token the Gateway refuses means the login is over; a bare
-      // 401 wouldn't say what to do about it.
+      // A Pocket ID token the Gateway refuses means the login is over, unless
+      // the refusal says its pocket-id Plugin is off; a bare 401 wouldn't say
+      // what to do about either.
       await ctx.session.hook(
         "http.response",
         async (event) => {
           if (event.response.status !== 401 || !isPocketIDToken(sentCredential(event.request.headers, providerID))) return
-          await event.response.body?.cancel()
-          event.response = signInAgainResponse(providerID)
+          const body = await event.response.text().catch(() => "")
+          event.response = refusedTokenResponse(providerID, isPocketIDPluginOff(body) ? POCKET_ID_PLUGIN_OFF : SIGN_IN_AGAIN)
         },
         { providerID },
       )
@@ -306,8 +317,10 @@ export default Plugin.define({
       const key = virtualKey(credential)
       const fresh = await discover(options, credential?.value).catch((error: unknown) => {
         const detail = error instanceof Error ? error.message : String(error)
-        const loginOver = loginRefused || (credential?.kind === "oauth" && /HTTP 401\b/.test(detail))
-        report.failed(loginOver ? SIGN_IN_AGAIN : detail)
+        const refused = credential?.kind === "oauth" && /HTTP 401\b/.test(detail)
+        if (loginRefused) report.failed(SIGN_IN_AGAIN)
+        else if (refused) report.failed(isPocketIDPluginOff(detail) ? POCKET_ID_PLUGIN_OFF : SIGN_IN_AGAIN)
+        else report.failed(detail)
         return undefined
       })
       if (!fresh) return
@@ -373,6 +386,7 @@ async function discover(options: ClientPluginOptions, apiKey: string | undefined
   const discovered = await discoverModels({
     gatewayURL: options.gatewayURL,
     apiKey,
+    headers: options.machine ? { [MACHINE_HEADER]: options.machine } : undefined,
     metadataURL: options.modelMetadataURL,
     timeoutMs: options.discoveryTimeoutMs,
   })
@@ -426,11 +440,11 @@ function sentCredential(headers: Headers, providerID: string) {
 }
 
 /** A 401 in each SDK's own error shape, so OpenCode shows the message. */
-function signInAgainResponse(providerID: string) {
+function refusedTokenResponse(providerID: string, message: string) {
   const body =
     providerID === CLAUDE_PROVIDER_ID
-      ? { type: "error", error: { type: "authentication_error", message: SIGN_IN_AGAIN } }
-      : { error: { type: "authentication_error", message: SIGN_IN_AGAIN } }
+      ? { type: "error", error: { type: "authentication_error", message } }
+      : { error: { type: "authentication_error", message } }
   return Response.json(body, { status: 401 })
 }
 

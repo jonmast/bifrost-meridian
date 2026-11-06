@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { isPocketIDToken, refreshTokens, startDeviceLogin, type PocketIDConfig } from "./pocket-id.js"
+import { isPocketIDPluginOff, isPocketIDToken, refreshTokens, startDeviceLogin, type PocketIDConfig } from "./pocket-id.js"
 import { eventually, stubPocketID, type StubPocketID } from "./testing.js"
 
 describe("isPocketIDToken", () => {
@@ -24,6 +24,21 @@ describe("isPocketIDToken", () => {
   test("rejects missing and empty values", () => {
     expect(isPocketIDToken(undefined)).toBe(false)
     expect(isPocketIDToken("")).toBe(false)
+  })
+})
+
+describe("isPocketIDPluginOff", () => {
+  test("recognises Bifrost's governance 401", () => {
+    const body = JSON.stringify({
+      error: { message: "virtual key is required. Provide a virtual key via the x-bf-vk header." },
+    })
+    expect(isPocketIDPluginOff(body)).toBe(true)
+    expect(isPocketIDPluginOff(`Gateway model discovery failed with HTTP 401: ${body}`)).toBe(true)
+  })
+
+  test("leaves the pocket-id Plugin's own refusals alone", () => {
+    expect(isPocketIDPluginOff(JSON.stringify({ error: { message: "invalid Pocket ID token: token expired" } }))).toBe(false)
+    expect(isPocketIDPluginOff("")).toBe(false)
   })
 })
 

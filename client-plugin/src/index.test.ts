@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, spyOn, test, type Mock } from "bun:test"
 import { createAnthropic } from "@ai-sdk/anthropic"
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible"
+import { hostname } from "node:os"
+import { MACHINE_HEADER, machineName } from "@jonmast/bifrost-client-shared/machine"
 import { PARENT_SESSION_HEADER, REQUEST_ID_HEADER, SESSION_HEADER } from "@jonmast/bifrost-client-shared/telemetry"
 import { stubPocketID, type StubPocketID } from "@jonmast/bifrost-client-shared/testing"
 import plugin, {
@@ -28,12 +30,12 @@ type Seen = { method: string; path: string; headers: Headers; body: unknown }
 
 /**
  * A stub Gateway over real HTTP that can go down and come back on the same port.
- * With `accept` set, a request whose credential it refuses gets a 401.
+ * With `accept` set, a request whose credential it refuses gets a 401 saying `refusal`.
  */
 function stubGateway(models: string[], options: { accept?: (credential: string | undefined) => boolean } = {}) {
   const seen: Seen[] = []
   let server: ReturnType<typeof Bun.serve> | undefined
-  const state = { models, accept: options.accept }
+  const state = { models, accept: options.accept, refusal: "invalid or missing credential" }
   const start = (port = 0) => {
     server = Bun.serve({
       port,
@@ -43,7 +45,7 @@ function stubGateway(models: string[], options: { accept?: (credential: string |
         seen.push({ method: req.method, path: url.pathname, headers: req.headers, body })
         const credential = req.headers.get("x-api-key") ?? req.headers.get("authorization")?.replace(/^Bearer /, "")
         if (state.accept && !state.accept(credential ?? undefined)) {
-          return Response.json({ error: { message: "invalid or missing credential" } }, { status: 401 })
+          return Response.json({ error: { message: state.refusal } }, { status: 401 })
         }
         if (url.pathname === "/v1/models") {
           return Response.json({ object: "list", data: state.models.map((id) => ({ id, object: "model" })) })
@@ -957,10 +959,59 @@ describe("per-request credential", () => {
   })
 })
 
+describe("machine", () => {
+  test("names this machine from the hostname unless the options name another", () => {
+    expect(readOptions().machine).toBe(machineName(undefined, hostname()))
+    expect(readOptions({ machine: "" }).machine).toBe(machineName(undefined, hostname()))
+    expect(readOptions({ machine: "Dev.Container" }).machine).toBe("dev-container")
+    // An override with nothing usable sends no machine rather than the hostname.
+    expect(readOptions({ machine: "___" }).machine).toBeUndefined()
+  })
+
+  test("sends the machine on discovery and every HTTP attempt", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({
+      options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0, machine: "Build Box" },
+      key: VIRTUAL_KEY,
+    })
+    await start(host)
+
+    expect(gateway.seen.find((r) => r.path === "/v1/models")!.headers.get(MACHINE_HEADER)).toBe("build-box")
+    for (const [providerID, path] of [
+      [CLAUDE_PROVIDER_ID, "/anthropic_passthrough/v1/messages"],
+      [GO_PROVIDER_ID, "/v1/chat/completions"],
+    ] as const) {
+      const request = await host.httpRequest({
+        providerID,
+        request: new Request(`${gateway.url}${path}`, { method: "POST", body: "{}" }),
+      })
+      expect(request.headers.get(MACHINE_HEADER)).toBe("build-box")
+    }
+  })
+
+  test("sends no machine header when the name is unusable", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({
+      options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0, machine: "..." },
+      key: VIRTUAL_KEY,
+    })
+    await start(host)
+
+    expect(gateway.seen.find((r) => r.path === "/v1/models")!.headers.has(MACHINE_HEADER)).toBe(false)
+    const request = await host.httpRequest({
+      providerID: CLAUDE_PROVIDER_ID,
+      request: new Request(`${gateway.url}/anthropic_passthrough/v1/messages`, { method: "POST", body: "{}" }),
+    })
+    expect(request.headers.has(MACHINE_HEADER)).toBe(false)
+  })
+})
+
 describe("Pocket ID sign-in", () => {
   const SIGN_IN_AGAIN = /sign in with Pocket ID again/i
 
-  function signInSetup(options: { refreshMs?: number; key?: string } = {}) {
+  function signInSetup(options: { refreshMs?: number; key?: string; machine?: string } = {}) {
     const pocketID = stubPocketID()
     const gateway = stubGateway(MODELS, { accept: (credential) => credential === VIRTUAL_KEY || pocketID.accepts(credential) })
     cleanups.push(gateway.down, pocketID.stop)
@@ -973,6 +1024,7 @@ describe("Pocket ID sign-in", () => {
         pocketIDIssuer: pocketID.issuer,
         pocketIDClientID: pocketID.clientID,
         pocketIDResource: pocketID.resource,
+        ...(options.machine ? { machine: options.machine } : {}),
       },
       key: options.key,
     })
@@ -1130,6 +1182,17 @@ describe("Pocket ID sign-in", () => {
     expect(lastSent(gateway)).toEqual({ claude: access, go: `Bearer ${access}` })
   })
 
+  test("sends the machine with the access token, so the Gateway can name the Virtual Key after it", async () => {
+    const { pocketID, gateway, host } = signInSetup({ machine: "devbox" })
+    await start(host)
+    await host.signIn(pocketID)
+    await eventually(() => expect(host.providers.size).toBe(2))
+
+    expect((await sendBoth(host)).map((r) => r.status)).toEqual(["fulfilled", "fulfilled"])
+    for (const path of ["/v1/models", "/anthropic_passthrough/v1/messages", "/v1/chat/completions"])
+      expect(gateway.seen.findLast((r) => r.path === path)!.headers.get(MACHINE_HEADER)).toBe("devbox")
+  })
+
   test("uses a refreshed token for the next request and discovery, without a restart", async () => {
     const { pocketID, gateway, host } = signInSetup({ refreshMs: 50 })
     await start(host)
@@ -1245,6 +1308,40 @@ describe("Pocket ID sign-in", () => {
       expect(result.status).toBe("rejected")
       expect(String((result as PromiseRejectedResult).reason?.message)).toMatch(SIGN_IN_AGAIN)
     }
+  })
+
+  test("asks to sign in again when the Gateway's pocket-id Plugin refuses the token", async () => {
+    const { pocketID, gateway, host } = signInSetup()
+    await start(host)
+    await host.signIn(pocketID)
+    await eventually(() => expect(host.providers.size).toBe(2))
+
+    gateway.state.accept = () => false
+    gateway.state.refusal = "invalid Pocket ID token: token expired"
+    for (const result of await sendBoth(host)) {
+      expect(String((result as PromiseRejectedResult).reason?.message)).toMatch(SIGN_IN_AGAIN)
+    }
+  })
+
+  test("says the pocket-id Plugin is off, not to sign in again, when the Gateway wants a Virtual Key", async () => {
+    const { pocketID, gateway, host } = signInSetup({ refreshMs: 50 })
+    await start(host)
+    await host.signIn(pocketID)
+    await eventually(() => expect(host.providers.size).toBe(2))
+
+    const warn = console.warn as unknown as Mock<typeof console.warn>
+    warn.mockClear()
+    // Bifrost's governance, with no Plugin to swap the token for a Virtual Key.
+    gateway.state.accept = () => false
+    gateway.state.refusal = "virtual key is required. Provide a virtual key via the x-bf-vk header."
+    for (const result of await sendBoth(host)) {
+      expect(result.status).toBe("rejected")
+      const message = String((result as PromiseRejectedResult).reason?.message)
+      expect(message).toMatch(/pocket-id Plugin is probably off/)
+      expect(message).not.toMatch(SIGN_IN_AGAIN)
+    }
+    await eventually(() => expect(warn.mock.calls.flat().join("\n")).toMatch(/pocket-id Plugin is probably off/))
+    expect(warn.mock.calls.flat().join("\n")).not.toMatch(SIGN_IN_AGAIN)
   })
 
   test("leaves a refused Virtual Key's 401 as it was", async () => {

@@ -46,7 +46,9 @@ Run `/login` in Pi, pick **Bifrost Gateway**, then **Sign in with Pocket ID**. P
 
 **Device code** is for SSH sessions with no local browser. Pi shows a code and Pocket ID's verification URL; enter the code on a phone or laptop and Pi finishes on its own, polling at the interval Pocket ID asks for and backing off when Pocket ID says `slow_down`. A poll that fails on the network or with a 5xx is retried at the same interval. A denied or expired code ends the login with an error. The tokens are the same as a browser sign-in's, so refresh and requests work the same way.
 
-Pi stores the token and refreshes it itself when it is due within 5 minutes; in a session, discovery uses the token Pi resolves. The discovery that runs before the first session can't reach Pi's credential store, so it uses the stored access token only while it is still valid. An expired token is left to the session: that discovery is skipped, and the first session refreshes the token in Pi's store and discovers with it. When Pocket ID refuses the refresh, or the Gateway refuses the token, requests fail with a message telling you to sign in with Pocket ID again rather than a bare 401, and discovery logs the same message.
+Pi stores the token and refreshes it itself when it is due within 5 minutes; in a session, discovery uses the token Pi resolves. The discovery that runs before the first session can't reach Pi's credential store, so it uses the stored access token only while it is still valid. An expired token is left to the session: that discovery is skipped, and the first session refreshes the token in Pi's store and discovers with it. When Pocket ID refuses the refresh, or the Gateway refuses the token, requests fail with a message telling you to sign in with Pocket ID again rather than a bare 401, and discovery logs the same message. A 401 saying `virtual key is required` is the exception: the Gateway's pocket-id Plugin is off, signing in again can't fix that, so the message says so and suggests asking the Gateway's operator or using a Virtual Key.
+
+The Gateway names the Virtual Key it keeps for a Pocket ID login after the user, the client and this machine. Pi sends the machine as `x-bifrost-machine` on every Claude and Go request and every discovery, whatever the credential: the hostname without its domain, lowercased, with anything but letters, digits and `-` turned into `-`. Set the `machine` option when the hostname isn't stable (a container's changes on every start), or to give several machines one name and so one Virtual Key.
 
 Pi signs in as its own Pocket ID client, `432b337d-2b69-44b0-9bf2-462f7d455771`. Set the `pocketIDClientID` option (below) only to sign in as another client.
 
@@ -78,6 +80,7 @@ Options go in `~/.pi/agent/bifrost.json` (`$PI_CODING_AGENT_DIR/bifrost.json`), 
 | `pocketIDIssuer` | `https://id.jonmast.com` | Pocket ID issuer for sign-in |
 | `pocketIDClientID` | `432b337d-2b69-44b0-9bf2-462f7d455771` | Client ID of Pi's client in Pocket ID |
 | `pocketIDResource` | `https://bifrost.homelab.jonmast.com` | The Gateway's API resource in Pocket ID, which every token is issued for |
+| `machine` | the hostname, without its domain | This machine's name for the Gateway, sent as `x-bifrost-machine`, cleaned up the same way (dots become `-`). A name with no letters or digits sends no header, rather than the hostname |
 
 Discovery failures are logged to stderr once when they start and once when they recover.
 

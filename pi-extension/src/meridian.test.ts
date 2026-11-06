@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { MACHINE_HEADER } from "@jonmast/bifrost-client-shared/machine"
 import { PARENT_SESSION_HEADER, SESSION_HEADER } from "@jonmast/bifrost-client-shared/telemetry"
 import { claudeHeaders, effortPayload, goHeaders } from "./meridian.js"
 
@@ -68,6 +69,14 @@ describe("claudeHeaders", () => {
       [SESSION_HEADER]: "ses_parent",
     })
   })
+
+  test("names this machine, replacing any machine header the request carries", () => {
+    expect(claudeHeaders({ "X-Bifrost-Machine": "spoofed" }, { ...base, machine: "devbox" })).toEqual({
+      "x-meridian-agent": "pi",
+      [MACHINE_HEADER]: "devbox",
+    })
+    expect(claudeHeaders({ "X-Bifrost-Machine": "spoofed" }, { ...base })).toEqual({ "x-meridian-agent": "pi" })
+  })
 })
 
 describe("goHeaders", () => {
@@ -85,6 +94,13 @@ describe("goHeaders", () => {
       "x-opencode-session": "ses_child",
       [SESSION_HEADER]: "ses_child",
       [PARENT_SESSION_HEADER]: "ses_parent",
+    })
+  })
+
+  test("names this machine, replacing any machine header the request carries", () => {
+    expect(goHeaders({ "X-Bifrost-Machine": "spoofed" }, { ...base, machine: "devbox" })).toEqual({
+      "x-opencode-client": "pi",
+      [MACHINE_HEADER]: "devbox",
     })
   })
 })

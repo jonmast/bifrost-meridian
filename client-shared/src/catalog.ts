@@ -68,10 +68,12 @@ export function normalizeGatewayURL(value: string) {
 export async function fetchGatewayModels(input: {
   gatewayURL: string
   apiKey?: string
+  /** Sent alongside the credential, e.g. the machine header. */
+  headers?: Record<string, string>
   timeoutMs: number
 }): Promise<string[]> {
   const response = await fetch(`${input.gatewayURL}/v1/models`, {
-    headers: input.apiKey ? { Authorization: `Bearer ${input.apiKey}` } : undefined,
+    headers: { ...input.headers, ...(input.apiKey ? { Authorization: `Bearer ${input.apiKey}` } : {}) },
     signal: AbortSignal.timeout(input.timeoutMs),
   })
   if (!response.ok) {
@@ -101,12 +103,19 @@ export async function fetchMetadata(input: { url: string; timeoutMs: number }): 
 export async function discoverModels(input: {
   gatewayURL: string
   apiKey?: string
+  /** Sent to the Gateway alongside the credential. */
+  headers?: Record<string, string>
   /** models.dev-compatible metadata URL, or `false` to skip enrichment. */
   metadataURL: string | false
   timeoutMs: number
 }): Promise<DiscoveredModels> {
   const [modelIDs, metadata] = await Promise.all([
-    fetchGatewayModels({ gatewayURL: input.gatewayURL, apiKey: input.apiKey, timeoutMs: input.timeoutMs }),
+    fetchGatewayModels({
+      gatewayURL: input.gatewayURL,
+      apiKey: input.apiKey,
+      headers: input.headers,
+      timeoutMs: input.timeoutMs,
+    }),
     input.metadataURL === false
       ? Promise.resolve<MetadataCatalog>({})
       : fetchMetadata({ url: input.metadataURL, timeoutMs: input.timeoutMs }).catch((): MetadataCatalog => ({})),

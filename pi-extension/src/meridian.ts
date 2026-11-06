@@ -11,6 +11,7 @@
  * supply them.
  */
 
+import { MACHINE_HEADER } from "@jonmast/bifrost-client-shared/machine"
 import { PARENT_SESSION_HEADER, SESSION_HEADER } from "@jonmast/bifrost-client-shared/telemetry"
 
 export const MERIDIAN_AGENT = "pi"
@@ -34,6 +35,8 @@ export type RequestIdentity = {
   cacheRetention?: string
   /** Whether this process hosts pi-subagents children. */
   childProcess: boolean
+  /** This machine's name for the Gateway (`ExtensionOptions.machine`). */
+  machine?: string
 }
 
 /**
@@ -84,27 +87,32 @@ export function claudeHeaders(
   headers: Headers | undefined,
   identity: RequestIdentity,
 ): Headers {
-  const next = withoutHeaders(headers, [...IDENTITY_HEADERS, ...LOG_HEADERS])
+  const next = withoutHeaders(headers, [...IDENTITY_HEADERS, ...GATEWAY_HEADERS])
   next["x-meridian-agent"] = MERIDIAN_AGENT
   if (identity.sessionId !== undefined) next["x-session-affinity"] = identity.sessionId
   const kind = classifyRequest(identity)
   if (kind === "subagent") next["x-meridian-source"] = SUBAGENT_SOURCE
   if (kind === "compaction") next["x-meridian-source"] = COMPACTION_SOURCE
-  return withLogHeaders(next, identity)
+  return withGatewayHeaders(next, identity)
 }
 
 /** Returns `headers` with the session headers opencode.ai routes Go requests by. */
 export function goHeaders(headers: Headers | undefined, identity: RequestIdentity): Headers {
-  const next = withoutHeaders(headers, ["x-opencode-session", "x-opencode-client", ...LOG_HEADERS])
+  const next = withoutHeaders(headers, ["x-opencode-session", "x-opencode-client", ...GATEWAY_HEADERS])
   next["x-opencode-client"] = MERIDIAN_AGENT
   if (identity.sessionId !== undefined) next["x-opencode-session"] = identity.sessionId
-  return withLogHeaders(next, identity)
+  return withGatewayHeaders(next, identity)
 }
 
-/** The Gateway-only headers naming a request's Session and its parent for Sextant. */
-const LOG_HEADERS = [SESSION_HEADER, PARENT_SESSION_HEADER]
+/**
+ * The headers for the Gateway: a request's Session and its parent for
+ * Sextant, and the machine the Gateway names a Pocket ID login's Virtual Key
+ * after.
+ */
+const GATEWAY_HEADERS = [SESSION_HEADER, PARENT_SESSION_HEADER, MACHINE_HEADER]
 
-function withLogHeaders(headers: Headers, identity: RequestIdentity): Headers {
+function withGatewayHeaders(headers: Headers, identity: RequestIdentity): Headers {
+  if (identity.machine !== undefined) headers[MACHINE_HEADER] = identity.machine
   if (identity.sessionId !== undefined) headers[SESSION_HEADER] = identity.sessionId
   const parent = parentSessionId(identity)
   if (parent !== undefined) headers[PARENT_SESSION_HEADER] = parent

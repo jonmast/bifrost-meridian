@@ -1,4 +1,5 @@
 import { normalizeGatewayURL } from "@jonmast/bifrost-client-shared/catalog"
+import { machineName } from "@jonmast/bifrost-client-shared/machine"
 import { DEFAULT_POCKET_ID_ISSUER, DEFAULT_POCKET_ID_RESOURCE } from "@jonmast/bifrost-client-shared/pocket-id"
 
 export const DEFAULT_GATEWAY_URL = "https://bifrost.homelab.jonmast.com"
@@ -30,6 +31,11 @@ export type ExtensionOptions = {
   pocketIDClientID: string
   /** The Gateway's API resource in Pocket ID, which every token is issued for. */
   pocketIDResource: string
+  /**
+   * This machine's name, sent as `x-bifrost-machine`: the `machine` option, or
+   * else the hostname. `undefined` sends none.
+   */
+  machine: string | undefined
 }
 
 export function readOptions(input?: Record<string, unknown>): ExtensionOptions {
@@ -48,6 +54,7 @@ export function readOptions(input?: Record<string, unknown>): ExtensionOptions {
     pocketIDIssuer: stringOption(input?.pocketIDIssuer) ?? DEFAULT_POCKET_ID_ISSUER,
     pocketIDClientID: stringOption(input?.pocketIDClientID) ?? DEFAULT_POCKET_ID_CLIENT_ID,
     pocketIDResource: stringOption(input?.pocketIDResource) ?? DEFAULT_POCKET_ID_RESOURCE,
+    machine: machineName(stringOption(input?.machine)),
   }
 }
 

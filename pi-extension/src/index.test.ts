@@ -4,6 +4,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Api, AuthEvent, AuthPrompt, Credential, Model, Provider } from "@earendil-works/pi-ai"
 import { createModels, InMemoryCredentialStore } from "@earendil-works/pi-ai/compat"
+import { hostname } from "node:os"
+import { MACHINE_HEADER, machineName } from "@jonmast/bifrost-client-shared/machine"
 import { PARENT_SESSION_HEADER, REQUEST_ID_HEADER, SESSION_HEADER } from "@jonmast/bifrost-client-shared/telemetry"
 import {
   eventually,
@@ -78,6 +80,8 @@ function stubGateway(models: string[]) {
     models,
     requireKey: undefined as string | undefined,
     accept: undefined as ((credential: string | undefined) => boolean) | undefined,
+    /** The body of the 401 a credential `accept` refuses gets. */
+    refusal: { error: "unauthorized" } as unknown,
   }
   const start = (port = 0) => {
     server = Bun.serve({
@@ -88,7 +92,7 @@ function stubGateway(models: string[]) {
         seen.push({ method: req.method, path: url.pathname, headers: req.headers, body })
         if (state.accept) {
           const sent = req.headers.get("x-api-key") ?? req.headers.get("authorization")?.replace(/^Bearer\s+/i, "")
-          if (!state.accept(sent ?? undefined)) return Response.json({ error: "unauthorized" }, { status: 401 })
+          if (!state.accept(sent ?? undefined)) return Response.json(state.refusal, { status: 401 })
         }
         if (url.pathname === "/v1/models") {
           if (state.requireKey && req.headers.get("authorization") !== `Bearer ${state.requireKey}`) {
@@ -417,6 +421,16 @@ describe("Pi extension", () => {
     expect(request!.headers.get("x-meridian-agent")).toBe("pi")
     expect(request!.headers.get("x-session-affinity")).toBe("ses_parent")
     expect(request!.headers.get("x-meridian-source")).toBeNull()
+  })
+
+  test("sends the machine with a Virtual Key on discovery and every request", async () => {
+    const { gateway, agentDir, options } = setup()
+    const pi = await load({ agentDir, options: { ...options, machine: "Build Box" } })
+
+    await send(pi, "anthropic/claude-sonnet-4-6")
+    await send(pi, "opencode-go/glm-5.3")
+    for (const path of ["/v1/models", "/anthropic_passthrough/v1/messages", "/v1/chat/completions"])
+      expect(gateway.requests(path).at(-1)!.headers.get(MACHINE_HEADER)).toBe("build-box")
   })
 
   test("marks compaction summaries and pi-subagents children for Meridian", async () => {
@@ -1094,6 +1108,52 @@ describe("Pocket ID sign-in", () => {
     expect(keyMessage.errorMessage).toMatch(/401/)
   })
 
+  test("keeps asking to sign in again when the Gateway's pocket-id Plugin refuses the token", async () => {
+    const { gateway, pocketID, agentDir, options } = pocketIDSetup()
+    const pi = await load({ agentDir, options })
+    const { credential } = await signIn(pi, pocketID)
+
+    gateway.state.accept = () => false
+    gateway.state.refusal = { error: { message: "invalid Pocket ID token: token expired" } }
+    const message = await send(pi, "anthropic/claude-sonnet-4-6", {}, { credential, throwOnError: false })
+    expect(message.errorMessage).toMatch(SIGN_IN_AGAIN)
+  })
+
+  test("says the pocket-id Plugin is off, not to sign in again, when the Gateway wants a Virtual Key", async () => {
+    const { gateway, pocketID, agentDir, options } = pocketIDSetup()
+    const pi = await load({ agentDir, options })
+    const { credential } = await signIn(pi, pocketID)
+
+    // Bifrost's governance, with no Plugin to swap the token for a Virtual Key.
+    gateway.state.accept = () => false
+    gateway.state.refusal = { error: { message: "virtual key is required. Provide a virtual key via the x-bf-vk header." } }
+    for (const modelID of ["anthropic/claude-sonnet-4-6", "opencode-go/glm-5.3"]) {
+      const message = await send(pi, modelID, {}, { credential, throwOnError: false })
+      expect(message.stopReason).toBe("error")
+      expect(message.errorMessage).toMatch(/pocket-id Plugin is probably off/)
+      expect(message.errorMessage).not.toMatch(SIGN_IN_AGAIN)
+    }
+
+    warn.mockClear()
+    await load({ agentDir: freshAgentDir(), options, stored: () => credential })
+    expect(warn.mock.calls.flat().join("\n")).toMatch(/pocket-id Plugin is probably off/)
+    expect(warn.mock.calls.flat().join("\n")).not.toMatch(SIGN_IN_AGAIN)
+  })
+
+  test("sends the machine with a Pocket ID token on discovery and requests", async () => {
+    const { gateway, pocketID, agentDir, options } = pocketIDSetup()
+    const pi = await load({ agentDir, options: { ...options, machine: "devbox" } })
+    const { credential } = await signIn(pi, pocketID)
+
+    await send(pi, "anthropic/claude-sonnet-4-6", {}, { credential })
+    await send(pi, "opencode-go/glm-5.3", {}, { credential })
+    await eventually(() =>
+      expect(gateway.requests("/v1/models").at(-1)!.headers.get("authorization")).toBe(`Bearer ${credential.access}`),
+    )
+    for (const path of ["/v1/models", "/anthropic_passthrough/v1/messages", "/v1/chat/completions"])
+      expect(gateway.requests(path).at(-1)!.headers.get(MACHINE_HEADER)).toBe("devbox")
+  })
+
   test("refreshes when Pi asks, even with minutes left on the token", async () => {
     const { pocketID, agentDir, options } = pocketIDSetup()
     const pi = await load({ agentDir, options })
@@ -1251,6 +1311,14 @@ describe("Pocket ID sign-in", () => {
 
     expect(gateway.requests("/v1/models")[0]!.headers.get("authorization")).toBe("Bearer sk-bf-from-env")
     expect(pi.model("anthropic/claude-sonnet-4-6")).toBeDefined()
+  })
+
+  test("names this machine from the hostname unless the options name another", () => {
+    expect(readOptions().machine).toBe(machineName(undefined, hostname()))
+    expect(readOptions({ machine: "" }).machine).toBe(machineName(undefined, hostname()))
+    expect(readOptions({ machine: "Dev.Container" }).machine).toBe("dev-container")
+    // An override with nothing usable sends no machine rather than the hostname.
+    expect(readOptions({ machine: "___" }).machine).toBeUndefined()
   })
 
   test("signs in as Pi's Pocket ID client unless the options name another", () => {

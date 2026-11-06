@@ -13,7 +13,8 @@ import {
   preserveVariants,
   type ModelGroup,
 } from "@jonmast/bifrost-client-shared/catalog"
-import { isPocketIDToken } from "@jonmast/bifrost-client-shared/pocket-id"
+import { MACHINE_HEADER } from "@jonmast/bifrost-client-shared/machine"
+import { isPocketIDPluginOff, isPocketIDToken, POCKET_ID_PLUGIN_OFF } from "@jonmast/bifrost-client-shared/pocket-id"
 import {
   changeSeverity,
   errorMessage,
@@ -124,13 +125,14 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
             primarySessionId,
             cacheRetention: request.cacheRetention,
             childProcess,
+            machine: options.machine,
           }),
         ),
       ),
       (params) => effortPayload(claudeWirePayload(params)),
     )
     const goStreams = withRequestHeaders(withRequestIDs(withFetch(openAICompletionsApi(), signInAgainFetch)), (headers, request) =>
-      goHeaders(headers, { sessionId: request.sessionId, primarySessionId, childProcess }),
+      goHeaders(headers, { sessionId: request.sessionId, primarySessionId, childProcess, machine: options.machine }),
     )
     // Registered even with no models, so `/login bifrost` works before the
     // first discovery.
@@ -164,13 +166,15 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
         fresh = await discoverModels({
           gatewayURL: options.gatewayURL,
           apiKey: sent,
+          headers: options.machine ? { [MACHINE_HEADER]: options.machine } : undefined,
           metadataURL: options.modelMetadataURL,
           timeoutMs: options.discoveryTimeoutMs,
         })
       } catch (error) {
         const detail = errorMessage(error)
-        const loginOver = detail.includes(SIGN_IN_AGAIN) || (isPocketIDToken(sent) && /HTTP 401\b/.test(detail))
-        return report.failed(loginOver ? SIGN_IN_AGAIN : detail)
+        if (detail.includes(SIGN_IN_AGAIN)) return report.failed(SIGN_IN_AGAIN)
+        if (!isPocketIDToken(sent) || !/HTTP 401\b/.test(detail)) return report.failed(detail)
+        return report.failed(isPocketIDPluginOff(detail) ? POCKET_ID_PLUGIN_OFF : SIGN_IN_AGAIN)
       }
       if (fresh.claude.length + fresh.go.length === 0) return report.failed("the Gateway listed no Claude or Go models")
       report.recovered()
