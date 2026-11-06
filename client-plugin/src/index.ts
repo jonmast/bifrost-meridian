@@ -4,6 +4,9 @@ import {
   CLAUDE_PROVIDER_ID,
   discoverModels,
   GO_PROVIDER_ID,
+  JEV_CONTEXT_WINDOW,
+  JEV_PROVIDER_ID,
+  jevProvider,
   normalizeGatewayURL,
   parseCachedCatalog,
   preserveMetadata,
@@ -215,6 +218,32 @@ export default Plugin.define({
             }
           })
         }
+      }
+
+      // Registered without discovery: the Gateway can't list them. OpenCode
+      // runs no plugin hook for a decision request (as for its other generate
+      // requests), so it has no request ID, and the credential is the one
+      // OpenCode resolves through the integration when it sends, refreshed
+      // Pocket ID tokens included; a key kept here could only go stale.
+      const jev = jevProvider(options.gatewayURL)
+      draft.update(jev.providerID, (p) => {
+        p.name = jev.providerName
+        p.package = jev.package
+        p.integrationID = INTEGRATION_ID as unknown as typeof p.integrationID
+        p.settings = { ...p.settings, baseURL: jev.baseURL }
+        if (options.machine) {
+          p.settings.headers = { ...(p.settings.headers as Record<string, string> | undefined), [MACHINE_HEADER]: options.machine }
+        }
+      })
+      for (const model of jev.models) {
+        draft.models.update(jev.providerID, model.id, (m) => {
+          m.type = "decision"
+          m.modelID = model.upstreamID as unknown as typeof m.modelID
+          m.name = model.name
+          // OpenCode's Jev takes text only.
+          m.capabilities.input = ["text"] as typeof m.capabilities.input
+          m.limit.context = JEV_CONTEXT_WINDOW
+        })
       }
     })
 
@@ -523,4 +552,4 @@ function stringOption(value: unknown) {
   return typeof value === "string" && value.trim() !== "" ? value : undefined
 }
 
-export { CLAUDE_PROVIDER_ID, GO_PROVIDER_ID } from "./catalog.js"
+export { CLAUDE_PROVIDER_ID, GO_PROVIDER_ID, JEV_PROVIDER_ID } from "./catalog.js"

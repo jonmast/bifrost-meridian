@@ -10,6 +10,7 @@ import plugin, {
   DEFAULT_POCKET_ID_CLIENT_ID,
   GO_PROVIDER_ID,
   INTEGRATION_ID,
+  JEV_PROVIDER_ID,
   readOptions,
 } from "./index.js"
 import { SUMMARIZED_THINKING, THINKING_HEADER } from "./meridian.js"
@@ -379,6 +380,11 @@ async function start(host: ReturnType<typeof fakeHost>) {
   if (cleanup) cleanups.push(cleanup)
 }
 
+/** How many providers discovery registered: Jev is registered without it. */
+function discovered(host: ReturnType<typeof fakeHost>) {
+  return [...host.providers.keys()].filter((id) => id !== JEV_PROVIDER_ID).length
+}
+
 async function eventually(check: () => void, timeoutMs = 2_000) {
   const end = Date.now() + timeoutMs
   for (;;) {
@@ -424,8 +430,8 @@ describe("Client Plugin", () => {
     expect(kimi.modelID).toBe("opencode-go/kimi-k2")
     expect(kimi.name).toBe("Kimi K2")
 
-    // Other Upstreams are not the Client Plugin's business.
-    expect([...host.providers.keys()].sort()).toEqual([CLAUDE_PROVIDER_ID, GO_PROVIDER_ID].sort())
+    // Other discovered Upstreams are not the Client Plugin's business.
+    expect([...host.providers.keys()].sort()).toEqual([CLAUDE_PROVIDER_ID, GO_PROVIDER_ID, JEV_PROVIDER_ID].sort())
 
     const discovery = gateway.seen.find((r) => r.path === "/v1/models")!
     expect(discovery.headers.get("authorization")).toBe(`Bearer ${VIRTUAL_KEY}`)
@@ -690,7 +696,7 @@ describe("Client Plugin", () => {
       storage,
     })
     await start(host)
-    expect(host.providers.size).toBe(0)
+    expect(discovered(host)).toBe(0)
   })
 
   test("drops malformed cache entries instead of crashing", async () => {
@@ -701,7 +707,7 @@ describe("Client Plugin", () => {
     ])
     const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0, coldWaitMs: 100 }, key: VIRTUAL_KEY, storage })
     await start(host)
-    expect(host.providers.size).toBe(0)
+    expect(discovered(host)).toBe(0)
   })
 
   test("waits for the first discovery on a cold start", async () => {
@@ -720,7 +726,7 @@ describe("Client Plugin", () => {
     })
     await start(host)
     expect(host.integrations[INTEGRATION_ID].name).toBe("Bifrost Gateway")
-    expect(host.providers.size).toBe(0)
+    expect(discovered(host)).toBe(0)
   })
 
   test("picks up a Virtual Key entered after startup on the next revalidation", async () => {
@@ -882,6 +888,55 @@ describe("generate request identity defaults", () => {
     cases.forEach((c, i) => {
       for (const [name, value] of Object.entries(c.expected)) expect(sent[i]!.headers.get(name)).toBe(value)
     })
+  })
+})
+
+describe("Jev decision models", () => {
+  test("registers OpenCode's Jev as decision models on the Gateway's System One route", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 }, key: VIRTUAL_KEY })
+    await start(host)
+
+    const jev = host.providers.get(JEV_PROVIDER_ID)!
+    expect(jev.package).toBe("@opencode/ai/providers/typesafe-ai/decisions")
+    expect(jev.settings.baseURL).toBe(`${gateway.url}/typesafe/v1`)
+    // OpenCode resolves the credential through the integration when it sends.
+    expect(jev.settings.apiKey).toBeUndefined()
+    expect(jev.integrationID).toBe(INTEGRATION_ID)
+
+    const models = host.models.get(JEV_PROVIDER_ID)!
+    expect([...models.keys()]).toEqual(["jev-1.13", "jev-1.13-free"])
+    expect(models.get("jev-1.13")).toMatchObject({
+      type: "decision",
+      modelID: "opencode-jev/jev-1.13",
+      name: "Jev 1.13",
+      capabilities: { input: ["text"] },
+      limit: { context: 32_000 },
+    })
+  })
+
+  test("registers them before the first discovery, since the Gateway can't list them", async () => {
+    const host = fakeHost({
+      options: { gatewayURL: "http://127.0.0.1:9", modelMetadataURL: false, refreshMs: 0, coldWaitMs: 50 },
+      key: VIRTUAL_KEY,
+    })
+    await start(host)
+
+    expect(host.providers.get(CLAUDE_PROVIDER_ID)).toBeUndefined()
+    expect([...host.models.get(JEV_PROVIDER_ID)!.keys()]).toEqual(["jev-1.13", "jev-1.13-free"])
+  })
+
+  test("names the machine in a provider header, since OpenCode runs no hook for a decision", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({
+      options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0, machine: "devbox" },
+      key: VIRTUAL_KEY,
+    })
+    await start(host)
+
+    expect(host.providers.get(JEV_PROVIDER_ID)!.settings.headers).toEqual({ [MACHINE_HEADER]: "devbox" })
   })
 })
 
@@ -1164,7 +1219,7 @@ describe("Pocket ID sign-in", () => {
   test("fills the model list right after sign-in, without a restart", async () => {
     const { pocketID, gateway, host } = signInSetup()
     await start(host)
-    expect(host.providers.size).toBe(0)
+    expect(discovered(host)).toBe(0)
 
     const { access } = await host.signIn(pocketID)
     await eventually(() => expect(host.models.get(CLAUDE_PROVIDER_ID)?.has("claude-sonnet-4-6")).toBe(true))
@@ -1176,7 +1231,7 @@ describe("Pocket ID sign-in", () => {
     const { pocketID, gateway, host } = signInSetup()
     await start(host)
     const { access } = await host.signIn(pocketID)
-    await eventually(() => expect(host.providers.size).toBe(2))
+    await eventually(() => expect(discovered(host)).toBe(2))
 
     expect((await sendBoth(host)).map((r) => r.status)).toEqual(["fulfilled", "fulfilled"])
     expect(lastSent(gateway)).toEqual({ claude: access, go: `Bearer ${access}` })
@@ -1186,7 +1241,7 @@ describe("Pocket ID sign-in", () => {
     const { pocketID, gateway, host } = signInSetup({ machine: "devbox" })
     await start(host)
     await host.signIn(pocketID)
-    await eventually(() => expect(host.providers.size).toBe(2))
+    await eventually(() => expect(discovered(host)).toBe(2))
 
     expect((await sendBoth(host)).map((r) => r.status)).toEqual(["fulfilled", "fulfilled"])
     for (const path of ["/v1/models", "/anthropic_passthrough/v1/messages", "/v1/chat/completions"])
@@ -1197,7 +1252,7 @@ describe("Pocket ID sign-in", () => {
     const { pocketID, gateway, host } = signInSetup({ refreshMs: 50 })
     await start(host)
     const first = await host.signIn(pocketID)
-    await eventually(() => expect(host.providers.size).toBe(2))
+    await eventually(() => expect(discovered(host)).toBe(2))
 
     // An hour on, the token is due.
     host.auth.oauth = { ...host.auth.oauth, expires: Date.now() }
@@ -1223,7 +1278,7 @@ describe("Pocket ID sign-in", () => {
     const { pocketID, gateway, host } = signInSetup()
     await start(host)
     const first = await host.signInWithDeviceCode(pocketID)
-    await eventually(() => expect(host.providers.size).toBe(2))
+    await eventually(() => expect(discovered(host)).toBe(2))
 
     host.auth.oauth = { ...host.auth.oauth, expires: Date.now() }
     expect((await sendBoth(host)).map((r) => r.status)).toEqual(["fulfilled", "fulfilled"])
@@ -1244,7 +1299,7 @@ describe("Pocket ID sign-in", () => {
     const { pocketID, gateway, host } = signInSetup()
     await start(host)
     await host.signIn(pocketID)
-    await eventually(() => expect(host.providers.size).toBe(2))
+    await eventually(() => expect(discovered(host)).toBe(2))
     host.auth.oauth = { ...host.auth.oauth, expires: Date.now() }
 
     const [resolved, request] = await Promise.all([
@@ -1286,7 +1341,7 @@ describe("Pocket ID sign-in", () => {
     const { pocketID, host } = signInSetup({ refreshMs: 50 })
     await start(host)
     await host.signIn(pocketID)
-    await eventually(() => expect(host.providers.size).toBe(2))
+    await eventually(() => expect(discovered(host)).toBe(2))
 
     const warn = console.warn as unknown as Mock<typeof console.warn>
     warn.mockClear()
@@ -1299,7 +1354,7 @@ describe("Pocket ID sign-in", () => {
     const { pocketID, gateway, host } = signInSetup()
     await start(host)
     await host.signIn(pocketID)
-    await eventually(() => expect(host.providers.size).toBe(2))
+    await eventually(() => expect(discovered(host)).toBe(2))
 
     // The Gateway Plugin refuses it, as after removal from the Pocket ID group.
     gateway.state.accept = () => false
@@ -1314,7 +1369,7 @@ describe("Pocket ID sign-in", () => {
     const { pocketID, gateway, host } = signInSetup()
     await start(host)
     await host.signIn(pocketID)
-    await eventually(() => expect(host.providers.size).toBe(2))
+    await eventually(() => expect(discovered(host)).toBe(2))
 
     gateway.state.accept = () => false
     gateway.state.refusal = "invalid Pocket ID token: token expired"
@@ -1327,7 +1382,7 @@ describe("Pocket ID sign-in", () => {
     const { pocketID, gateway, host } = signInSetup({ refreshMs: 50 })
     await start(host)
     await host.signIn(pocketID)
-    await eventually(() => expect(host.providers.size).toBe(2))
+    await eventually(() => expect(discovered(host)).toBe(2))
 
     const warn = console.warn as unknown as Mock<typeof console.warn>
     warn.mockClear()

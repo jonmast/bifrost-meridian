@@ -30,6 +30,36 @@ export const CLAUDE_PROVIDER_ID = "bifrost-claude"
  */
 export const GO_PROVIDER_ID = "opencode-bifrost-go"
 
+/** OpenCode's Jev decision models, on the Gateway's System One route. */
+export const JEV_PROVIDER_ID = "bifrost-jev"
+
+/**
+ * The Gateway's decision models. They are hardcoded because the Gateway can't
+ * list them: `opencode-jev` allows decisions only, and OpenCode's System One
+ * endpoint serves no model list for Bifrost to fall back on. Keep in step with
+ * the `opencode-jev` key's models in the chart.
+ */
+export const JEV_MODELS = [
+  { id: "jev-1.13", name: "Jev 1.13" },
+  { id: "jev-1.13-free", name: "Jev 1.13 Free" },
+] as const
+export const JEV_CONTEXT_WINDOW = 32_000
+
+/**
+ * The Jev provider. OpenCode's TypeSafe decisions package posts to
+ * `<baseURL>/systemone`, the Gateway's Jev-native route, which Bifrost routes
+ * by the `opencode-jev/<model>` the request names.
+ */
+export function jevProvider(gatewayURL: string) {
+  return {
+    providerID: JEV_PROVIDER_ID,
+    providerName: "Jev (Bifrost)",
+    package: "@opencode/ai/providers/typesafe-ai/decisions",
+    baseURL: `${gatewayURL}/typesafe/v1`,
+    models: JEV_MODELS.map((model) => ({ ...model, upstreamID: `opencode-jev/${model.id}` })),
+  }
+}
+
 export type DiscoveredProvider = {
   providerID: string
   providerName: string
