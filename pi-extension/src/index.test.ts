@@ -106,6 +106,12 @@ function stubGateway(models: string[]) {
         if (url.pathname === "/v1/chat/completions") {
           return sse([...OPENAI_CHUNKS.map((c) => `data: ${JSON.stringify(c)}\n\n`), "data: [DONE]\n\n"])
         }
+        if (url.pathname === "/typesafe/v1/systemone") {
+          return Response.json({
+            answers: { approved: { type: "noul", noul: 0.9 } },
+            usage: { input_tokens: 12, output_tokens: 1 },
+          })
+        }
         return new Response("not found", { status: 404 })
       },
     })
@@ -393,6 +399,51 @@ describe("Pi extension", () => {
       thinkingLevelMap: { minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
     })
     expect(pi.model("opencode-go/kimi-k2")).toMatchObject({ reasoning: false })
+  })
+
+  test("registers OpenCode's Jev as classifiers on the Gateway's System One route", async () => {
+    const { agentDir, options } = setup()
+    const pi = await load({ agentDir, options })
+
+    const classifiers = pi.provider().getAllModels!().filter((m) => m.type === "classifier")
+    expect(classifiers.map((m) => [m.id, m.api])).toEqual([
+      ["opencode-jev/jev-1.13", "typesafe-system-one"],
+      ["opencode-jev/jev-1.13-free", "typesafe-system-one"],
+    ])
+    expect(classifiers[0]).toMatchObject({
+      provider: PROVIDER_ID,
+      baseUrl: `${options.gatewayURL}/typesafe/v1`,
+      input: ["text"],
+      contextWindow: 32_000,
+    })
+  })
+
+  test("classifies with the Bearer key, routing on the opencode-jev model", async () => {
+    const { gateway, agentDir, options } = setup()
+    const pi = await load({ agentDir, options })
+
+    const credentials = new InMemoryCredentialStore()
+    await credentials.modify(PROVIDER_ID, async () => ({ type: "api_key", key: VIRTUAL_KEY }))
+    const models = createModels({ credentials })
+    models.setProvider(pi.provider())
+    const jev = models.getModelOfType("classifier", PROVIDER_ID, "opencode-jev/jev-1.13")!
+    const result = await models.classify(jev, {
+      state: { message: "The change works, thanks." },
+      questions: {
+        approved: {
+          type: "bool",
+          instructions: "Does the user approve of the result?",
+          criteria: { true: "Approval", false: "No approval" },
+        },
+      },
+    })
+
+    expect(result.errorMessage).toBeUndefined()
+    expect(result.answers).toEqual({ approved: { type: "bool", probability: 0.9 } })
+    const [request] = gateway.requests("/typesafe/v1/systemone")
+    expect(request.headers.get("authorization")).toBe(`Bearer ${VIRTUAL_KEY}`)
+    expect(request.headers.get("x-request-id")).not.toBeNull()
+    expect(request.body).toMatchObject({ model: "opencode-jev/jev-1.13", state: { message: "The change works, thanks." } })
   })
 
   test("keeps a Claude and a Go model with the same bare ID apart", async () => {

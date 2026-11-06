@@ -5,7 +5,15 @@
 
 import { CLAUDE_UPSTREAM, isRecord, type DiscoveredModel } from "@jonmast/bifrost-client-shared/catalog"
 import { requestIDFetch } from "@jonmast/bifrost-client-shared/telemetry"
-import type { Api, Model, ModelThinkingLevel, ProviderStreams, ThinkingLevelMap } from "@earendil-works/pi-ai"
+import type {
+  Api,
+  ClassifierModel,
+  Model,
+  ModelThinkingLevel,
+  ProviderClassifier,
+  ProviderStreams,
+  ThinkingLevelMap,
+} from "@earendil-works/pi-ai"
 import { getModels } from "@earendil-works/pi-ai/compat"
 import type { Headers } from "./meridian.js"
 
@@ -13,6 +21,7 @@ import type { Headers } from "./meridian.js"
 export const PROVIDER_ID = "bifrost"
 export const CLAUDE_API = "anthropic-messages"
 export const GO_API = "openai-completions"
+export const CLASSIFIER_API = "typesafe-system-one"
 
 /** Pi's thinking levels, lowest first. */
 const PI_LEVELS: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
@@ -24,6 +33,21 @@ const PI_LEVELS: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medi
 export const claudeBaseURL = (gatewayURL: string) => `${gatewayURL}/anthropic_passthrough`
 /** pi-ai's OpenAI SDK appends `/chat/completions`. */
 export const goBaseURL = (gatewayURL: string) => `${gatewayURL}/v1`
+/** pi-ai's System One client appends `/systemone`: the Gateway's Jev-native route. */
+export const classifierBaseURL = (gatewayURL: string) => `${gatewayURL}/typesafe/v1`
+
+/**
+ * The Gateway's classifiers. They are hardcoded because the Gateway can't list
+ * them: `opencode-jev` allows decisions only, and OpenCode's System One
+ * endpoint serves no model list for Bifrost to fall back on. Keep in step with
+ * the `opencode-jev` key's models in the chart. Metadata is Pi's own catalog
+ * entry for OpenCode's Jev.
+ */
+const CLASSIFIERS = [
+  { id: "opencode-jev/jev-1.13", name: "Jev 1.13" },
+  { id: "opencode-jev/jev-1.13-free", name: "Jev 1.13 Free" },
+] as const
+const JEV_CONTEXT_WINDOW = 32_000
 
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
 
@@ -88,6 +112,22 @@ export function goModel(gatewayURL: string, model: DiscoveredModel): Model<Api> 
   }
 }
 
+export function classifierModels(gatewayURL: string): ClassifierModel<typeof CLASSIFIER_API>[] {
+  return CLASSIFIERS.map((model) => ({
+    type: "classifier",
+    // The wire ID: Bifrost routes `opencode-jev/<model>` to OpenCode's System One endpoint.
+    id: model.id,
+    name: model.name,
+    api: CLASSIFIER_API,
+    provider: PROVIDER_ID,
+    baseUrl: classifierBaseURL(gatewayURL),
+    // OpenCode's Jev takes text only.
+    input: ["text"],
+    cost: ZERO_COST,
+    contextWindow: JEV_CONTEXT_WINDOW,
+  }))
+}
+
 /**
  * Maps Pi's thinking levels onto a Go model's effort levels: each level the
  * model offers maps to itself, `off` to `none` when offered, and every other
@@ -142,6 +182,23 @@ export function withFetch(streams: ProviderStreams, wrap: (fetch: typeof globalT
     stream: (model, context, options) => streams.stream(model, context, { ...options, fetch: wrap(options?.fetch ?? fetch) }),
     streamSimple: (model, context, options) =>
       streams.streamSimple(model, context, { ...options, fetch: wrap(options?.fetch ?? fetch) }),
+  }
+}
+
+/** {@link withRequestIDs} for a classifier implementation. */
+export function withClassifierRequestIDs(classifier: ProviderClassifier): ProviderClassifier {
+  return withClassifierFetch(classifier, requestIDFetch)
+}
+
+/** Wraps a classifier implementation so every HTTP attempt goes through `wrap`'s `fetch`. */
+export function withClassifierFetch(
+  classifier: ProviderClassifier,
+  wrap: (fetch: typeof globalThis.fetch) => typeof globalThis.fetch,
+): ProviderClassifier {
+  return {
+    ...classifier,
+    classify: (model, context, options) =>
+      classifier.classify(model, context, { ...options, fetch: wrap(options?.fetch ?? fetch) }),
   }
 }
 

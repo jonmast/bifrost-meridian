@@ -5,6 +5,7 @@ The Client Plugin for [Pi](https://pi.dev) (0.99.x), mirroring the [OpenCode Cli
 - registers one provider, `bifrost`, with a model per Gateway model:
   - Claude through Meridian, on `<gateway>/anthropic_passthrough`: `bifrost/anthropic/claude-sonnet-4-6`. Requests name the bare ID, which is all Meridian knows.
   - OpenCode Go, on `<gateway>/v1`: `bifrost/opencode-go/glm-5.3`, sent as `opencode-go/glm-5.3`.
+  - OpenCode's Jev classifiers, on the Gateway's System One route `<gateway>/typesafe/v1/systemone`: `opencode-jev/jev-1.13` and `opencode-jev/jev-1.13-free`. They are hardcoded in `src/models.ts`, because the Gateway can't list them (see the chart's `opencode-jev` provider), so keep them in step with the chart. Classifiers don't appear in `/model`; Pi's `codemode` reaches them with `models.getModelOfType("classifier", "bifrost", "opencode-jev/jev-1.13")` and `models.classify()`.
 
   One provider means one Virtual Key and one `/login` for both Upstreams. Model IDs keep the Gateway's Upstream prefix because both Upstreams serve some of the same bare IDs.
 - discovers models live from `<gateway>/v1/models`, and fills in names and limits from models.dev. Claude models take how to ask for thinking (adaptive thinking, effort levels) from Pi's own Anthropic catalog when it knows the model. Their prompt-cache lifetimes are left out, so Pi doesn't warm caches through Meridian.

@@ -5,6 +5,7 @@ import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "@earendil
 import { getAgentDir, readStoredCredential } from "@earendil-works/pi-coding-agent"
 import type { Credential } from "@earendil-works/pi-ai"
 import { anthropicMessagesApi, createProvider, envApiKeyAuth, openAICompletionsApi } from "@earendil-works/pi-ai/compat"
+import { typesafeSystemOneApi } from "@earendil-works/pi-ai/api/typesafe-system-one.lazy"
 import {
   discoverModels,
   isRecord,
@@ -30,12 +31,16 @@ import { cacheStatus } from "./cache-status.js"
 import { QUOTA_OVERLAY_OPTIONS, QuotaOverlay } from "./quota-overlay.js"
 import { claudeHeaders, effortPayload, goHeaders, SUBAGENT_CHILD_ENV } from "./meridian.js"
 import {
+  CLASSIFIER_API,
+  classifierModels,
   CLAUDE_API,
   claudeModel,
   claudeWirePayload,
   GO_API,
   goModel,
   PROVIDER_ID,
+  withClassifierFetch,
+  withClassifierRequestIDs,
   withClaudeResponseModel,
   withFetch,
   withRequestHeaders,
@@ -134,6 +139,7 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
     const goStreams = withRequestHeaders(withRequestIDs(withFetch(openAICompletionsApi(), signInAgainFetch)), (headers, request) =>
       goHeaders(headers, { sessionId: request.sessionId, primarySessionId, childProcess, machine: options.machine }),
     )
+    const classifier = withClassifierRequestIDs(withClassifierFetch(typesafeSystemOneApi(), signInAgainFetch))
     // Registered even with no models, so `/login bifrost` works before the
     // first discovery.
     const register = () =>
@@ -148,8 +154,10 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
           models: [
             ...modelsOf(groups, CLAUDE).map((model) => claudeModel(options.gatewayURL, model)),
             ...modelsOf(groups, GO).map((model) => goModel(options.gatewayURL, model)),
+            ...classifierModels(options.gatewayURL),
           ],
           api: { [CLAUDE_API]: claudeStreams, [GO_API]: goStreams },
+          classifiers: { [CLASSIFIER_API]: classifier },
         }),
       )
     register()
