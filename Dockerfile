@@ -5,6 +5,8 @@
 #   - host and Plugins build in one stage, from go.work, with the same
 #     toolchain and -trimpath, so their shared packages match exactly
 #   - each plugins/<name>/ becomes /app/plugins/<name>.so
+#   - sonic is patched to its pure-Go fallback (scripts/sonic-purego.sh) so
+#     the image runs on CPUs without PCLMULQDQ
 # Build from the repo root: docker build --build-arg BIFROST_VERSION=x.y.z .
 
 # --- UI Build Stage: Build the React + Vite frontend ---
@@ -34,6 +36,9 @@ COPY bifrost/transports/go.mod bifrost/transports/go.sum ./bifrost/transports/
 COPY plugins/go.mod plugins/go.sum ./plugins/
 RUN go mod download
 
+COPY scripts/sonic-purego.sh ./scripts/
+RUN scripts/sonic-purego.sh third_party/sonic
+
 COPY bifrost/transports/ ./bifrost/transports/
 COPY plugins/ ./plugins/
 
@@ -43,7 +48,7 @@ ARG BIFROST_VERSION=unknown
 RUN go build \
   -ldflags="-w -s -X main.Version=v${BIFROST_VERSION}" \
   -a -trimpath \
-  -tags "sqlite_static" \
+  -tags "sqlite_static sonic_purego" \
   -o /app/main \
   ./bifrost/transports/bifrost-http
 
@@ -54,7 +59,7 @@ RUN mkdir -p /app/plugins && \
     name=$(basename "$dir"); \
     [ "$name" = internal ] && continue; \
     echo "building Plugin $name"; \
-    go build -buildmode=plugin -trimpath -tags "sqlite_static" \
+    go build -buildmode=plugin -trimpath -tags "sqlite_static sonic_purego" \
       -o "/app/plugins/$name.so" "./$dir" || exit 1; \
   done && \
   ls /app/plugins/*.so

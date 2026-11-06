@@ -4,5 +4,6 @@
 !plugins/
 !bifrost/ui/
 !bifrost/transports/
+!scripts/sonic-purego.sh
 bifrost/ui/node_modules
 bifrost/ui/out
