@@ -15,15 +15,13 @@ Nothing is committed. `main` keeps `version: 0.0.0` and the `dev` image tag, and
 ## Steps
 
 1. Make sure `main` is green and the `bifrost/` submodule is at a stable `transports/vX.Y.Z` tag (the release fails otherwise).
-2. Pick the version (see below) and tag `main`, either way:
+2. Pick the version (see below) and push a signed tag on `main`:
 
    ```sh
-   git tag v1.4.0 origin/main && git push origin v1.4.0
-   # or
-   gh release create v1.4.0 --target main --title v1.4.0 --notes ""
+   git tag -s v1.4.0 -m v1.4.0 origin/main && git push origin v1.4.0
    ```
 
-3. Watch the Release workflow. It runs the shared checks, pushes the images, stamps, checks and pushes the chart, stamps, builds and publishes the Client Plugin and the Pi extension, then writes the release notes (replacing any notes given to `gh release create`).
+3. Watch the Release workflow. It runs the shared checks, pushes the images, stamps, checks and pushes the chart, stamps, builds and publishes the Client Plugin and the Pi extension, then creates the GitHub Release and writes its notes.
 4. Bump the chart version in `k8s-conf`.
 
 A failed release can be retried by re-running the workflow. A re-run skips publishing an npm package version that already exists. Don't reuse a version once its image, chart or npm package has been pushed; cut the next patch instead.

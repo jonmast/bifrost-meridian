@@ -10,6 +10,10 @@ Run checks with `scripts/check.sh [part...]` (`--help` lists the parts). CI runs
 
 For a single Go test, enter the dev shell (`nix develop`) and run the test with the env vars from the module's README.
 
+## Releases
+
+Use annotated tags with `-m` (`git tag -s vX.Y.Z -m vX.Y.Z`), or git hangs in an editor.
+
 ## Agent skills
 
 ### Issue tracker
