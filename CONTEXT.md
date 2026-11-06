@@ -16,7 +16,7 @@ _Avoid_: Claude proxy, CC gateway
 A provider the Gateway forwards requests to (Meridian, or a direct vendor API).
 
 **Virtual Key**:
-The Gateway's credential for one user's client. The Gateway mints and owns it; it is not an Upstream's key. Clients present a Virtual Key or a Pocket ID token, which the Gateway swaps for the Virtual Key mapped to that user and client, so the Gateway attributes every request to a Virtual Key.
+The Gateway's credential for one user's client, or for one user's client on one machine when the Gateway creates it on a Pocket ID sign-in. The Gateway mints and owns it; it is not an Upstream's key. Clients present a Virtual Key or a Pocket ID token, which the Gateway swaps for the Virtual Key of that user, client and machine, so the Gateway attributes every request to a Virtual Key.
 _Avoid_: API key, token
 
 **Pocket ID token**:

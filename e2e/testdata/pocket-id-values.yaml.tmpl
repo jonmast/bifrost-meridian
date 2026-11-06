@@ -1,7 +1,7 @@
 # Test-only: enable the pocket-id Plugin and point it at the "pocket-id" stub
-# issuer, with one mapping per client the test mints tokens for. The issuer,
-# audience, subject, client IDs and Virtual Key names must match the literals
-# in pocket_id_test.go.
+# issuer, with one mapping per client the test mints tokens for and one client
+# whose keys are auto-created. The issuer, audience, subject, client IDs and
+# Virtual Key names must match the literals in pocket_id_test.go.
 bifrost:
   bifrost:
     plugins:
@@ -21,3 +21,8 @@ bifrost:
                 client_id: e2e-pi
                 virtual_key: e2e-pi
                 label: "e2e user, Pi"
+            auto_create:
+              template: e2e-template
+              clients:
+                - client_id: e2e-auto
+                  name: Auto

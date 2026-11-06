@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"math/big"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,9 @@ const (
 	pocketIDSubject        = "e2e-user"
 	pocketIDClientOpenCode = "e2e-opencode"
 	pocketIDClientPi       = "e2e-pi"
+	pocketIDClientAuto     = "e2e-auto"
+	pocketIDUsername       = "e2e-alice"
+	pocketIDTemplate       = "e2e-template"
 )
 
 // The pocket-id Plugin swaps a Pocket ID token on either credential header for
@@ -46,13 +50,23 @@ func TestPocketIDTokenSwappedForVirtualKey(t *testing.T) {
 		switch r.URL.Path {
 		case "/.well-known/openid-configuration":
 			if err := json.NewEncoder(w).Encode(map[string]string{
-				"issuer":   base,
-				"jwks_uri": base + "/jwks",
+				"issuer":            base,
+				"jwks_uri":          base + "/jwks",
+				"userinfo_endpoint": base + "/userinfo",
 			}); err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 			}
 		case "/jwks":
 			_, _ = w.Write(jwks)
+		case "/userinfo":
+			// The Plugin asks only with a token it has checked, so the stub
+			// answers for the token's subject without verifying it.
+			sub, ok := pocketIDTokenSubject(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+			if !ok {
+				http.Error(w, "bad token", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"sub": sub, "preferred_username": pocketIDUsername})
 		default:
 			http.NotFound(w, r)
 		}
@@ -197,6 +211,32 @@ func TestPocketIDTokenSwappedForVirtualKey(t *testing.T) {
 		}
 	})
 
+	// The template allows one provider on every key, so the copies prove the
+	// create request Bifrost accepts, and the log names the key per machine.
+	t.Run("auto-created Virtual Key per machine", func(t *testing.T) {
+		gw.manage(http.MethodPost, "/api/governance/virtual-keys", map[string]any{
+			"name": pocketIDTemplate,
+			"provider_configs": []map[string]any{{
+				"provider": "openai", "allowed_models": []string{"*"}, "key_ids": []string{"*"},
+			}},
+		})
+		for _, machine := range []string{"theseus", "erasmus", "theseus"} {
+			id := "req-e2e-pocket-id-auto-" + machine + "-" + strconv.Itoa(len(minted))
+			req := NewRequest(t, http.MethodPost, routes[0].path, "", routes[0].body)
+			req.Header.Set("Authorization", "Bearer "+mint(map[string]any{"client_id": pocketIDClientAuto}))
+			req.Header.Set("x-bifrost-machine", machine)
+			req.Header.Set("x-request-id", id)
+			resp, body := gw.Do(req)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("machine %s: status %s, want 200: %s", machine, resp.Status, body)
+			}
+			want := pocketIDUsername + " Auto " + machine
+			if got := gw.Log(id)["virtual_key_name"]; got != want {
+				t.Errorf("machine %s: log virtual_key_name = %v, want %q", machine, got, want)
+			}
+		}
+	})
+
 	t.Run("pasted Virtual Key still works", func(t *testing.T) {
 		vk := gw.CreateVirtualKey("e2e-pasted")
 		resp, body := gw.Do(NewRequest(t, http.MethodPost, routes[0].path, vk, routes[0].body))
@@ -297,9 +337,31 @@ func TestPocketIDTokenSwappedForVirtualKey(t *testing.T) {
 			}
 		}
 		for _, r := range gw.Upstream(pocketIDIssuer).Requests() {
-			check(pocketIDIssuer, r)
+			// Userinfo is the token's own issuer, which needs the token.
+			if r.Path != "/userinfo" {
+				check(pocketIDIssuer, r)
+			}
 		}
 	})
+}
+
+// pocketIDTokenSubject reads a token's sub without verifying it.
+func pocketIDTokenSubject(token string) (string, bool) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return "", false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", false
+	}
+	var claims struct {
+		Sub string `json:"sub"`
+	}
+	if json.Unmarshal(payload, &claims) != nil || claims.Sub == "" {
+		return "", false
+	}
+	return claims.Sub, true
 }
 
 func pocketIDKey(t *testing.T) *rsa.PrivateKey {

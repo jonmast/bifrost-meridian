@@ -72,12 +72,16 @@ The Plugin caches what it learns, so a request with a token it has already check
 |---|---|---|
 | `issuer` | Pocket ID URL. Its discovery document (`/.well-known/openid-configuration`) supplies the JWKS; a token's `iss` must equal it exactly. | required |
 | `audience` | The Gateway's Pocket ID API resource; a token's `aud` must contain it. | required |
-| `mappings` | What to swap. At least one entry. | required |
+| `mappings` | What to swap. At least one entry, unless `auto_create` is set. | required without `auto_create` |
 | `mappings[].subject` | The user's Pocket ID `sub`, which never changes. A `(subject, client_id)` pair may appear once. | required |
 | `mappings[].client_id` | The Pocket ID client, one per Client Plugin | required |
 | `mappings[].virtual_key` | The mapped Virtual Key's **name**, as created in the dashboard | required |
 | `mappings[].label` | Free text, for readability | `""` |
 | `gateway_url` | The Gateway's address for management-API calls | `http://127.0.0.1:$APP_PORT`, `http://127.0.0.1:8080` when `APP_PORT` is unset |
+| `auto_create.template` | Name of the Virtual Key each auto-created key copies | required with `auto_create` |
+| `auto_create.clients[].client_id` | A Pocket ID client whose users get keys created on first use | required |
+| `auto_create.clients[].name` | That client's name in the keys' names, e.g. `Pi` | required |
+| `auto_create.max_machines` | Most keys one user may have for one client, deactivated ones included | `20` |
 
 Overriding `plugins.custom` replaces the whole list, so copy any other entries you have:
 
@@ -100,6 +104,31 @@ bifrost:
 ```
 
 It needs no new Secret: it reuses `BIFROST_SETUP_TOKEN` from `bifrost-setup-token` to resolve Virtual Key values by name through the Gateway's management API, and its `Init` fails if that variable is unset. Bifrost stops accepting the setup token once dashboard auth is on, so then every swap gets a 503. With the Plugin on, every JWT in those two headers must be a Pocket ID token, so a client can't pass its own JWT-shaped provider credential (a ChatGPT token on `/chatgpt_passthrough`, say). `bifrost-inference` stays without forward-auth, since the Gateway checks the token. See [ADR 0007](../../docs/adr/0007-pocket-id-token-swapped-for-virtual-key-in-plugin.md).
+
+### Auto-created Virtual Keys
+
+With `auto_create`, a user of a listed client needs no mapping: the first request from each machine creates a Virtual Key named `<username> <client name> <machine>`, such as `jonmast Pi theseus`, so the Gateway's logs and governance tell machines apart. The Client Plugins send the machine as `x-bifrost-machine`: the hostname by default, or their `machine` option. A request without the header gets `<username> <client name>`. The username is the user's Pocket ID `preferred_username`, read once per user from Pocket ID's userinfo endpoint with the request's token, or the `sub` when it has none. A mapping for the user and client wins, and then the machine is ignored.
+
+```yaml
+          config:
+            issuer: https://id.jonmast.com
+            audience: https://bifrost.homelab.jonmast.com
+            auto_create:
+              template: Pocket ID template
+              clients:
+                - client_id: 432b337d-2b69-44b0-9bf2-462f7d455771
+                  name: Pi
+                - client_id: a4af4108-1656-4643-8233-5d4097c2df62
+                  name: OpenCode
+```
+
+- A new key copies the template's providers, allowed and blocked models, provider keys, team and customer. It doesn't copy budgets, rate limits, MCP or agent grants: a copied budget would be one more budget per machine. Put limits on a team and assign the template to it, so every key shares them.
+- An existing key with the name is used as is, so you can create one in the dashboard first. A deactivated one gets 403 and isn't replaced. Deleting a key lets the machine's next request create it again.
+- A user with `max_machines` keys for a client gets 403 on a new machine until one is deleted. The machine name is the client's word, so this caps what a misbehaving client, or a container with a random hostname, can create.
+- A machine that isn't a DNS label (lowercase letters, digits and hyphens, at most 63) gets 400. A missing template, an unreachable userinfo endpoint or a failed create gets 503.
+- Creating keys uses the same setup token the lookups do.
+
+See [ADR 0008](../../docs/adr/0008-pocket-id-plugin-auto-creates-a-virtual-key-per-machine.md).
 
 ## Secrets
 

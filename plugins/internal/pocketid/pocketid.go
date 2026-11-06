@@ -25,9 +25,14 @@ const (
 	virtualKeyHeader    = "x-bf-vk"
 	authorizationHeader = "authorization"
 	apiKeyHeader        = "x-api-key"
+	machineHeader       = "x-bifrost-machine"
 	setupTokenHeader    = "X-Bifrost-Setup-Token"
 	virtualKeyPrefix    = "sk-bf-"
 )
+
+// defaultMaxMachines caps the Virtual Keys auto-creation makes for one user
+// and client when the config doesn't set max_machines.
+const defaultMaxMachines = 20
 
 // parserLeeway is both the parser's clock-skew allowance and the token cache's
 // expiry grace, so a cached token is never accepted longer than the parser
@@ -35,18 +40,28 @@ const (
 const parserLeeway = 30 * time.Second
 
 // Plugin holds the validated configuration, the resolution components and the
-// checked-token cache. Token checks and Virtual Key lookups are cached, so
-// repeat requests make no calls to Pocket ID or the management API; the
-// response and post hooks drop a cached Virtual Key value when Bifrost could
-// not use it or resolved it under another name.
+// checked-token cache. Token checks, usernames and Virtual Key lookups are
+// cached, so repeat requests make no calls to Pocket ID or the management API;
+// the response and post hooks drop a cached Virtual Key value when Bifrost
+// could not use it or resolved it under another name.
 type Plugin struct {
 	parser        *jwt.Parser
 	mappings      map[mappingKey]mapping
 	clients       map[string]struct{}
+	autoCreate    *autoCreate
 	signingKeys   *keySource
+	usernames     *usernameSource
 	virtualKeys   *virtualKeyResolver
 	checkedTokens tokenCache
 	logger        *slog.Logger
+}
+
+// autoCreate is the validated auto_create config: which clients get a Virtual
+// Key created on first use, under what name, and from which template.
+type autoCreate struct {
+	template    string
+	apps        map[string]string
+	maxMachines int
 }
 
 // New builds a Plugin from the config Bifrost passes to Init.
@@ -59,6 +74,7 @@ func New(config any, getenv func(string) string, logs io.Writer) (*Plugin, error
 	if err != nil {
 		return nil, fmt.Errorf("pocket-id config: %w", err)
 	}
+	logger := slog.New(slog.NewJSONHandler(logs, nil))
 	return &Plugin{
 		parser: jwt.NewParser(
 			jwt.WithValidMethods([]string{"RS256"}),
@@ -69,9 +85,11 @@ func New(config any, getenv func(string) string, logs io.Writer) (*Plugin, error
 		),
 		mappings:    settings.mappings,
 		clients:     settings.clients,
+		autoCreate:  settings.autoCreate,
 		signingKeys: &keySource{issuer: settings.issuer, client: &httpClient},
-		virtualKeys: &virtualKeyResolver{gatewayURL: settings.gatewayURL, setupToken: settings.setupToken, client: &httpClient},
-		logger:      slog.New(slog.NewJSONHandler(logs, nil)),
+		usernames:   &usernameSource{issuer: settings.issuer, client: &httpClient},
+		virtualKeys: &virtualKeyResolver{gatewayURL: settings.gatewayURL, setupToken: settings.setupToken, client: &httpClient, logger: logger},
+		logger:      logger,
 	}, nil
 }
 
@@ -136,20 +154,49 @@ func (p *Plugin) HTTPTransportPreAuthHook(ctx *schemas.BifrostContext, req *sche
 		return p.rejection(http.StatusUnauthorized, "client not allowed", claims, ""), nil
 	}
 
-	m, mapped := p.mappings[mappingKey{subject: claims.Subject, clientID: claims.ClientID}]
-	if !mapped {
+	// A mapping wins over auto-creation, so a mapped user keeps one key on
+	// every machine.
+	var name, prefix string
+	if m, mapped := p.mappings[mappingKey{subject: claims.Subject, clientID: claims.ClientID}]; mapped {
+		name = m.VirtualKey
+	} else if app, auto := p.autoCreate.app(claims.ClientID); auto {
+		machine, ok := machineName(req.Headers)
+		if !ok {
+			return p.rejection(http.StatusBadRequest, "invalid machine name", claims, ""), nil
+		}
+		username, err := p.usernames.lookup(requestCtx, claims.Subject, found.token)
+		if err != nil {
+			return p.rejection(http.StatusServiceUnavailable, err.Error(), claims, ""), nil
+		}
+		prefix = username + " " + app
+		name = prefix
+		if machine != "" {
+			name += " " + machine
+		}
+	} else {
 		return p.rejection(http.StatusForbidden, "no mapping", claims, ""), nil
 	}
 
-	value, err := p.virtualKeys.resolve(requestCtx, m.VirtualKey)
+	value, err := p.virtualKeys.resolve(requestCtx, name)
+	if prefix != "" && errors.Is(err, errVirtualKeyNotFound) {
+		value, err = p.virtualKeys.create(requestCtx, newKey{
+			name:        name,
+			prefix:      prefix,
+			template:    p.autoCreate.template,
+			maxKeys:     p.autoCreate.maxMachines,
+			description: fmt.Sprintf("Created by the pocket-id Plugin for Pocket ID user %s and client %s.", claims.Subject, claims.ClientID),
+		})
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, errVirtualKeyNotFound):
-			return p.rejection(http.StatusForbidden, "virtual key not found", claims, m.VirtualKey), nil
+			return p.rejection(http.StatusForbidden, "virtual key not found", claims, name), nil
 		case errors.Is(err, errVirtualKeyInactive):
-			return p.rejection(http.StatusForbidden, "virtual key inactive", claims, m.VirtualKey), nil
+			return p.rejection(http.StatusForbidden, "virtual key inactive", claims, name), nil
+		case errors.Is(err, errMachineLimit):
+			return p.rejection(http.StatusForbidden, "machine limit reached", claims, name), nil
 		default:
-			return p.rejection(http.StatusServiceUnavailable, err.Error(), claims, m.VirtualKey), nil
+			return p.rejection(http.StatusServiceUnavailable, err.Error(), claims, name), nil
 		}
 	}
 
@@ -237,6 +284,42 @@ func bearerToken(value string) (string, bool) {
 		return "", false
 	}
 	return strings.TrimSpace(value[len(prefix):]), true
+}
+
+// app returns the name auto-creation gives clientID's keys, if it covers that
+// client.
+func (a *autoCreate) app(clientID string) (string, bool) {
+	if a == nil {
+		return "", false
+	}
+	name, ok := a.apps[clientID]
+	return name, ok
+}
+
+// machineName reads the machine the Client Plugin named, lowercased. No header
+// or an empty one is no machine; a value that isn't a DNS label is invalid.
+func machineName(headers map[string]string) (string, bool) {
+	for key, value := range headers {
+		if !strings.EqualFold(key, machineHeader) {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(value))
+		return name, name == "" || isDNSLabel(name)
+	}
+	return "", true
+}
+
+func isDNSLabel(name string) bool {
+	if len(name) > 63 || name[0] == '-' || name[len(name)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // isJWT recognises the three-segment shape a JWT has. It stays allocation-free:
@@ -346,16 +429,22 @@ func rejectionType(status int) string {
 		return "authentication_error"
 	case http.StatusForbidden:
 		return "permission_error"
+	case http.StatusBadRequest:
+		return "invalid_request_error"
 	default:
 		return "api_error"
 	}
 }
 
 func rejectionMessage(status int, reason string) string {
-	switch status {
-	case http.StatusUnauthorized:
+	switch {
+	case status == http.StatusUnauthorized:
 		return "invalid Pocket ID token: " + reason
-	case http.StatusForbidden:
+	case status == http.StatusBadRequest:
+		return "the " + machineHeader + " header must be a DNS label: lowercase letters, digits and hyphens, at most 63"
+	case reason == "machine limit reached":
+		return "this Pocket ID user has reached the Gateway's limit of Virtual Keys for this client; delete one for a machine no longer used"
+	case status == http.StatusForbidden:
 		return "no active Virtual Key is mapped to this Pocket ID user and client"
 	default:
 		return "Pocket ID sign-in is temporarily unavailable"
@@ -363,10 +452,22 @@ func rejectionMessage(status int, reason string) string {
 }
 
 type pluginConfig struct {
-	Issuer     string    `json:"issuer"`
-	Audience   string    `json:"audience"`
-	GatewayURL string    `json:"gateway_url"`
-	Mappings   []mapping `json:"mappings"`
+	Issuer     string            `json:"issuer"`
+	Audience   string            `json:"audience"`
+	GatewayURL string            `json:"gateway_url"`
+	Mappings   []mapping         `json:"mappings"`
+	AutoCreate *autoCreateConfig `json:"auto_create"`
+}
+
+type autoCreateConfig struct {
+	Template    string          `json:"template"`
+	Clients     []autoCreateApp `json:"clients"`
+	MaxMachines *int            `json:"max_machines"`
+}
+
+type autoCreateApp struct {
+	ClientID string `json:"client_id"`
+	Name     string `json:"name"`
 }
 
 type mapping struct {
@@ -388,6 +489,7 @@ type settings struct {
 	setupToken string
 	mappings   map[mappingKey]mapping
 	clients    map[string]struct{}
+	autoCreate *autoCreate
 }
 
 func decodeConfig(config any) (pluginConfig, error) {
@@ -437,8 +539,8 @@ func (c pluginConfig) validate(getenv func(string) string) (settings, error) {
 		return settings{}, err
 	}
 
-	if len(c.Mappings) == 0 {
-		return settings{}, fmt.Errorf("at least one mapping is required")
+	if len(c.Mappings) == 0 && c.AutoCreate == nil {
+		return settings{}, fmt.Errorf("at least one mapping or auto_create is required")
 	}
 	mappings := make(map[mappingKey]mapping, len(c.Mappings))
 	clients := make(map[string]struct{}, len(c.Mappings))
@@ -460,6 +562,16 @@ func (c pluginConfig) validate(getenv func(string) string) (settings, error) {
 		clients[m.ClientID] = struct{}{}
 	}
 
+	auto, err := c.AutoCreate.validate()
+	if err != nil {
+		return settings{}, err
+	}
+	if auto != nil {
+		for clientID := range auto.apps {
+			clients[clientID] = struct{}{}
+		}
+	}
+
 	setupToken := strings.TrimSpace(getenv("BIFROST_SETUP_TOKEN"))
 	if setupToken == "" {
 		return settings{}, fmt.Errorf("BIFROST_SETUP_TOKEN is required")
@@ -472,7 +584,42 @@ func (c pluginConfig) validate(getenv func(string) string) (settings, error) {
 		setupToken: setupToken,
 		mappings:   mappings,
 		clients:    clients,
+		autoCreate: auto,
 	}, nil
+}
+
+func (c *autoCreateConfig) validate() (*autoCreate, error) {
+	if c == nil {
+		return nil, nil
+	}
+	if strings.TrimSpace(c.Template) == "" {
+		return nil, fmt.Errorf("auto_create.template is required")
+	}
+	if len(c.Clients) == 0 {
+		return nil, fmt.Errorf("auto_create needs at least one client")
+	}
+	apps := make(map[string]string, len(c.Clients))
+	for i, app := range c.Clients {
+		position := i + 1
+		switch {
+		case strings.TrimSpace(app.ClientID) == "":
+			return nil, fmt.Errorf("auto_create client %d is missing client_id", position)
+		case strings.TrimSpace(app.Name) == "":
+			return nil, fmt.Errorf("auto_create client %d is missing name", position)
+		}
+		if _, exists := apps[app.ClientID]; exists {
+			return nil, fmt.Errorf("auto_create client %d duplicates client_id %q", position, app.ClientID)
+		}
+		apps[app.ClientID] = app.Name
+	}
+	maxMachines := defaultMaxMachines
+	if c.MaxMachines != nil {
+		if *c.MaxMachines < 1 {
+			return nil, fmt.Errorf("auto_create.max_machines must be at least 1")
+		}
+		maxMachines = *c.MaxMachines
+	}
+	return &autoCreate{template: c.Template, apps: apps, maxMachines: maxMachines}, nil
 }
 
 func validateEndpoint(field, value string) error {

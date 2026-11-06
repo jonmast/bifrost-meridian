@@ -67,12 +67,13 @@ func jwk(kid string, key *rsa.PublicKey) map[string]any {
 	}
 }
 
-// fakeIssuer serves an OIDC discovery document and a JWKS.
+// fakeIssuer serves an OIDC discovery document, a JWKS and userinfo.
 type fakeIssuer struct {
 	server *httptest.Server
 
-	requests     atomic.Int32
-	jwksRequests atomic.Int32
+	requests         atomic.Int32
+	jwksRequests     atomic.Int32
+	userinfoRequests atomic.Int32
 
 	mu              sync.Mutex
 	keys            map[string]*rsa.PublicKey
@@ -81,6 +82,10 @@ type fakeIssuer struct {
 	discoveryStatus int
 	jwksStatus      int
 	jwksGate        chan struct{}
+	// usernames maps a subject to the preferred_username userinfo reports.
+	usernames      map[string]string
+	userinfoStatus int
+	userinfoTokens []string
 
 	closeOnce sync.Once
 }
@@ -104,7 +109,32 @@ func newFakeIssuer(t *testing.T, signingKeys map[string]*rsa.PublicKey) *fakeIss
 		if jwksURI == "" {
 			jwksURI = f.server.URL + "/jwks"
 		}
-		writeJSON(w, map[string]any{"issuer": issuer, "jwks_uri": jwksURI})
+		writeJSON(w, map[string]any{"issuer": issuer, "jwks_uri": jwksURI, "userinfo_endpoint": f.server.URL + "/userinfo"})
+	})
+	// The fake trusts the bearer token's subject unverified: the Plugin only
+	// calls userinfo with a token it has already checked.
+	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, r *http.Request) {
+		f.userinfoRequests.Add(1)
+		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		var claims jwt.RegisteredClaims
+		if _, _, err := jwt.NewParser().ParseUnverified(token, &claims); err != nil {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		f.mu.Lock()
+		f.userinfoTokens = append(f.userinfoTokens, token)
+		status := f.userinfoStatus
+		username, ok := f.usernames[claims.Subject]
+		f.mu.Unlock()
+		if status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+		info := map[string]any{"sub": claims.Subject}
+		if ok {
+			info["preferred_username"] = username
+		}
+		writeJSON(w, info)
 	})
 	mux.HandleFunc("/jwks", func(w http.ResponseWriter, _ *http.Request) {
 		f.requests.Add(1)
@@ -173,11 +203,13 @@ func (f *fakeIssuer) stallJWKS(t *testing.T) (release func()) {
 	return release
 }
 
-// managedKey is one Virtual Key the fake management API knows about.
+// managedKey is one Virtual Key the fake management API knows about. fields
+// are listed alongside the name and value, as a template's settings are.
 type managedKey struct {
 	name     string
 	value    string
 	inactive bool
+	fields   map[string]any
 }
 
 // gatewayRequest records what the Plugin asked the management API.
@@ -188,17 +220,26 @@ type gatewayRequest struct {
 	token  string
 }
 
-// fakeGateway serves the governance Virtual Key list endpoint.
+// createRequest records a Virtual Key the Plugin asked the management API to create.
+type createRequest struct {
+	token string
+	body  map[string]any
+}
+
+// fakeGateway serves the governance Virtual Key list and create endpoints.
 type fakeGateway struct {
 	server *httptest.Server
 
 	token string
 
-	mu       sync.Mutex
-	keys     []managedKey
-	status   int
-	requests []gatewayRequest
-	gate     chan struct{}
+	mu           sync.Mutex
+	keys         []managedKey
+	status       int
+	createStatus int
+	raced        *managedKey
+	requests     []gatewayRequest
+	creates      []createRequest
+	gate         chan struct{}
 
 	closeOnce sync.Once
 }
@@ -291,6 +332,10 @@ func (f *fakeGateway) handle(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if r.Method == http.MethodPost {
+		f.handleCreate(w, r)
+		return
+	}
 
 	f.mu.Lock()
 	f.requests = append(f.requests, gatewayRequest{
@@ -322,24 +367,14 @@ func (f *fakeGateway) handle(w http.ResponseWriter, r *http.Request) {
 	search := strings.ToLower(r.URL.Query().Get("search"))
 	limit := queryInt(r.URL.Query(), "limit", 100)
 	offset := queryInt(r.URL.Query(), "offset", 0)
-	type entry struct {
-		Name     string `json:"name"`
-		Value    string `json:"value"`
-		IsActive *bool  `json:"is_active,omitempty"`
-	}
-	matches := make([]entry, 0, len(keys))
+	matches := make([]map[string]any, 0, len(keys))
 	for _, key := range keys {
 		if search != "" && !strings.Contains(strings.ToLower(key.name), search) {
 			continue
 		}
-		e := entry{Name: key.name, Value: key.value}
-		if key.inactive {
-			inactive := false
-			e.IsActive = &inactive
-		}
-		matches = append(matches, e)
+		matches = append(matches, key.entry())
 	}
-	page := []entry{}
+	page := []map[string]any{}
 	if offset < len(matches) {
 		page = matches[offset:min(offset+limit, len(matches))]
 	}
@@ -352,10 +387,70 @@ func (f *fakeGateway) handle(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (k managedKey) entry() map[string]any {
+	e := maps.Clone(k.fields)
+	if e == nil {
+		e = map[string]any{}
+	}
+	e["name"], e["value"] = k.name, k.value
+	if k.inactive {
+		e["is_active"] = false
+	}
+	return e
+}
+
+// handleCreate stores the key as Bifrost would and answers with it, value
+// included. A name already taken gets 409.
+func (f *fakeGateway) handleCreate(w http.ResponseWriter, r *http.Request) {
+	var body map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.creates = append(f.creates, createRequest{token: r.Header.Get("X-Bifrost-Setup-Token"), body: body})
+	if r.Header.Get("X-Bifrost-Setup-Token") != f.token {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if f.createStatus != 0 {
+		// A key created elsewhere in the meantime is what makes Bifrost answer 409.
+		if f.createStatus == http.StatusConflict && f.raced != nil {
+			f.keys = append(f.keys, *f.raced)
+		}
+		w.WriteHeader(f.createStatus)
+		return
+	}
+	name, _ := body["name"].(string)
+	for _, key := range f.keys {
+		if key.name == name {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+	}
+	key := managedKey{name: name, value: fmt.Sprintf("sk-bf-created-%d", len(f.creates))}
+	f.keys = append(f.keys, key)
+	writeJSON(w, map[string]any{"message": "Virtual key created successfully", "virtual_key": key.entry()})
+}
+
+func (f *fakeGateway) setCreateStatus(status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.createStatus = status
+}
+
 func (f *fakeGateway) requestsSeen() []gatewayRequest {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]gatewayRequest(nil), f.requests...)
+}
+
+func (f *fakeGateway) createsSeen() []createRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]createRequest(nil), f.creates...)
 }
 
 // configMapping mirrors one entry of the Plugin's mappings config.
@@ -396,6 +491,8 @@ type harnessConfig struct {
 	setupToken     string
 	mappings       []configMapping
 	virtualKeys    []managedKey
+	autoCreate     map[string]any
+	usernames      map[string]string
 }
 
 // harness wires the Plugin to fake Pocket ID and management API servers.
@@ -423,6 +520,7 @@ func newHarness(t *testing.T, opts ...func(*harnessConfig)) *harness {
 		"key-1": &testRSA.primary.PublicKey,
 		"key-2": &testRSA.other.PublicKey,
 	})
+	issuer.usernames = cfg.usernames
 	gateway := newFakeGateway(t, cfg.setupToken, cfg.virtualKeys...)
 	if cfg.omitGatewayURL && cfg.appPort == "" {
 		parsed, err := url.Parse(gateway.URL())
@@ -439,6 +537,9 @@ func newHarness(t *testing.T, opts ...func(*harnessConfig)) *harness {
 	}
 	if !cfg.omitGatewayURL {
 		raw["gateway_url"] = gateway.URL()
+	}
+	if cfg.autoCreate != nil {
+		raw["auto_create"] = cfg.autoCreate
 	}
 	getenv := func(name string) string {
 		switch name {
@@ -700,6 +801,32 @@ func TestNewRejectsBadConfig(t *testing.T) {
 			return c
 		}, env: envWith(testSetupToken)},
 		{name: "setup token unset", config: func() any { return baseConfig() }, env: envWith("")},
+		{name: "auto_create missing template", config: func() any {
+			return withAutoCreate(func(a map[string]any) { delete(a, "template") })
+		}, env: envWith(testSetupToken)},
+		{name: "auto_create without clients", config: func() any {
+			return withAutoCreate(func(a map[string]any) { a["clients"] = []any{} })
+		}, env: envWith(testSetupToken)},
+		{name: "auto_create client missing client_id", config: func() any {
+			return withAutoCreate(func(a map[string]any) { a["clients"] = []any{map[string]any{"name": "Pi"}} })
+		}, env: envWith(testSetupToken)},
+		{name: "auto_create client missing name", config: func() any {
+			return withAutoCreate(func(a map[string]any) { a["clients"] = []any{map[string]any{"client_id": "client-p"}} })
+		}, env: envWith(testSetupToken)},
+		{name: "auto_create duplicate client", config: func() any {
+			return withAutoCreate(func(a map[string]any) {
+				a["clients"] = []any{
+					map[string]any{"client_id": "client-p", "name": "Pi"},
+					map[string]any{"client_id": "client-p", "name": "Pi again"},
+				}
+			})
+		}, env: envWith(testSetupToken)},
+		{name: "auto_create max_machines zero", config: func() any {
+			return withAutoCreate(func(a map[string]any) { a["max_machines"] = 0 })
+		}, env: envWith(testSetupToken)},
+		{name: "auto_create unknown field", config: func() any {
+			return withAutoCreate(func(a map[string]any) { a["templte"] = "typo" })
+		}, env: envWith(testSetupToken)},
 	}
 
 	for _, test := range tests {
@@ -715,6 +842,26 @@ func TestNewRejectsBadConfig(t *testing.T) {
 				t.Fatalf("error leaks the setup token: %q", err)
 			}
 		})
+	}
+}
+
+// withAutoCreate is baseConfig with a valid auto_create and no mappings, with
+// tweak applied to auto_create.
+func withAutoCreate(tweak func(map[string]any)) map[string]any {
+	c := baseConfig()
+	delete(c, "mappings")
+	auto := map[string]any{
+		"template": "template",
+		"clients":  []any{map[string]any{"client_id": "client-p", "name": "Pi"}},
+	}
+	tweak(auto)
+	c["auto_create"] = auto
+	return c
+}
+
+func TestNewAcceptsAutoCreateWithoutMappings(t *testing.T) {
+	if _, err := pocketid.New(withAutoCreate(func(map[string]any) {}), envWith(testSetupToken), io.Discard); err != nil {
+		t.Fatalf("New: %v", err)
 	}
 }
 

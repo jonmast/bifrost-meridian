@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +19,8 @@ var (
 	errVirtualKeysUnavailable = errors.New("virtual key lookup unavailable")
 	errVirtualKeyNotFound     = errors.New("virtual key not found")
 	errVirtualKeyInactive     = errors.New("virtual key inactive")
+	// errMachineLimit marks a user and client with max_machines keys already.
+	errMachineLimit = errors.New("machine limit reached")
 )
 
 const (
@@ -38,6 +42,7 @@ type virtualKeyResolver struct {
 	gatewayURL string
 	setupToken string
 	client     *http.Client
+	logger     *slog.Logger
 
 	mu     sync.RWMutex
 	values map[string]string
@@ -58,10 +63,27 @@ type virtualKeyList struct {
 	TotalCount  int          `json:"total_count"`
 }
 
+// virtualKey is what the Plugin reads of a key the management API lists: its
+// value for the swap, the rest to copy when it is a template.
 type virtualKey struct {
-	Name     string `json:"name"`
-	Value    string `json:"value"`
-	IsActive *bool  `json:"is_active"`
+	Name              string           `json:"name"`
+	Value             string           `json:"value"`
+	IsActive          *bool            `json:"is_active"`
+	AllowAllProviders bool             `json:"allow_all_providers"`
+	ProviderConfigs   []providerConfig `json:"provider_configs"`
+	TeamID            *string          `json:"team_id"`
+	CustomerID        *string          `json:"customer_id"`
+}
+
+type providerConfig struct {
+	Provider          string   `json:"provider"`
+	Weight            *float64 `json:"weight"`
+	AllowedModels     []string `json:"allowed_models"`
+	BlacklistedModels []string `json:"blacklisted_models"`
+	AllowAllKeys      bool     `json:"allow_all_keys"`
+	Keys              []struct {
+		KeyID string `json:"key_id"`
+	} `json:"keys"`
 }
 
 func (r *virtualKeyResolver) resolve(ctx context.Context, name string) (string, error) {
@@ -192,27 +214,55 @@ func (r *virtualKeyResolver) cached(name string) (string, bool) {
 	return value, ok
 }
 
-// lookup pages through the management API's search results until it finds the
+// lookup finds an active key's value by its exact name.
+func (r *virtualKeyResolver) lookup(ctx context.Context, name string) (string, error) {
+	key, err := r.find(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	if key.IsActive != nil && !*key.IsActive {
+		return "", fmt.Errorf("%w: %q", errVirtualKeyInactive, name)
+	}
+	return key.Value, nil
+}
+
+// find pages through the management API's search results until it finds the
 // exact name. The search is a substring match, so a name that is a substring of
 // many others sorts past the first page.
-func (r *virtualKeyResolver) lookup(ctx context.Context, name string) (string, error) {
+func (r *virtualKeyResolver) find(ctx context.Context, name string) (virtualKey, error) {
+	var found *virtualKey
+	err := r.scan(ctx, name, func(key virtualKey) bool {
+		if key.Name != name {
+			return true
+		}
+		found = &key
+		return false
+	})
+	if err != nil {
+		return virtualKey{}, err
+	}
+	if found == nil {
+		return virtualKey{}, fmt.Errorf("%w: %q", errVirtualKeyNotFound, name)
+	}
+	return *found, nil
+}
+
+// scan calls visit with every key the management API's search for search
+// lists, until visit returns false.
+func (r *virtualKeyResolver) scan(ctx context.Context, search string, visit func(virtualKey) bool) error {
 	offset := 0
 	for page := 0; page < maxVirtualKeyPages; page++ {
 		endpoint := fmt.Sprintf("%s/api/governance/virtual-keys?search=%s&limit=%d&offset=%d",
-			r.gatewayURL, url.QueryEscape(name), virtualKeyPageSize, offset)
+			r.gatewayURL, url.QueryEscape(search), virtualKeyPageSize, offset)
 		var list virtualKeyList
 		if err := getJSON(ctx, r.client, endpoint, http.Header{setupTokenHeader: {r.setupToken}}, &list); err != nil {
-			return "", fmt.Errorf("%w: %w", errVirtualKeysUnavailable, err)
+			return fmt.Errorf("%w: %w", errVirtualKeysUnavailable, err)
 		}
 
 		for _, key := range list.VirtualKeys {
-			if key.Name != name {
-				continue
+			if !visit(key) {
+				return nil
 			}
-			if key.IsActive != nil && !*key.IsActive {
-				return "", fmt.Errorf("%w: %q", errVirtualKeyInactive, name)
-			}
-			return key.Value, nil
 		}
 
 		if len(list.VirtualKeys) == 0 {
@@ -223,5 +273,132 @@ func (r *virtualKeyResolver) lookup(ctx context.Context, name string) (string, e
 			break
 		}
 	}
-	return "", fmt.Errorf("%w: %q", errVirtualKeyNotFound, name)
+	return nil
+}
+
+// newKey is a Virtual Key auto-creation makes: name is prefix, the user and
+// client, plus the machine when the client named one.
+type newKey struct {
+	name        string
+	prefix      string
+	template    string
+	maxKeys     int
+	description string
+}
+
+// create makes the key from its template once for every request waiting on
+// that name, and caches its value.
+func (r *virtualKeyResolver) create(ctx context.Context, key newKey) (string, error) {
+	waiter := r.fetch.DoChan("create\n"+key.name, func() (any, error) {
+		return r.createUncached(context.WithoutCancel(ctx), key)
+	})
+	select {
+	case <-ctx.Done():
+		return "", fmt.Errorf("%w: %w", errVirtualKeysUnavailable, ctx.Err())
+	case result := <-waiter:
+		if result.Err != nil {
+			return "", result.Err
+		}
+		return result.Val.(string), nil
+	}
+}
+
+func (r *virtualKeyResolver) createUncached(ctx context.Context, key newKey) (string, error) {
+	// A request that missed just before another one created the key finds it
+	// here, and so does one racing the dashboard.
+	value, err := r.resolveUncached(ctx, key.name)
+	if !errors.Is(err, errVirtualKeyNotFound) {
+		return value, err
+	}
+
+	// Deactivated keys still count, so deactivating doesn't free a slot.
+	count := 0
+	err = r.scan(ctx, key.prefix, func(existing virtualKey) bool {
+		if existing.Name == key.prefix || strings.HasPrefix(existing.Name, key.prefix+" ") {
+			count++
+		}
+		return true
+	})
+	if err != nil {
+		return "", err
+	}
+	if count >= key.maxKeys {
+		return "", fmt.Errorf("%w: %d keys start %q", errMachineLimit, count, key.prefix)
+	}
+
+	template, err := r.find(ctx, key.template)
+	if errors.Is(err, errVirtualKeyNotFound) {
+		return "", fmt.Errorf("%w: template virtual key %q not found", errVirtualKeysUnavailable, key.template)
+	}
+	if err != nil {
+		return "", err
+	}
+
+	var created struct {
+		VirtualKey virtualKey `json:"virtual_key"`
+	}
+	status, err := postJSON(ctx, r.client, r.gatewayURL+"/api/governance/virtual-keys",
+		http.Header{setupTokenHeader: {r.setupToken}}, createRequest(key, template), &created)
+	switch {
+	case status == http.StatusConflict:
+		// Created elsewhere since the lookup above.
+		return r.resolveUncached(ctx, key.name)
+	case err != nil:
+		return "", fmt.Errorf("%w: create %q: %w", errVirtualKeysUnavailable, key.name, err)
+	case created.VirtualKey.Value == "":
+		return r.resolveUncached(ctx, key.name)
+	}
+	r.logger.Info("pocket-id: virtual key created", "virtual_key", key.name, "template", key.template)
+	r.store(key.name, created.VirtualKey.Value)
+	return created.VirtualKey.Value, nil
+}
+
+// createVirtualKeyRequest is the subset of Bifrost's create request a template
+// is copied into: provider and model access, keys and owner. Budgets, rate
+// limits, MCP and agent grants aren't copied, since copies of a budget would
+// each spend separately; a team's budget covers every key in it.
+type createVirtualKeyRequest struct {
+	Name              string                 `json:"name"`
+	Description       string                 `json:"description,omitempty"`
+	ProviderConfigs   []createProviderConfig `json:"provider_configs,omitempty"`
+	AllowAllProviders bool                   `json:"allow_all_providers,omitempty"`
+	TeamID            *string                `json:"team_id,omitempty"`
+	CustomerID        *string                `json:"customer_id,omitempty"`
+	IsActive          bool                   `json:"is_active"`
+}
+
+type createProviderConfig struct {
+	Provider          string   `json:"provider"`
+	Weight            *float64 `json:"weight,omitempty"`
+	AllowedModels     []string `json:"allowed_models,omitempty"`
+	BlacklistedModels []string `json:"blacklisted_models,omitempty"`
+	KeyIDs            []string `json:"key_ids,omitempty"`
+}
+
+func createRequest(key newKey, template virtualKey) createVirtualKeyRequest {
+	req := createVirtualKeyRequest{
+		Name:              key.name,
+		Description:       key.description,
+		AllowAllProviders: template.AllowAllProviders,
+		TeamID:            template.TeamID,
+		CustomerID:        template.CustomerID,
+		IsActive:          true,
+	}
+	for _, pc := range template.ProviderConfigs {
+		config := createProviderConfig{
+			Provider:          pc.Provider,
+			Weight:            pc.Weight,
+			AllowedModels:     pc.AllowedModels,
+			BlacklistedModels: pc.BlacklistedModels,
+		}
+		if pc.AllowAllKeys {
+			config.KeyIDs = []string{"*"}
+		} else {
+			for _, k := range pc.Keys {
+				config.KeyIDs = append(config.KeyIDs, k.KeyID)
+			}
+		}
+		req.ProviderConfigs = append(req.ProviderConfigs, config)
+	}
+	return req
 }

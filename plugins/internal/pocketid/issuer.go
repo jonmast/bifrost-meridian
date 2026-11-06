@@ -1,6 +1,7 @@
 package pocketid
 
 import (
+	"bytes"
 	"context"
 	"crypto/rsa"
 	"encoding/base64"
@@ -25,6 +26,9 @@ var errIssuerUnavailable = errors.New("issuer unavailable")
 
 // errUnknownSigningKey marks a kid the issuer does not publish.
 var errUnknownSigningKey = errors.New("unknown signing key")
+
+// errUnexpectedStatus marks a response postJSON could not decode for its status.
+var errUnexpectedStatus = errors.New("unexpected status")
 
 const (
 	maxResponseBytes = 1 << 20
@@ -209,8 +213,23 @@ func unknownSigningKey(kid string) error {
 }
 
 type discoveryDocument struct {
-	Issuer  string `json:"issuer"`
-	JWKSURI string `json:"jwks_uri"`
+	Issuer           string `json:"issuer"`
+	JWKSURI          string `json:"jwks_uri"`
+	UserinfoEndpoint string `json:"userinfo_endpoint"`
+}
+
+// discover fetches the issuer's discovery document and checks it names the
+// configured issuer.
+func discover(ctx context.Context, client *http.Client, issuer string) (discoveryDocument, error) {
+	discoveryURL := strings.TrimRight(issuer, "/") + "/.well-known/openid-configuration"
+	var discovery discoveryDocument
+	if err := getJSON(ctx, client, discoveryURL, nil, &discovery); err != nil {
+		return discoveryDocument{}, fmt.Errorf("%w: %w", errIssuerUnavailable, err)
+	}
+	if discovery.Issuer != issuer {
+		return discoveryDocument{}, fmt.Errorf("%w: discovery document issuer %q does not match the configured issuer %q", errIssuerUnavailable, discovery.Issuer, issuer)
+	}
+	return discovery, nil
 }
 
 type jwksDocument struct {
@@ -226,13 +245,9 @@ type jsonWebKey struct {
 }
 
 func (s *keySource) fetchSigningKeys(ctx context.Context) (map[string]*rsa.PublicKey, error) {
-	discoveryURL := strings.TrimRight(s.issuer, "/") + "/.well-known/openid-configuration"
-	var discovery discoveryDocument
-	if err := getJSON(ctx, s.client, discoveryURL, nil, &discovery); err != nil {
-		return nil, fmt.Errorf("%w: %w", errIssuerUnavailable, err)
-	}
-	if discovery.Issuer != s.issuer {
-		return nil, fmt.Errorf("%w: discovery document issuer %q does not match the configured issuer %q", errIssuerUnavailable, discovery.Issuer, s.issuer)
+	discovery, err := discover(ctx, s.client, s.issuer)
+	if err != nil {
+		return nil, err
 	}
 	if discovery.JWKSURI == "" {
 		return nil, fmt.Errorf("%w: discovery document has no jwks_uri", errIssuerUnavailable)
@@ -306,4 +321,33 @@ func getJSON(ctx context.Context, client *http.Client, url string, header http.H
 		return fmt.Errorf("decode %s: %w", url, err)
 	}
 	return nil
+}
+
+// postJSON sends body and decodes a 200 response into target. Any other status
+// is returned with errUnexpectedStatus, so the caller can act on a 409.
+func postJSON(ctx context.Context, client *http.Client, url string, header http.Header, body, target any) (int, error) {
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		return 0, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(encoded))
+	if err != nil {
+		return 0, err
+	}
+	if header != nil {
+		req.Header = header.Clone()
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return resp.StatusCode, fmt.Errorf("%w: %s returned %s", errUnexpectedStatus, url, resp.Status)
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(target); err != nil {
+		return resp.StatusCode, fmt.Errorf("decode %s: %w", url, err)
+	}
+	return resp.StatusCode, nil
 }
