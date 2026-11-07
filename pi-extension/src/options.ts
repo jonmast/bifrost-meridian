@@ -11,6 +11,13 @@ const DEFAULT_DISCOVERY_TIMEOUT_MS = 10_000
 const DEFAULT_REFRESH_MS = 300_000
 /** How long a start with no cached catalog waits for the first discovery. */
 const DEFAULT_COLD_WAIT_MS = 3_000
+/**
+ * The longest a session with a cached catalog waits before revalidating it.
+ * When many Pi processes start at once (a multiplexer resuming every
+ * session), the first to discover usually lands before the rest check, so
+ * they adopt its catalog.
+ */
+const DEFAULT_STARTUP_JITTER_MS = 10_000
 const DEFAULT_QUOTA_POLL_MS = 60_000
 const DEFAULT_QUOTA_TIMEOUT_MS = 10_000
 
@@ -21,9 +28,13 @@ export type ExtensionOptions = {
   /** models.dev-compatible metadata URL, or `false` to skip enrichment. */
   modelMetadataURL: string | false
   discoveryTimeoutMs: number
-  /** Background revalidation interval; `0` disables polling. */
+  /**
+   * Background revalidation interval; `0` disables polling. Each Pi process
+   * polls, but skips a discovery another made recently with the same credential.
+   */
   refreshMs: number
   coldWaitMs: number
+  startupJitterMs: number
   /** How often verdicts are checked for the change notification; `0` disables it. */
   quotaPollMs: number
   quotaTimeoutMs: number
@@ -49,6 +60,7 @@ export function readOptions(input?: Record<string, unknown>): ExtensionOptions {
     discoveryTimeoutMs: num(input?.discoveryTimeoutMs, DEFAULT_DISCOVERY_TIMEOUT_MS) || DEFAULT_DISCOVERY_TIMEOUT_MS,
     refreshMs: num(input?.refreshMs, DEFAULT_REFRESH_MS),
     coldWaitMs: num(input?.coldWaitMs, DEFAULT_COLD_WAIT_MS),
+    startupJitterMs: num(input?.startupJitterMs, DEFAULT_STARTUP_JITTER_MS),
     quotaPollMs: num(input?.quotaPollMs, DEFAULT_QUOTA_POLL_MS),
     quotaTimeoutMs: num(input?.quotaTimeoutMs, DEFAULT_QUOTA_TIMEOUT_MS) || DEFAULT_QUOTA_TIMEOUT_MS,
     pocketIDIssuer: stringOption(input?.pocketIDIssuer) ?? DEFAULT_POCKET_ID_ISSUER,

@@ -601,6 +601,50 @@ describe("Pi extension", () => {
     expect(pi.model("opencode-go/kimi-k2")).toBeUndefined()
   })
 
+  test("a Pi process that finds another's recent catalog adopts it instead of discovering", async () => {
+    const { gateway, agentDir, options } = setup()
+    const polling = { ...options, refreshMs: 300_000, startupJitterMs: 0 }
+    await load({ agentDir, options: polling })
+    expect(gateway.requests("/v1/models")).toHaveLength(1)
+
+    const pi = await load({ agentDir, options: polling })
+    await pi.startSession("ses_1")
+    await Bun.sleep(50)
+    expect(gateway.requests("/v1/models")).toHaveLength(1)
+    expect(pi.model("opencode-go/glm-5.3")).toMatchObject({ name: "GLM-5.3" })
+
+    // One with another credential may see other models, so it discovers.
+    const other = await load({ agentDir, options: polling, storedKey: "sk-bf-other" })
+    await other.startSession("ses_2", "sk-bf-other")
+    await eventually(() => expect(gateway.requests("/v1/models")).toHaveLength(2))
+  })
+
+  test("a wave of Pi processes resuming together with a stale cache discovers once", async () => {
+    const { gateway, agentDir, options } = setup()
+    await load({ agentDir, options })
+    const path = join(agentDir, CATALOG_FILE)
+    writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), checkedAt: Date.now() - 600_000 }))
+    gateway.state.models = ["anthropic/claude-sonnet-4-6", "opencode-go/glm-5.3", "opencode-go/new-model"]
+    const before = gateway.requests("/v1/models").length
+
+    const polling = { ...options, refreshMs: 300_000, startupJitterMs: 2_000 }
+    const wave = []
+    for (let i = 0; i < 10; i++) wave.push(await load({ agentDir, options: polling }))
+    // Each process waits a different slice of the jitter window.
+    const random = spyOn(Math, "random")
+    try {
+      for (const [i, pi] of wave.entries()) {
+        random.mockReturnValueOnce(i / 20)
+        await pi.startSession(`ses_${i}`)
+      }
+    } finally {
+      random.mockRestore()
+    }
+
+    for (const pi of wave) await eventually(() => expect(pi.model("opencode-go/new-model")).toBeDefined())
+    expect(gateway.requests("/v1/models").length - before).toBe(1)
+  })
+
   test("ignores a cached catalog from a different Gateway URL", async () => {
     const { gateway, agentDir, options } = setup()
     await load({ agentDir, options })

@@ -4,6 +4,7 @@
  * Client Plugin maps the models onto its own providers.
  */
 
+import { createHash } from "node:crypto"
 import { claudeReasoningVariants, goReasoningVariants } from "./variants.js"
 
 /** Bifrost provider name that Meridian occupies, reached over Anthropic passthrough. */
@@ -230,6 +231,39 @@ export function parseCachedModels(input: unknown): DiscoveredModel[] {
         isPositiveInteger(model.limit.output),
     )
     .map((model) => ({ ...model, variants: Array.isArray(model.variants) ? model.variants : [] }))
+}
+
+/**
+ * When a cached catalog was discovered and with which credential. Every copy
+ * of a Client Plugin on a machine shares one cache, so a recent stamp lets a
+ * copy skip its own discovery.
+ */
+export type CatalogStamp = { checkedAt: number; credential: string }
+
+/** Below the poll jitter's low end, so a copy's own last discovery is always stale at its next poll. */
+const FRESH_FRACTION = 0.8
+
+/**
+ * Identifies the credential a catalog was discovered with without storing it:
+ * a Virtual Key can scope which models the Gateway lists.
+ */
+export function credentialFingerprint(credential: string | undefined) {
+  return credential ? createHash("sha256").update(credential).digest("hex").slice(0, 16) : "none"
+}
+
+export function parseCatalogStamp(input: unknown): CatalogStamp | undefined {
+  if (!isRecord(input) || typeof input.checkedAt !== "number" || typeof input.credential !== "string") return
+  return { checkedAt: input.checkedAt, credential: input.credential }
+}
+
+/** Whether another copy's discovery is recent enough to stand in for one now; `refreshMs` 0 never is. */
+export function isFreshCatalog(stamp: CatalogStamp | undefined, credential: string, refreshMs: number, now = Date.now()) {
+  return stamp !== undefined && stamp.credential === credential && now - stamp.checkedAt < refreshMs * FRESH_FRACTION
+}
+
+/** `ms` ±10%, so copies started together drift apart instead of polling in step. */
+export function jitteredInterval(ms: number) {
+  return ms * (0.9 + Math.random() * 0.2)
 }
 
 function index(providers: ModelGroup[], keep: (model: DiscoveredModel) => boolean) {

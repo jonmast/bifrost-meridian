@@ -1,7 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test"
 import {
+  credentialFingerprint,
   discoverModels,
+  isFreshCatalog,
+  jitteredInterval,
   parseCachedModels,
+  parseCatalogStamp,
   preserveMetadata,
   preserveVariants,
   type ModelGroup,
@@ -188,3 +192,39 @@ test.each(["go", "claude"])(
     expect(variantsOf(merged, providerID)).toEqual(variantsOf(good, providerID))
   },
 )
+
+describe("Shared catalog freshness", () => {
+  const KEY = "sk-bf-secret"
+
+  test("a credential is fingerprinted, never stored as itself", () => {
+    expect(credentialFingerprint(KEY)).toBe(credentialFingerprint(KEY))
+    expect(credentialFingerprint(KEY)).not.toContain(KEY)
+    expect(credentialFingerprint(KEY)).not.toBe(credentialFingerprint("sk-bf-other"))
+    expect(credentialFingerprint(undefined)).toBe("none")
+  })
+
+  test("another copy's catalog stands in only while recent and for the same credential", () => {
+    const now = 1_000_000
+    const stamp = { checkedAt: now - 1_000, credential: credentialFingerprint(KEY) }
+    expect(isFreshCatalog(stamp, credentialFingerprint(KEY), 300_000, now)).toBe(true)
+    expect(isFreshCatalog(stamp, credentialFingerprint("sk-bf-other"), 300_000, now)).toBe(false)
+    expect(isFreshCatalog({ ...stamp, checkedAt: now - 300_000 }, stamp.credential, 300_000, now)).toBe(false)
+    expect(isFreshCatalog(undefined, stamp.credential, 300_000, now)).toBe(false)
+    // With polling off, every start discovers.
+    expect(isFreshCatalog(stamp, stamp.credential, 0, now)).toBe(false)
+  })
+
+  test("a copy's own discovery is stale by its next poll", () => {
+    for (let i = 0; i < 100; i++) {
+      const interval = jitteredInterval(300_000)
+      expect(interval).toBeGreaterThanOrEqual(270_000)
+      expect(interval).toBeLessThanOrEqual(330_000)
+      expect(isFreshCatalog({ checkedAt: 0, credential: "c" }, "c", 300_000, interval)).toBe(false)
+    }
+  })
+
+  test("a cache written before stamps existed has none", () => {
+    expect(parseCatalogStamp({ providers: [] })).toBeUndefined()
+    expect(parseCatalogStamp({ providers: [], checkedAt: 5, credential: "c" })).toEqual({ checkedAt: 5, credential: "c" })
+  })
+})

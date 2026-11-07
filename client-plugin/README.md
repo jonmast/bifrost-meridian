@@ -103,8 +103,9 @@ and paste the key. OpenCode stores it in its own credential store. The providers
 | `quotaPollMs` | `60000` | How often the TUI checks verdicts for the change toast; `0` turns it off |
 | `quotaTimeoutMs` | `10000` | Timeout for each Quota Service request (`0` means the default) |
 | `modelMetadataURL` | `https://models.dev/api.json` | models.dev-compatible metadata; `false` skips it |
-| `refreshMs` | `300000` | Background revalidation interval; `0` turns polling off |
+| `refreshMs` | `300000` | Background revalidation interval, ±10%; `0` turns polling off. OpenCode loads one copy of the plugin per Location; a copy skips a discovery another made within 80% of it with the same credential |
 | `coldWaitMs` | `3000` | How long a start with no cache waits for the first discovery |
+| `startupJitterMs` | `10000` | Longest random wait before a start with a cached catalog revalidates it, so copies starting together share one discovery |
 | `discoveryTimeoutMs` | `10000` | Timeout for each discovery request (`0` means the default) |
 
 Discovery failures are logged to stderr once when they start and once when they recover.

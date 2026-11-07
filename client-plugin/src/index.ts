@@ -2,13 +2,17 @@ import { Plugin, type Credential } from "@opencode/plugin"
 import {
   buildProviders,
   CLAUDE_PROVIDER_ID,
+  credentialFingerprint,
   discoverModels,
   GO_PROVIDER_ID,
+  isFreshCatalog,
+  jitteredInterval,
   JEV_CONTEXT_WINDOW,
   JEV_PROVIDER_ID,
   jevProvider,
   normalizeGatewayURL,
   parseCachedCatalog,
+  parseCatalogStamp,
   preserveMetadata,
   preserveVariants,
   type DiscoveredProvider,
@@ -46,6 +50,12 @@ const DEFAULT_DISCOVERY_TIMEOUT_MS = 10_000
 const DEFAULT_REFRESH_MS = 300_000
 /** How long a start with no cached catalog waits for the first discovery. */
 const DEFAULT_COLD_WAIT_MS = 3_000
+/**
+ * The longest a start with a cached catalog waits before revalidating it. When
+ * many copies start at once (a multiplexer resuming every session), the first
+ * to discover usually lands before the rest check, so they adopt its catalog.
+ */
+const DEFAULT_STARTUP_JITTER_MS = 10_000
 /** How long an agent's resolved mode is trusted before it is looked up again. */
 const TRAITS_CACHE_TTL_MS = 5_000
 const TRAITS_CACHE_MAX = 256
@@ -67,9 +77,14 @@ export type ClientPluginOptions = {
   /** models.dev-compatible metadata URL, or `false` to skip enrichment. */
   modelMetadataURL: string | false
   discoveryTimeoutMs: number
-  /** Background revalidation interval; `0` disables polling. */
+  /**
+   * Background revalidation interval; `0` disables polling. Each copy of the
+   * plugin (one per Location) polls, but skips a discovery another copy made
+   * recently with the same credential.
+   */
   refreshMs: number
   coldWaitMs: number
+  startupJitterMs: number
   pocketIDIssuer: string
   pocketIDClientID: string
   /** The Gateway's API resource in Pocket ID, which every token is issued for. */
@@ -95,6 +110,7 @@ export function readOptions(input?: Record<string, unknown>): ClientPluginOption
     discoveryTimeoutMs: num(input?.discoveryTimeoutMs, DEFAULT_DISCOVERY_TIMEOUT_MS) || DEFAULT_DISCOVERY_TIMEOUT_MS,
     refreshMs: num(input?.refreshMs, DEFAULT_REFRESH_MS),
     coldWaitMs: num(input?.coldWaitMs, DEFAULT_COLD_WAIT_MS),
+    startupJitterMs: num(input?.startupJitterMs, DEFAULT_STARTUP_JITTER_MS),
     machine: machineName(stringOption(input?.machine)),
   }
 }
@@ -184,10 +200,14 @@ export default Plugin.define({
     })
 
     let apiKey = virtualKey(await readCredential(ctx))
-    // A cache from another Gateway would point requests at the old URL.
-    let providers = parseCachedCatalog(await ctx.storage.get(CATALOG_CACHE_KEY)).filter((provider) =>
-      provider.baseURL.startsWith(`${options.gatewayURL}/`),
-    )
+    /** The catalog every copy of the plugin shares; storage is the plugin's, not the Location's. */
+    const readCache = async () => {
+      const cached = await ctx.storage.get(CATALOG_CACHE_KEY)
+      // A cache from another Gateway would point requests at the old URL.
+      const providers = parseCachedCatalog(cached).filter((provider) => provider.baseURL.startsWith(`${options.gatewayURL}/`))
+      return { providers, stamp: providers.length > 0 ? parseCatalogStamp(cached) : undefined }
+    }
+    let providers = (await readCache()).providers
 
     await ctx.provider.transform((draft) => {
       for (const provider of providers) {
@@ -341,9 +361,24 @@ export default Plugin.define({
     )
 
     const report = diagnostics()
-    const discoverOnce = async () => {
+    const adopt = async (next: DiscoveredProvider[], key: string | undefined) => {
+      const changed = key !== apiKey || JSON.stringify(next) !== JSON.stringify(providers)
+      providers = next
+      apiKey = key
+      if (changed) await ctx.provider.reload()
+    }
+    /** A sign-in discovers at once; otherwise a recent discovery by another copy is adopted instead. */
+    const discoverOnce = async (signIn: boolean) => {
       const credential = await readCredential(ctx)
       const key = virtualKey(credential)
+      const fingerprint = credentialFingerprint(credential?.value)
+      if (!signIn) {
+        const shared = await readCache().catch(() => undefined)
+        if (shared && isFreshCatalog(shared.stamp, fingerprint, options.refreshMs)) {
+          report.recovered()
+          return adopt(shared.providers, key)
+        }
+      }
       const fresh = await discover(options, credential?.value).catch((error: unknown) => {
         const detail = error instanceof Error ? error.message : String(error)
         const refused = credential?.kind === "oauth" && /HTTP 401\b/.test(detail)
@@ -357,11 +392,9 @@ export default Plugin.define({
       report.recovered()
 
       const merged = preserveVariants(preserveMetadata(fresh, providers), providers)
-      const changed = key !== apiKey || JSON.stringify(merged) !== JSON.stringify(providers)
-      providers = merged
-      apiKey = key
-      await ctx.storage.set(CATALOG_CACHE_KEY, JSON.parse(JSON.stringify({ providers }))).catch(() => {})
-      if (changed) await ctx.provider.reload()
+      const cache = { providers: merged, checkedAt: Date.now(), credential: fingerprint }
+      await ctx.storage.set(CATALOG_CACHE_KEY, JSON.parse(JSON.stringify(cache))).catch(() => {})
+      await adopt(merged, key)
     }
     let inFlight = false
     let rerun = false
@@ -373,9 +406,11 @@ export default Plugin.define({
       }
       inFlight = true
       try {
+        let signIn = afterSignIn
         do {
           rerun = false
-          await discoverOnce()
+          await discoverOnce(signIn)
+          signIn = true
         } while (rerun)
       } finally {
         inFlight = false
@@ -392,21 +427,31 @@ export default Plugin.define({
     })().catch(() => {})
 
     // A warm cache is already registered, so revalidation runs in the
-    // background. A cold one has nothing to serve, so setup waits (capped) for
+    // background, after a random wait that spreads out copies starting
+    // together. A cold one has nothing to serve, so setup waits (capped) for
     // the first discovery; otherwise a one-shot `opencode run -m` would resolve
     // its model against an empty catalog.
-    const first = revalidate().catch(() => {})
-    if (providers.length === 0) {
+    const warm = providers.length > 0
+    const startupWait = deadline(warm && options.refreshMs > 0 ? Math.random() * options.startupJitterMs : 0)
+    const first = startupWait.promise.then(() => revalidate()).catch(() => {})
+    if (!warm) {
       const cap = deadline(options.coldWaitMs)
       await Promise.race([first, cap.promise])
       cap.cancel()
     }
 
-    const timer =
-      options.refreshMs === 0 ? undefined : setInterval(() => void revalidate().catch(() => {}), options.refreshMs)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const poll = () => {
+      timer = setTimeout(() => {
+        poll()
+        void revalidate().catch(() => {})
+      }, jitteredInterval(options.refreshMs))
+    }
+    if (options.refreshMs > 0) poll()
     return () => {
       events.abort()
-      clearInterval(timer)
+      startupWait.cancel()
+      clearTimeout(timer)
     }
   },
 })

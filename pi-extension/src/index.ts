@@ -7,11 +7,16 @@ import type { Credential } from "@earendil-works/pi-ai"
 import { anthropicMessagesApi, createProvider, envApiKeyAuth, openAICompletionsApi } from "@earendil-works/pi-ai/compat"
 import { typesafeSystemOneApi } from "@earendil-works/pi-ai/api/typesafe-system-one.lazy"
 import {
+  credentialFingerprint,
   discoverModels,
+  isFreshCatalog,
   isRecord,
+  jitteredInterval,
   parseCachedModels,
+  parseCatalogStamp,
   preserveMetadata,
   preserveVariants,
+  type CatalogStamp,
   type ModelGroup,
 } from "@jonmast/bifrost-client-shared/catalog"
 import { MACHINE_HEADER } from "@jonmast/bifrost-client-shared/machine"
@@ -117,7 +122,7 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
       return fallbackKey()
     }
 
-    let groups = readCatalog(cachePath, options.gatewayURL)
+    let groups = readCatalog(cachePath, options.gatewayURL).groups
     // The session whose requests are primary turns. pi-subagents children
     // stream through this same provider under their own session IDs.
     let primarySessionId: string | undefined
@@ -164,13 +169,27 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
 
     const report = diagnostics()
     let discovered = false
-    const discoverOnce = async (key: () => Promise<DiscoveryKey>) => {
+    const adopt = (next: ModelGroup[]) => {
+      const changed = JSON.stringify(next) !== JSON.stringify(groups)
+      groups = next
+      if (changed) register()
+    }
+    /** A sign-in discovers at once; otherwise a recent discovery by another Pi process is adopted instead. */
+    const discoverOnce = async (key: () => Promise<DiscoveryKey>, signIn: boolean) => {
       let sent: string | undefined
       let fresh: Awaited<ReturnType<typeof discoverModels>>
       try {
         const resolved = await key()
         if (resolved === DEFER_TO_SESSION) return
         sent = resolved
+        if (!signIn) {
+          const shared = readCatalog(cachePath, options.gatewayURL)
+          if (isFreshCatalog(shared.stamp, credentialFingerprint(sent), options.refreshMs)) {
+            report.recovered()
+            discovered = true
+            return adopt(shared.groups)
+          }
+        }
         fresh = await discoverModels({
           gatewayURL: options.gatewayURL,
           apiKey: sent,
@@ -193,10 +212,9 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
         { providerID: GO, models: fresh.go },
       ]
       const merged = preserveVariants(preserveMetadata(freshGroups, groups), groups)
-      const changed = JSON.stringify(merged) !== JSON.stringify(groups)
-      groups = merged
-      await writeCatalog(cachePath, options.gatewayURL, groups).catch(() => {})
-      if (changed) register()
+      const stamp = { checkedAt: Date.now(), credential: credentialFingerprint(sent) }
+      await writeCatalog(cachePath, options.gatewayURL, merged, stamp).catch(() => {})
+      adopt(merged)
     }
     let inFlight = false
     let rerun: (() => Promise<DiscoveryKey>) | undefined
@@ -209,10 +227,12 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
       inFlight = true
       try {
         let next: typeof rerun = key
+        let signIn = afterSignIn
         while (next) {
           rerun = undefined
-          await discoverOnce(next)
+          await discoverOnce(next, signIn)
           next = rerun
+          signIn = true
         }
       } finally {
         inFlight = false
@@ -222,10 +242,11 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
     const quota = quotaFeature(pi, options)
     const cache = cacheStatus(pi, options, { lagMs: deps.cacheLagMs, terminalColumns: deps.terminalColumns })
 
-    let timers: ReturnType<typeof setInterval>[] = []
+    let startupTimer: ReturnType<typeof setTimeout> | undefined
+    let pollTimer: ReturnType<typeof setTimeout> | undefined
     const stop = () => {
-      for (const timer of timers) clearInterval(timer)
-      timers = []
+      clearTimeout(startupTimer)
+      clearTimeout(pollTimer)
       quota.stop()
       cache.stop()
     }
@@ -236,9 +257,22 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
       // Children are short-lived and their parent already polls.
       if (childProcess) return
       const key = () => sessionKey(ctx)
-      if (!discovered) void revalidate(key)
+      if (!discovered) {
+        // A warm cache is already registered, so revalidation waits a random
+        // while that spreads out Pi processes starting together.
+        const warm = groups.some((group) => group.models.length > 0)
+        if (warm && options.refreshMs > 0)
+          startupTimer = setTimeout(() => void revalidate(key), Math.random() * options.startupJitterMs)
+        else void revalidate(key)
+      }
       if (options.refreshMs > 0) {
-        timers.push(setInterval(() => void revalidate(key), options.refreshMs))
+        const poll = () => {
+          pollTimer = setTimeout(() => {
+            poll()
+            void revalidate(key)
+          }, jitteredInterval(options.refreshMs))
+        }
+        poll()
       }
       quota.start(ctx)
       cache.start(ctx)
@@ -334,23 +368,27 @@ function modelsOf(groups: ModelGroup[], providerID: string) {
   return groups.find((group) => group.providerID === providerID)?.models ?? []
 }
 
-/** Restores the cached catalog; a cache from another Gateway would point requests at the old URL. */
-export function readCatalog(path: string, gatewayURL: string): ModelGroup[] {
+/**
+ * Restores the catalog every Pi process shares, and when it was discovered; a
+ * cache from another Gateway would point requests at the old URL.
+ */
+export function readCatalog(path: string, gatewayURL: string): { groups: ModelGroup[]; stamp?: CatalogStamp } {
   try {
     const cached: unknown = JSON.parse(readFileSync(path, "utf8"))
-    if (!isRecord(cached) || cached.gatewayURL !== gatewayURL || !isRecord(cached.models)) return []
+    if (!isRecord(cached) || cached.gatewayURL !== gatewayURL || !isRecord(cached.models)) return { groups: [] }
     const models = cached.models
-    return [CLAUDE, GO].map((providerID) => ({ providerID, models: parseCachedModels(models[providerID]) }))
+    const groups = [CLAUDE, GO].map((providerID) => ({ providerID, models: parseCachedModels(models[providerID]) }))
+    return { groups, stamp: parseCatalogStamp(cached) }
   } catch {
-    return []
+    return { groups: [] }
   }
 }
 
-async function writeCatalog(path: string, gatewayURL: string, groups: ModelGroup[]) {
+async function writeCatalog(path: string, gatewayURL: string, groups: ModelGroup[], stamp: CatalogStamp) {
   const models = Object.fromEntries(groups.map((group) => [group.providerID, group.models]))
   await mkdir(join(path, ".."), { recursive: true })
   const temp = `${path}.${process.pid}.tmp`
-  await writeFile(temp, `${JSON.stringify({ gatewayURL, models }, null, 2)}\n`)
+  await writeFile(temp, `${JSON.stringify({ gatewayURL, models, ...stamp }, null, 2)}\n`)
   await rename(temp, path)
 }
 

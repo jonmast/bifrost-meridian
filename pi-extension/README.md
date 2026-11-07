@@ -75,8 +75,9 @@ Options go in `~/.pi/agent/bifrost.json` (`$PI_CODING_AGENT_DIR/bifrost.json`), 
 | `quotaPollMs` | `60000` | How often verdicts are checked for the change notification; `0` turns it off |
 | `quotaTimeoutMs` | `10000` | Timeout for each Telemetry Hub request (`0` means the default) |
 | `modelMetadataURL` | `https://models.dev/api.json` | models.dev-compatible metadata; `false` skips it |
-| `refreshMs` | `300000` | Background revalidation interval; `0` turns polling off |
+| `refreshMs` | `300000` | Background revalidation interval, ±10%; `0` turns polling off. A Pi process skips a discovery another made within 80% of it with the same credential |
 | `coldWaitMs` | `3000` | How long loading with no cache waits for the first discovery |
+| `startupJitterMs` | `10000` | Longest random wait before a session with a cached catalog revalidates it, so Pi processes resuming together share one discovery |
 | `discoveryTimeoutMs` | `10000` | Timeout for each discovery request (`0` means the default) |
 | `pocketIDIssuer` | `https://id.jonmast.com` | Pocket ID issuer for sign-in |
 | `pocketIDClientID` | `432b337d-2b69-44b0-9bf2-462f7d455771` | Client ID of Pi's client in Pocket ID |

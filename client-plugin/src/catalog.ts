@@ -12,8 +12,12 @@ import {
 } from "@jonmast/bifrost-client-shared/catalog"
 
 export {
+  credentialFingerprint,
   discoverModels,
+  isFreshCatalog,
+  jitteredInterval,
   normalizeGatewayURL,
+  parseCatalogStamp,
   preserveMetadata,
   preserveVariants,
   type DiscoveredModel,

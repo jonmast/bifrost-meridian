@@ -718,6 +718,56 @@ describe("Client Plugin", () => {
     expect(host.models.get(GO_PROVIDER_ID)?.has("kimi-k2")).toBe(true)
   })
 
+  test("a copy that finds another copy's recent catalog adopts it instead of discovering", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const storage = new Map<string, unknown>()
+    const options = { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 300_000, startupJitterMs: 0 }
+    await start(fakeHost({ options, key: VIRTUAL_KEY, storage }))
+    const discoveries = () => gateway.seen.filter((r) => r.path === "/v1/models").length
+    expect(discoveries()).toBe(1)
+
+    // Another Location loads the plugin.
+    const host = fakeHost({ options, key: VIRTUAL_KEY, storage })
+    await start(host)
+    await Bun.sleep(50)
+    expect(discoveries()).toBe(1)
+    expect(host.models.get(GO_PROVIDER_ID)?.has("kimi-k2")).toBe(true)
+    expect(host.providers.get(GO_PROVIDER_ID)!.settings.apiKey).toBe(VIRTUAL_KEY)
+
+    // One with another credential may see other models, so it discovers.
+    await start(fakeHost({ options, key: "sk-bf-other", storage }))
+    await eventually(() => expect(discoveries()).toBe(2))
+  })
+
+  test("a wave of copies starting together with a stale cache discovers once", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const storage = new Map<string, unknown>()
+    const options = { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 300_000, startupJitterMs: 2_000 }
+    await start(fakeHost({ options: { ...options, refreshMs: 0 }, key: VIRTUAL_KEY, storage }))
+    const stale = storage.get("catalog") as Record<string, unknown>
+    storage.set("catalog", { ...stale, checkedAt: Date.now() - 600_000 })
+    gateway.state.models = [...MODELS, "anthropic/claude-opus-5"]
+    gateway.seen.length = 0
+
+    // Each copy waits a different slice of the jitter window.
+    const random = spyOn(Math, "random")
+    const hosts = Array.from({ length: 10 }, () => fakeHost({ options, key: VIRTUAL_KEY, storage }))
+    try {
+      for (const [i, host] of hosts.entries()) {
+        random.mockReturnValueOnce(i / 20)
+        await start(host)
+      }
+    } finally {
+      random.mockRestore()
+    }
+
+    for (const host of hosts)
+      await eventually(() => expect(host.models.get(CLAUDE_PROVIDER_ID)?.has("claude-opus-5")).toBe(true))
+    expect(gateway.seen.filter((r) => r.path === "/v1/models")).toHaveLength(1)
+  })
+
   test("registers the integration and survives a missing key and unreachable Gateway", async () => {
     const gateway = stubGateway(MODELS)
     gateway.down()
