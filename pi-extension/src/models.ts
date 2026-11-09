@@ -15,6 +15,7 @@ import type {
   ThinkingLevelMap,
 } from "@earendil-works/pi-ai"
 import { getModels } from "@earendil-works/pi-ai/compat"
+import { builtinProviders } from "@earendil-works/pi-ai/providers/all"
 import type { Headers } from "./meridian.js"
 
 /** The one Pi provider: a single Virtual Key and `/login` covers both Upstreams. */
@@ -110,6 +111,17 @@ export function goModel(gatewayURL: string, model: DiscoveredModel): Model<Api> 
     contextWindow: model.limit.context,
     maxTokens: model.limit.output,
   }
+}
+
+/**
+ * pi-ai's System One classifier, taken from its built-in TypeSafe provider.
+ * Pi's extension loader serves `@earendil-works/pi-ai/providers/all` but not
+ * the `api/*` module that exports the classifier itself. Undefined when this
+ * pi-ai has no TypeSafe classifier.
+ */
+export function systemOneClassifier(): ProviderClassifier | undefined {
+  const classify = builtinProviders().find((provider) => provider.id === "typesafe")?.classify
+  return classify && { classify }
 }
 
 export function classifierModels(gatewayURL: string): ClassifierModel<typeof CLASSIFIER_API>[] {
