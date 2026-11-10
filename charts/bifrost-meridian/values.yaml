@@ -281,7 +281,7 @@ meridian:
             # The image entrypoint `npm install`s them into the PVC-backed
             # config dir on every start, so Meridian needs npm-registry egress.
             - name: MERIDIAN_PLUGINS
-              value: "@rynfar/meridian-plugin-opencode-scrub@0.2.3,@rynfar/meridian-plugin-pi-scrub@0.2.2"
+              value: "@rynfar/meridian-plugin-opencode-scrub@0.3.0,@rynfar/meridian-plugin-pi-scrub@0.2.3"
           ports:
             - name: http
               containerPort: 3456

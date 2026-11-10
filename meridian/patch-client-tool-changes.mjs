@@ -5,7 +5,7 @@
 //
 // Pi 1.5 with native tool changes keeps `tools` fixed after the first turn and
 // defines each later tool by value in a `tool_addition` system block. Meridian
-// 1.83.1 registers only `tools`, so the model never gets the new tool. The
+// 1.89.0 registers only `tools`, so the model never gets the new tool. The
 // patch applies the transcript's additions and removals to the request's tools
 // before Meridian uses them. It is the fix proposed upstream, carried here to
 // validate it in production first; drop it once a Meridian release has it.

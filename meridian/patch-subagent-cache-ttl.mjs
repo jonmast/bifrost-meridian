@@ -12,7 +12,7 @@
 import { readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
-// Meridian 1.83.1 already forces a 5m cache for auxiliary (title/summary)
+// Meridian 1.89.0 already forces a 5m cache for auxiliary (title/summary)
 // requests; that branch is kept as is, and subagents get their own.
 const ANCHOR =
   'const envOverrides = requestMeta.auxiliaryRequest ? { ...explicitModelPin(requestedModel), FORCE_PROMPT_CACHING_5M: "1" } : explicitModelPin(requestedModel);'
