@@ -78,7 +78,7 @@ function safeAgentName(agent: string): string {
  * lineage with it. Everything else keeps the session key, and
  * `x-opencode-agent-mode` tells Meridian to key it as `session#agent`
  * (subagent) and use the 200k tier instead of the primary's 1M tier.
- * Compaction stays attached but is marked as a subagent source.
+ * Compaction stays attached and on the primary tier, marked as a fork source.
  */
 export function applyMeridianHeaders(
   headers: Record<string, string>,
@@ -97,8 +97,10 @@ export function applyMeridianHeaders(
     setHeader(headers, "x-session-affinity", input.sessionID)
     setHeader(headers, "x-session-id", input.sessionID)
     if (input.agent === ATTACHED_COMPACTION_AGENT || input.kind === "compaction") {
-      // Selects the base tier without making the adapter append `#compaction`.
-      setHeader(headers, "x-meridian-source", "subagent-compaction")
+      // A `fork-` source keeps the conversation's model tier, which the
+      // history being summarized needs, and unlike an agent-mode change does
+      // not make the adapter append `#compaction` to the session key.
+      setHeader(headers, "x-meridian-source", "fork-compaction")
     }
   }
 

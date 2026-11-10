@@ -919,7 +919,7 @@ describe("generate request identity defaults", () => {
         expected: {
           "x-opencode-agent-mode": "primary",
           "x-opencode-agent-name": "compaction",
-          "x-meridian-source": "subagent-compaction",
+          "x-meridian-source": "fork-compaction",
           "x-opencode-session": "ses_1",
         },
       },

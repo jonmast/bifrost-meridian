@@ -18,7 +18,7 @@ describe("claudeHeaders", () => {
     expect(claudeHeaders({}, { ...base, sessionId: "ses_parent", cacheRetention: "none" })).toEqual({
       "x-meridian-agent": "pi",
       "x-session-affinity": "ses_parent",
-      "x-meridian-source": "subagent-compaction",
+      "x-meridian-source": "fork-compaction",
       [SESSION_HEADER]: "ses_parent",
     })
   })

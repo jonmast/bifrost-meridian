@@ -17,7 +17,8 @@ import { PARENT_SESSION_HEADER, SESSION_HEADER } from "@jonmast/bifrost-client-s
 export const MERIDIAN_AGENT = "pi"
 /** pi-subagents hides the child's agent name, so every child shares this one. */
 export const SUBAGENT_SOURCE = "subagent-pi"
-export const COMPACTION_SOURCE = "subagent-compaction"
+/** A `fork-` source keeps the conversation's model tier, which the history being summarized needs. */
+export const COMPACTION_SOURCE = "fork-compaction"
 /** Set by pi-subagents in the processes that host its async (runner) children. */
 export const SUBAGENT_CHILD_ENV = "PI_SUBAGENT_CHILD"
 

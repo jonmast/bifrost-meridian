@@ -54,14 +54,14 @@ describe("applyMeridianHeaders", () => {
     })
   })
 
-  test("keeps compaction attached, sourced as a subagent, on the primary tier", () => {
+  test("keeps compaction attached, sourced as a fork, on the primary tier", () => {
     const headers: Record<string, string> = {}
     applyMeridianHeaders(headers, { sessionID: "ses_1", agent: "build", kind: "compaction", traits: primary })
     expect(headers).toEqual({
       "x-opencode-session": "ses_1",
       "x-session-affinity": "ses_1",
       "x-session-id": "ses_1",
-      "x-meridian-source": "subagent-compaction",
+      "x-meridian-source": "fork-compaction",
       "x-opencode-agent-name": "build",
       "x-opencode-agent-mode": "primary",
     })

@@ -1,8 +1,9 @@
 #!/bin/sh
 # Boot a Meridian image with a fake Claude Code CLI (meridian/testdata/fake-claude)
 # and check the env each request's CLI process gets (ADR 0003): subagent
-# requests, by x-meridian-source or x-opencode-agent-mode, get
-# CLAUDE_CODE_PROMPT_CACHE_TTL=5m; main-thread requests don't set it.
+# requests, by x-meridian-source or x-opencode-agent-mode, and compaction
+# (x-meridian-source: fork-compaction) get CLAUDE_CODE_PROMPT_CACHE_TTL=5m;
+# main-thread requests and other fork- sources don't set it.
 # Usage: scripts/smoke-test-meridian.sh <image>
 set -eu
 
@@ -69,6 +70,8 @@ await fetch("http://127.0.0.1:3456/v1/messages", { method: "POST", headers, body
 check "main thread" ""
 check "x-meridian-source subagent" 5m x-meridian-source subagent-general
 check "x-opencode-agent-mode subagent" 5m x-opencode-agent-mode subagent
+check "x-meridian-source fork-compaction" 5m x-meridian-source fork-compaction
+check "x-meridian-source fork-side-call" "" x-meridian-source fork-side-call
 check "main thread after a subagent" ""
 
 if [ "$failed" -ne 0 ]; then

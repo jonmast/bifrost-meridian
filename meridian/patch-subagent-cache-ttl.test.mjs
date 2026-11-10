@@ -6,12 +6,17 @@ import { join } from "node:path"
 import { test } from "node:test"
 import { patchDist, patchSource } from "./patch-subagent-cache-ttl.mjs"
 
-// The lines around the anchor in Meridian 1.83.1's bundled dist/cli-*.js.
+// The lines around the anchor in Meridian 1.89.0's bundled dist/cli-*.js.
 const BUNDLE = `
+        const requestSource = c.req.header("x-meridian-source")?.slice(0, 64) || undefined;
+        const declaredAgentMode = adapter.getAgentMode?.(c, body) ?? (adapter.baseName === "polytoken" || adapter.name === "polytoken" ? undefined : c.req.header("x-opencode-agent-mode")) ?? null;
         const isSubagentRequest = declaredAgentMode === "subagent" || requestSource?.startsWith("subagent-") === true;
         const agentMode = isSubagentRequest ? "subagent" : declaredAgentMode;
         const requestedModel = typeof body.model === "string" ? body.model : "sonnet";
         const benchSessionKey = adapter.getSessionId(c, body) || undefined;
+        let model = mapModelToClaudeModel(requestedModel, authStatus?.subscriptionType, agentMode, profile.id, benchSessionKey);
+        attemptedModel = model;
+        attemptedRequestModel = typeof body.model === "string" ? body.model : undefined;
         const envOverrides = requestMeta.auxiliaryRequest ? { ...explicitModelPin(requestedModel), FORCE_PROMPT_CACHING_5M: "1" } : explicitModelPin(requestedModel);
         const extractedClientWorkingDirectory = adapter.extractClientWorkingDirectory?.(body);
 `
@@ -21,11 +26,11 @@ function explicitModelPin(requestedModel) {
 }
 
 // Evaluates the patched envOverrides line for one request.
-function envOverridesFor(source, isSubagentRequest, requestedModel, auxiliaryRequest = false) {
+function envOverridesFor(source, isSubagentRequest, requestedModel, auxiliaryRequest = false, requestSource = undefined) {
   const line = source.split("\n").find((l) => l.includes("const envOverrides ="))
-  return new Function("isSubagentRequest", "requestedModel", "explicitModelPin", "requestMeta", `${line}\nreturn envOverrides`)(
-    isSubagentRequest, requestedModel, explicitModelPin, { auxiliaryRequest },
-  )
+  return new Function(
+    "isSubagentRequest", "requestSource", "requestedModel", "explicitModelPin", "requestMeta", `${line}\nreturn envOverrides`,
+  )(isSubagentRequest, requestSource, requestedModel, explicitModelPin, { auxiliaryRequest })
 }
 
 function dist(t, files) {
@@ -48,10 +53,16 @@ test("subagent requests keep an explicit model pin", () => {
   })
 })
 
+test("compaction requests get a 5m prompt cache TTL", () => {
+  const patched = patchSource(BUNDLE)
+  assert.deepEqual(envOverridesFor(patched, false, "sonnet", false, "fork-compaction"), { CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" })
+})
+
 test("main-thread requests are unchanged", () => {
   const patched = patchSource(BUNDLE)
   assert.equal(envOverridesFor(patched, false, "sonnet"), undefined)
   assert.deepEqual(envOverridesFor(patched, false, "claude-sonnet-4-5"), { ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-4-5" })
+  assert.equal(envOverridesFor(patched, false, "sonnet", false, "fork-side-call"), undefined)
 })
 
 test("auxiliary requests keep Meridian's own 5m caching, subagent or not", () => {
@@ -72,6 +83,11 @@ test("refuses a source with the anchor more than once", () => {
 test("refuses a source where isSubagentRequest isn't declared before the anchor", () => {
   const moved = BUNDLE.replace(/^.*const isSubagentRequest = .*\n/m, "")
   assert.throws(() => patchSource(moved), /isSubagentRequest/)
+})
+
+test("refuses a source where requestSource isn't declared before the anchor", () => {
+  const moved = BUNDLE.replace(/^.*const requestSource = .*\n/m, "")
+  assert.throws(() => patchSource(moved), /requestSource/)
 })
 
 test("patches the one bundle that has the anchor and leaves the rest alone", (t) => {

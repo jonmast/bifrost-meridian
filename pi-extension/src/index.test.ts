@@ -493,7 +493,7 @@ describe("Pi extension", () => {
     await send(pi, "anthropic/claude-sonnet-4-6", { sessionId: "ses_child" })
     const [compaction, child] = gateway.requests("/anthropic_passthrough/v1/messages")
     expect(compaction!.headers.get("x-session-affinity")).toBe("ses_parent")
-    expect(compaction!.headers.get("x-meridian-source")).toBe("subagent-compaction")
+    expect(compaction!.headers.get("x-meridian-source")).toBe("fork-compaction")
     expect(child!.headers.get("x-session-affinity")).toBe("ses_child")
     expect(child!.headers.get("x-meridian-source")).toBe("subagent-pi")
     expect(child!.headers.get(PARENT_SESSION_HEADER)).toBe("ses_parent")

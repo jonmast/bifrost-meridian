@@ -1,5 +1,5 @@
-// Patch Meridian's bundled server so OpenCode subagent requests run the
-// Claude Code CLI with a 5m prompt cache TTL; main threads keep the CLI's
+// Patch Meridian's bundled server so subagent and compaction requests run
+// the Claude Code CLI with a 5m prompt cache TTL; main threads keep the CLI's
 // default (1h on a subscription). See ADR 0003.
 //
 //   node patch-subagent-cache-ttl.mjs <dist-dir>
@@ -13,13 +13,15 @@ import { readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
 // Meridian 1.89.0 already forces a 5m cache for auxiliary (title/summary)
-// requests; that branch is kept as is, and subagents get their own.
+// requests; that branch is kept as is, and subagents and compactions get
+// their own. Compaction is `x-meridian-source: fork-compaction`, which keeps
+// the conversation's model tier, so it isn't an isSubagentRequest.
 const ANCHOR =
   'const envOverrides = requestMeta.auxiliaryRequest ? { ...explicitModelPin(requestedModel), FORCE_PROMPT_CACHING_5M: "1" } : explicitModelPin(requestedModel);'
 const PATCHED =
-  'const envOverrides = requestMeta.auxiliaryRequest ? { ...explicitModelPin(requestedModel), FORCE_PROMPT_CACHING_5M: "1" } : isSubagentRequest ? { ...explicitModelPin(requestedModel), CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" } : explicitModelPin(requestedModel);'
-// The patched line reads it, so it must be declared earlier in the same bundle.
-const SUBAGENT_DECL = "const isSubagentRequest = "
+  'const envOverrides = requestMeta.auxiliaryRequest ? { ...explicitModelPin(requestedModel), FORCE_PROMPT_CACHING_5M: "1" } : isSubagentRequest || requestSource === "fork-compaction" ? { ...explicitModelPin(requestedModel), CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" } : explicitModelPin(requestedModel);'
+// The patched line reads these, so each must be declared once before it.
+const DECLS = ["const isSubagentRequest = ", 'const requestSource = c.req.header("x-meridian-source")']
 
 function count(source, needle) {
   return source.split(needle).length - 1
@@ -31,8 +33,8 @@ export function patchSource(source) {
   if (n === 0) return null
   if (n > 1) throw new Error(`anchor found ${n} times in one bundle, want 1`)
   const at = source.indexOf(ANCHOR)
-  if (count(source.slice(0, at), SUBAGENT_DECL) !== 1) {
-    throw new Error("isSubagentRequest is not declared once before the anchor")
+  for (const decl of DECLS) {
+    if (count(source.slice(0, at), decl) !== 1) throw new Error(`${decl} is not declared once before the anchor`)
   }
   return source.slice(0, at) + PATCHED + source.slice(at + ANCHOR.length)
 }
