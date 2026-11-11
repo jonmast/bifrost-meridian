@@ -1,5 +1,5 @@
 # Quota Service image. Build from quota-service/: docker build quota-service
-FROM docker.io/library/golang:1.27.0-alpine3.24@sha256:4c9fe60190a2a3350ddc51de80d0224b8a6698d12bdfc999fee45ea9d6c46dbc AS builder
+FROM docker.io/library/golang:1.27.3-alpine3.24@sha256:f2c872bcee949b7be9c490efd02b48a8a2fbf947cdf533f1c58525ec9d8170fd AS builder
 WORKDIR /src
 
 ENV CGO_ENABLED=0 GOOS=linux GOFLAGS=-buildvcs=false
