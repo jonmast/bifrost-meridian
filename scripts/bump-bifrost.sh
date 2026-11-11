@@ -1,7 +1,8 @@
 #!/bin/sh
 # The single definition of a Bifrost bump. Moves the Gateway to a Bifrost
 # release and pairs it with the newest published upstream bifrost chart:
-#   1. check out the bifrost/ submodule at transports/vX.Y.Z
+#   1. check out the bifrost/ submodule at transports/vX.Y.Z, and raise
+#      go.work's go version to transports' if it is lower
 #   2. set core in the Plugins module to the version transports requires,
 #      resolved through go.work so the workspace sums follow
 #   3. set the umbrella chart's appVersion to the Bifrost version and its
@@ -22,6 +23,14 @@ chart="$root/charts/bifrost-meridian"
 git -C "$root" submodule update --init --depth 1 bifrost
 git -C "$root/bifrost" fetch --depth 1 origin "refs/tags/$tag:refs/tags/$tag"
 git -C "$root/bifrost" -c advice.detachedHead=false checkout "refs/tags/$tag^{commit}"
+
+# go.work must ask for at least the Go version transports does, or every Go
+# command in the workspace refuses to run.
+want_go=$(cd "$root/bifrost/transports" && GOWORK=off go mod edit -json | yq -p json '.Go')
+have_go=$(cd "$root" && go work edit -json | yq -p json '.Go')
+if [ "$(printf '%s\n%s\n' "$have_go" "$want_go" | sort -V | tail -n 1)" != "$have_go" ]; then
+	(cd "$root" && go work edit -go="$want_go")
+fi
 
 core=$(cd "$root/bifrost/transports" && GOWORK=off go list -m -f '{{.Version}}' github.com/maximhq/bifrost/core)
 [ -n "$core" ] || { echo "transports at $tag does not require bifrost/core" >&2; exit 1; }

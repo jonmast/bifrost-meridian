@@ -23,7 +23,7 @@ COPY bifrost/ui/ ./
 RUN npm run build-enterprise
 
 # --- Go Build Stage: Compile the host binary and Plugins ---
-FROM docker.io/library/golang:1.27.0-alpine3.24@sha256:4c9fe60190a2a3350ddc51de80d0224b8a6698d12bdfc999fee45ea9d6c46dbc AS builder
+FROM docker.io/library/golang:1.27.3-alpine3.24@sha256:f2c872bcee949b7be9c490efd02b48a8a2fbf947cdf533f1c58525ec9d8170fd AS builder
 WORKDIR /src
 
 RUN apk upgrade --no-cache && \
@@ -65,7 +65,7 @@ RUN mkdir -p /app/plugins && \
   ls /app/plugins/*.so
 
 # --- Runtime Stage: Minimal runtime image ---
-FROM docker.io/library/alpine:3.23.5@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40
+FROM docker.io/library/alpine:3.23.7@sha256:ff7f0c727dd796aa36787bfcd9a64bf35a6ce72a73451b3359fde849b6703d63
 WORKDIR /app
 
 RUN apk upgrade --no-cache && \
