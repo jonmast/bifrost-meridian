@@ -6,8 +6,8 @@ import (
 	"time"
 )
 
-// What production Meridian returns: a 5h bucket and no 7d bucket.
-const meridianOnly5h = `{"buckets":[{"type":"five_hour","utilization":0.3,"resetsAt":null}]}`
+// A 5h window and no 7d window.
+var only5h = usageJSON(&win{30, nil}, nil, nil)
 
 // upstreamQuota reads one Upstream's current Quota.
 func (h *schedHarness) upstreamQuota(t *testing.T, name string) upstream {
@@ -26,7 +26,7 @@ func assertLastErrorMentions(t *testing.T, u upstream, want string) {
 }
 
 func TestDegradedClaudePollStoresPresentWindowsWithoutBackoff(t *testing.T) {
-	h := startScheduled(t, &countingMeridian{body: meridianOnly5h})
+	h := startScheduled(t, &countingUpstream{body: only5h})
 
 	claude := h.upstreamQuota(t, "claude")
 	if len(claude.Windows) != 1 || claude.Windows["5h"].Utilization != 30 {
@@ -50,9 +50,9 @@ func TestDegradedClaudePollStoresPresentWindowsWithoutBackoff(t *testing.T) {
 }
 
 func TestNullUtilizationCountsAsMissing(t *testing.T) {
-	h := startScheduled(t, &countingMeridian{body: `{"buckets":[
-		{"type":"five_hour","utilization":null,"resetsAt":1788274800000},
-		{"type":"seven_day","utilization":0.4,"resetsAt":null}]}`})
+	h := startScheduled(t, &countingUpstream{body: `{
+		"five_hour":{"utilization":null,"resets_at":"2026-09-01T15:00:00Z"},
+		"seven_day":{"utilization":40,"resets_at":null}}`})
 
 	claude := h.upstreamQuota(t, "claude")
 	if len(claude.Windows) != 1 || claude.Windows["7d"].Utilization != 40 {
@@ -62,9 +62,10 @@ func TestNullUtilizationCountsAsMissing(t *testing.T) {
 }
 
 func TestClaudePollWithNoKnownWindowFailsAndBacksOff(t *testing.T) {
-	h := startScheduled(t, &countingMeridian{body: `{"buckets":[
-		{"type":"five_hour","utilization":null,"resetsAt":1788274800000},
-		{"type":"seven_day_opus","utilization":0.9,"resetsAt":null}]}`})
+	h := startScheduled(t, &countingUpstream{body: `{
+		"five_hour":{"utilization":null,"resets_at":"2026-09-01T15:00:00Z"},
+		"seven_day":null,
+		"seven_day_opus":{"utilization":90,"resets_at":null}}`})
 
 	claude := h.upstreamQuota(t, "claude")
 	if len(claude.Windows) != 0 {
@@ -80,9 +81,9 @@ func TestClaudePollWithNoKnownWindowFailsAndBacksOff(t *testing.T) {
 }
 
 func TestDegradedOpenCodeGoPollStoresPresentWindowsWithoutBackoff(t *testing.T) {
-	goStub := &countingMeridian{goFormat: true,
+	goStub := &countingUpstream{goFormat: true,
 		body: `{"usage":{"rolling":{"percent":10},"weekly":{"percent":20},"monthly":{"percent":null}}}`}
-	h := startScheduledBoth(t, &countingMeridian{util: 0.1}, goStub)
+	h := startScheduledBoth(t, &countingUpstream{util: 0.1}, goStub)
 
 	g := h.upstreamQuota(t, "opencode-go")
 	if len(g.Windows) != 2 || g.Windows["rolling"].Utilization != 10 || g.Windows["weekly"].Utilization != 20 {
@@ -100,7 +101,7 @@ func TestDegradedOpenCodeGoPollStoresPresentWindowsWithoutBackoff(t *testing.T) 
 }
 
 func TestCompletePollAfterDegradedClearsLastError(t *testing.T) {
-	stub := &countingMeridian{body: meridianOnly5h}
+	stub := &countingUpstream{body: only5h}
 	h := startScheduled(t, stub)
 	assertLastErrorMentions(t, h.upstreamQuota(t, "claude"), "7d")
 
@@ -114,11 +115,11 @@ func TestCompletePollAfterDegradedClearsLastError(t *testing.T) {
 }
 
 func TestDegradedRefreshIsNotFresh(t *testing.T) {
-	stub := &countingMeridian{util: 0.1}
+	stub := &countingUpstream{util: 0.1}
 	h := startScheduled(t, stub)
 
 	h.clock.Advance(time.Minute)
-	stub.setBody(meridianOnly5h)
+	stub.setBody(only5h)
 	body, _ := h.refresh(t, "?upstream=claude")
 	if body.Fresh {
 		t.Error("degraded refresh: fresh = true, want false")
@@ -134,7 +135,7 @@ func TestDegradedRefreshIsNotFresh(t *testing.T) {
 }
 
 func TestOpenCodeGoPollWithNoWindowFails(t *testing.T) {
-	h := startScheduledBoth(t, &countingMeridian{util: 0.1}, &countingMeridian{goFormat: true, body: `{"usage":{}}`})
+	h := startScheduledBoth(t, &countingUpstream{util: 0.1}, &countingUpstream{goFormat: true, body: `{"usage":{}}`})
 
 	g := h.upstreamQuota(t, "opencode-go")
 	if len(g.Windows) != 0 {

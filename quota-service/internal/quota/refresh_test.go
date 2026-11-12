@@ -19,11 +19,12 @@ import (
 	"github.com/jonmast/bifrost-meridian/quota-service/internal/quota"
 )
 
-// countingMeridian is an Upstream stub that counts hits and can be switched
+// countingUpstream is an Upstream stub that counts hits and can be switched
 // between failing, returning a given utilization (0..1), and returning a raw
-// body. By default it speaks Meridian's 5h/7d format; goFormat switches to
-// opencode.ai's. Only Quota polls count: it has no telemetry and answers 404.
-type countingMeridian struct {
+// body. By default it speaks Anthropic's 5h/7d usage format; goFormat
+// switches to opencode.ai's. Only Quota polls count: it has no telemetry and
+// answers 404.
+type countingUpstream struct {
 	hits     atomic.Int64
 	goFormat bool
 	mu       sync.Mutex
@@ -35,7 +36,7 @@ type countingMeridian struct {
 
 // hold makes polls wait inside the stub until release is called, or until
 // the test ends, so a failing test can't leave a handler stuck.
-func (m *countingMeridian) hold(t *testing.T) (release func()) {
+func (m *countingUpstream) hold(t *testing.T) (release func()) {
 	gate := make(chan struct{})
 	m.mu.Lock()
 	m.gate = gate
@@ -45,20 +46,20 @@ func (m *countingMeridian) hold(t *testing.T) (release func()) {
 	return release
 }
 
-func (m *countingMeridian) set(failing bool, util float64) {
+func (m *countingUpstream) set(failing bool, util float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.failing, m.util, m.body = failing, util, ""
 }
 
 // setBody makes the stub answer 200 with body verbatim.
-func (m *countingMeridian) setBody(body string) {
+func (m *countingUpstream) setBody(body string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.failing, m.body = false, body
 }
 
-func (m *countingMeridian) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (m *countingUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/telemetry/") {
 		http.NotFound(w, r)
 		return
@@ -86,16 +87,14 @@ func (m *countingMeridian) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"usage":{"rolling":{"percent":%g},"weekly":{"percent":%g},"monthly":{"percent":%g}}}`, p, p, p)
 		return
 	}
-	fmt.Fprintf(w, `{"buckets":[
-		{"type":"five_hour","utilization":%g,"resetsAt":null},
-		{"type":"seven_day","utilization":%g,"resetsAt":null}]}`, util, util)
+	fmt.Fprint(w, usageJSON(&win{util * 100, nil}, &win{util * 100, nil}, nil))
 }
 
 type schedHarness struct {
 	api    *httptest.Server
 	clock  *steppedClock
-	stub   *countingMeridian // Meridian
-	goStub *countingMeridian // opencode.ai
+	stub   *countingUpstream // Anthropic
+	goStub *countingUpstream // opencode.ai
 	// handling counts API requests that have reached the service's handler.
 	handling atomic.Int64
 }
@@ -104,11 +103,11 @@ var t0 = time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
 
 // startScheduled runs the service with a clock-driven scheduler and waits for
 // the first scheduled poll of each Upstream, with a healthy opencode.ai stub.
-func startScheduled(t *testing.T, stub *countingMeridian) *schedHarness {
-	return startScheduledBoth(t, stub, &countingMeridian{goFormat: true, util: 0.5})
+func startScheduled(t *testing.T, stub *countingUpstream) *schedHarness {
+	return startScheduledBoth(t, stub, &countingUpstream{goFormat: true, util: 0.5})
 }
 
-func startScheduledBoth(t *testing.T, stub, goStub *countingMeridian) *schedHarness {
+func startScheduledBoth(t *testing.T, stub, goStub *countingUpstream) *schedHarness {
 	t.Helper()
 	dsn, _ := newDatabase(t)
 	srv := httptest.NewServer(stub)
@@ -119,15 +118,18 @@ func startScheduledBoth(t *testing.T, stub, goStub *countingMeridian) *schedHarn
 	clock := &steppedClock{now: t0}
 	ctx, cancel := context.WithCancel(context.Background())
 	svc, err := quota.New(ctx, quota.Config{
-		DatabaseURL:   dsn,
-		MeridianURL:   srv.URL,
-		OpenCodeGoURL: goSrv.URL,
-		PollInterval:  interval,
+		DatabaseURL:    dsn,
+		MeridianURL:    srv.URL,
+		ClaudeAPIURL:   srv.URL,
+		ClaudeTokenURL: srv.URL + tokenPath,
+		OpenCodeGoURL:  goSrv.URL,
+		PollInterval:   interval,
 	}, quota.Options{Clock: clock.Now, After: clock.After, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))})
 	if err != nil {
 		cancel()
 		t.Fatal(err)
 	}
+	seedLogin(t, dsn, longLivedLogin)
 	done := make(chan struct{})
 	go func() { svc.Run(ctx); close(done) }()
 	h := &schedHarness{clock: clock, stub: stub, goStub: goStub}
@@ -203,7 +205,7 @@ func (h *schedHarness) refresh(t *testing.T, query string) (refreshBody, []byte)
 }
 
 func TestConcurrentRefreshesShareOnePoll(t *testing.T) {
-	h := startScheduled(t, &countingMeridian{util: 0.1})
+	h := startScheduled(t, &countingUpstream{util: 0.1})
 	h.clock.Advance(time.Minute)
 	h.stub.set(false, 0.2)
 
@@ -257,7 +259,7 @@ func TestConcurrentRefreshesShareOnePoll(t *testing.T) {
 }
 
 func TestRefreshWithin30sIsNotFresh(t *testing.T) {
-	h := startScheduled(t, &countingMeridian{util: 0.1})
+	h := startScheduled(t, &countingUpstream{util: 0.1})
 	h.clock.Advance(time.Minute)
 
 	if body, _ := h.refresh(t, ""); !body.Fresh {
@@ -288,7 +290,7 @@ func TestRefreshWithin30sIsNotFresh(t *testing.T) {
 }
 
 func TestRefreshCoversBothUpstreams(t *testing.T) {
-	h := startScheduledBoth(t, &countingMeridian{util: 0.1}, &countingMeridian{goFormat: true, util: 0.2})
+	h := startScheduledBoth(t, &countingUpstream{util: 0.1}, &countingUpstream{goFormat: true, util: 0.2})
 	h.clock.Advance(time.Minute)
 	h.stub.set(false, 0.3)
 	h.goStub.set(false, 0.4)
@@ -364,7 +366,7 @@ func TestRefreshCoversBothUpstreams(t *testing.T) {
 }
 
 func TestRefreshUnknownUpstream(t *testing.T) {
-	h := startScheduled(t, &countingMeridian{util: 0.1})
+	h := startScheduled(t, &countingUpstream{util: 0.1})
 	resp, err := http.Post(h.api.URL+"/v1/quota/refresh?upstream=nope", "", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -377,7 +379,7 @@ func TestRefreshUnknownUpstream(t *testing.T) {
 }
 
 func TestRefreshDuringBackoffPollsAndResetsTimer(t *testing.T) {
-	stub := &countingMeridian{failing: true}
+	stub := &countingUpstream{failing: true}
 	h := startScheduled(t, stub) // failed at t0: next scheduled poll backs off to t0+10m
 
 	h.clock.Advance(time.Minute)
@@ -395,7 +397,7 @@ func TestRefreshDuringBackoffPollsAndResetsTimer(t *testing.T) {
 }
 
 func TestFailuresBackOffExponentiallyCappedAt30m(t *testing.T) {
-	stub := &countingMeridian{failing: true}
+	stub := &countingUpstream{failing: true}
 	h := startScheduled(t, stub)
 
 	hits := int64(1)
@@ -447,7 +449,7 @@ func (h *schedHarness) history(t *testing.T, params url.Values) []historySample 
 }
 
 func TestHistoryFilters(t *testing.T) {
-	h := startScheduled(t, &countingMeridian{util: 0.1}) // samples at t0
+	h := startScheduled(t, &countingUpstream{util: 0.1}) // samples at t0
 	h.clock.Advance(time.Minute)
 	h.stub.set(false, 0.2)
 	h.refresh(t, "") // samples for both Upstreams at t0+1m
@@ -497,7 +499,7 @@ func TestHistoryFilters(t *testing.T) {
 }
 
 func TestDailyPruneDropsSamplesOlderThan35Days(t *testing.T) {
-	h := startScheduled(t, &countingMeridian{util: 0.1}) // samples at t0
+	h := startScheduled(t, &countingUpstream{util: 0.1}) // samples at t0
 
 	// Two days on: a scheduled poll stores samples at t0+2d; the daily prune
 	// runs but nothing is 35 days old yet.
@@ -520,7 +522,7 @@ func TestDailyPruneDropsSamplesOlderThan35Days(t *testing.T) {
 }
 
 func TestFailedRefreshDoesNotExtendBackoff(t *testing.T) {
-	h := startScheduled(t, &countingMeridian{failing: true}) // next scheduled poll at t0+10m
+	h := startScheduled(t, &countingUpstream{failing: true}) // next scheduled poll at t0+10m
 
 	h.clock.Advance(time.Minute)
 	if body, _ := h.refresh(t, ""); body.Fresh || body.Upstreams["claude"].LastError == nil {

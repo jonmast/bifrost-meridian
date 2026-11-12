@@ -102,23 +102,41 @@ type harness struct {
 	dsn   string
 }
 
-// start runs the service in-process against dsn and a Meridian stub.
-func start(t *testing.T, dsn string, meridian http.Handler) *harness {
+// start runs the service in-process against dsn and a stub serving both
+// Anthropic's usage endpoint and Meridian's telemetry, with a Claude Login
+// stored whose access token outlives the test.
+func start(t *testing.T, dsn string, claude http.Handler) *harness {
 	t.Helper()
-	stub := httptest.NewServer(meridian)
+	return startWith(t, dsn, claude, nil, func(dsn string) { seedLogin(t, dsn, longLivedLogin) })
+}
+
+// startWith is start with Config adjusted by configure, and the database
+// prepared by seed after migrations, before the first poll. Either may be nil.
+func startWith(t *testing.T, dsn string, claude http.Handler, configure func(*quota.Config), seed func(dsn string)) *harness {
+	t.Helper()
+	stub := httptest.NewServer(claude)
 	t.Cleanup(stub.Close)
 
 	clock := &fakeClock{now: time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)}
 	ctx, cancel := context.WithCancel(context.Background())
-	svc, err := quota.New(ctx, quota.Config{
+	cfg := quota.Config{
 		DatabaseURL:    dsn,
 		MeridianURL:    stub.URL,
 		MeridianAPIKey: "test-key",
+		ClaudeAPIURL:   stub.URL,
+		ClaudeTokenURL: stub.URL + tokenPath,
 		PollInterval:   interval,
-	}, quota.Options{Clock: clock.Now, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))})
+	}
+	if configure != nil {
+		configure(&cfg)
+	}
+	svc, err := quota.New(ctx, cfg, quota.Options{Clock: clock.Now, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))})
 	if err != nil {
 		cancel()
 		t.Fatal(err)
+	}
+	if seed != nil {
+		seed(dsn)
 	}
 	done := make(chan struct{})
 	go func() { svc.Run(ctx); close(done) }()
@@ -132,17 +150,15 @@ func start(t *testing.T, dsn string, meridian http.Handler) *harness {
 	return &harness{api: api, clock: clock, dsn: dsn}
 }
 
-func meridianReturning(fiveHour, sevenDay float64, reset5h, reset7d time.Time) http.HandlerFunc {
+// claudeReturning answers Anthropic's usage endpoint for the seeded Claude
+// Login with the given utilizations (percent) and resets.
+func claudeReturning(fiveHour, sevenDay float64, reset5h, reset7d time.Time) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/usage/quota" || r.Header.Get("x-api-key") != "test-key" {
+		if r.URL.Path != usagePath || r.Header.Get("Authorization") != "Bearer "+longLivedLogin.access {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		fmt.Fprintf(w, `{"profile":null,"buckets":[
-			{"type":"five_hour","status":"allowed","utilization":%g,"resetsAt":%d},
-			{"type":"seven_day","status":"allowed","utilization":%g,"resetsAt":%d},
-			{"type":"seven_day_opus","status":"allowed","utilization":0.9,"resetsAt":null}
-		]}`, fiveHour, reset5h.UnixMilli(), sevenDay, reset7d.UnixMilli())
+		fmt.Fprint(w, usageJSON(&win{fiveHour, &reset5h}, &win{sevenDay, &reset7d}, nil))
 	}
 }
 
@@ -202,7 +218,7 @@ func hasWindows(u upstream) bool {
 func TestServesPolledQuota(t *testing.T) {
 	reset5h := time.Date(2026, 9, 1, 15, 0, 0, 0, time.UTC)
 	reset7d := time.Date(2026, 9, 5, 9, 0, 0, 0, time.UTC)
-	h := start(t, dsnOnly(newDatabase(t)), meridianReturning(0.42, 0.175, reset5h, reset7d))
+	h := start(t, dsnOnly(newDatabase(t)), claudeReturning(42, 17.5, reset5h, reset7d))
 
 	claude := h.eventually(t, hasWindows)
 	if claude.LastError != nil {
@@ -231,7 +247,7 @@ func TestServesPolledQuota(t *testing.T) {
 
 func TestStaleAfterThreeIntervals(t *testing.T) {
 	now := time.Now()
-	h := start(t, dsnOnly(newDatabase(t)), meridianReturning(0.1, 0.2, now, now))
+	h := start(t, dsnOnly(newDatabase(t)), claudeReturning(10, 20, now, now))
 	h.eventually(t, hasWindows)
 
 	h.clock.Advance(3 * interval)
@@ -249,7 +265,7 @@ func TestStaleAfterThreeIntervals(t *testing.T) {
 	}
 }
 
-func TestFailingMeridianRecordsLastErrorAndNoSample(t *testing.T) {
+func TestFailingClaudeRecordsLastErrorAndNoSample(t *testing.T) {
 	h := start(t, dsnOnly(newDatabase(t)), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "boom", http.StatusBadGateway)
 	}))
@@ -266,7 +282,7 @@ func TestFailingMeridianRecordsLastErrorAndNoSample(t *testing.T) {
 func TestMigrationsIdempotentOnRestart(t *testing.T) {
 	dsn, _ := newDatabase(t)
 	now := time.Now()
-	first := start(t, dsn, meridianReturning(0.3, 0.4, now, now))
+	first := start(t, dsn, claudeReturning(30, 40, now, now))
 	first.eventually(t, hasWindows)
 
 	// A second instance on the same database re-runs migrations and still
@@ -282,7 +298,7 @@ func TestMigrationsIdempotentOnRestart(t *testing.T) {
 
 func TestHealthz(t *testing.T) {
 	dsn, name := newDatabase(t)
-	h := start(t, dsn, meridianReturning(0.1, 0.1, time.Now(), time.Now()))
+	h := start(t, dsn, claudeReturning(10, 10, time.Now(), time.Now()))
 
 	if code := get(t, h.api.URL+"/healthz"); code != http.StatusOK {
 		t.Fatalf("healthz with DB up = %d, want 200", code)

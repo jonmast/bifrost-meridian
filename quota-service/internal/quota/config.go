@@ -15,6 +15,18 @@ type Config struct {
 	MeridianAPIKey string
 	PollInterval   time.Duration
 
+	// ClaudeAPIURL serves Anthropic's OAuth usage and profile endpoints;
+	// ClaudeTokenURL is the OAuth token endpoint the Claude Login is renewed
+	// and signed in at.
+	ClaudeAPIURL   string
+	ClaudeTokenURL string
+	// ClaudeLoginWarn is how long before the Claude Login expires /v1/quota
+	// starts warning; zero means three days.
+	ClaudeLoginWarn time.Duration
+	// PublicURL is Sextant as a browser reaches it; warnings link to its
+	// Claude Login page. Empty means they name the page's path only.
+	PublicURL string
+
 	OpenCodeGoURL    string
 	OpenCodeGoAPIKey string
 	// BifrostURL is the Gateway whose request logs are copied; empty means
@@ -49,6 +61,13 @@ func (c Config) interval(source string) time.Duration {
 	return d
 }
 
+func (c Config) claudeLoginWarn() time.Duration {
+	if c.ClaudeLoginWarn <= 0 {
+		return 72 * time.Hour
+	}
+	return c.ClaudeLoginWarn
+}
+
 // ConfigFromEnv reads Config from the environment, applying defaults.
 func ConfigFromEnv() (Config, error) {
 	cfg := Config{
@@ -57,6 +76,11 @@ func ConfigFromEnv() (Config, error) {
 		MeridianURL:    getenv("MERIDIAN_URL", "http://meridian:3456"),
 		MeridianAPIKey: os.Getenv("MERIDIAN_API_KEY"),
 		PollInterval:   5 * time.Minute,
+
+		ClaudeAPIURL:    getenv("CLAUDE_API_URL", "https://api.anthropic.com"),
+		ClaudeTokenURL:  getenv("CLAUDE_OAUTH_TOKEN_URL", "https://platform.claude.com/v1/oauth/token"),
+		ClaudeLoginWarn: 72 * time.Hour,
+		PublicURL:       os.Getenv("PUBLIC_URL"),
 
 		OpenCodeGoURL:    getenv("OPENCODE_GO_URL", "https://opencode.ai"),
 		OpenCodeGoAPIKey: os.Getenv("OPENCODE_GO_API_KEY"),
@@ -73,6 +97,7 @@ func ConfigFromEnv() (Config, error) {
 		"CLAUDE_POLL_INTERVAL":      &cfg.ClaudePollInterval,
 		"OPENCODE_GO_POLL_INTERVAL": &cfg.OpenCodeGoPollInterval,
 		"BIFROST_POLL_INTERVAL":     &cfg.BifrostPollInterval,
+		"CLAUDE_LOGIN_WARN":         &cfg.ClaudeLoginWarn,
 
 		"MERIDIAN_TELEMETRY_POLL_INTERVAL": &cfg.MeridianTelemetryPollInterval,
 	} {
@@ -89,6 +114,9 @@ func ConfigFromEnv() (Config, error) {
 	}
 	if cfg.BifrostDashboardURL != "" && !validDashboardURL(cfg.BifrostDashboardURL) {
 		return Config{}, fmt.Errorf("BIFROST_DASHBOARD_URL: want an absolute http(s) URL, got %q", cfg.BifrostDashboardURL)
+	}
+	if cfg.PublicURL != "" && !validDashboardURL(cfg.PublicURL) {
+		return Config{}, fmt.Errorf("PUBLIC_URL: want an absolute http(s) URL, got %q", cfg.PublicURL)
 	}
 	return cfg, nil
 }

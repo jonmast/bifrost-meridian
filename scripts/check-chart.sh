@@ -9,7 +9,8 @@
 #   - Virtual Keys are enforced and none are rendered into config.json
 #   - the bifrost-inference and bifrost-ui Ingresses route as intended
 #   - the Gateway and Sextant share the setup token from bifrost-setup-token
-#   - Sextant runs $QUOTA_IMAGE (default: the chart's), reads the Gateway, and
+#   - Sextant runs $QUOTA_IMAGE (default: the chart's), reads the Gateway, names
+#     its own host as PUBLIC_URL, and
 #     serves quota.homelab.jonmast.com over TLS: /v1/quota, /v1/usage,
 #     /v1/cache and /healthz with no middleware, everything else behind forward-auth
 #   - both Meridian containers run $MERIDIAN_IMAGE (default: the chart's), our
@@ -187,6 +188,9 @@ got=$(yq ea -N "$qc | .env[] | select(.name == \"BIFROST_URL\") | .value" "$out"
 got=$(yq ea -N "$qc | .env[] | select(.name == \"BIFROST_DASHBOARD_URL\") | .value" "$out")
 want="https://$(ingress bifrost-ui '.spec.rules[].host')"
 [ "$got" = "$want" ] || fail "Sextant BIFROST_DASHBOARD_URL is '$got', want '$want' (routes.host)"
+got=$(yq ea -N "$qc | .env[] | select(.name == \"PUBLIC_URL\") | .value" "$out")
+want="https://$(ingress quota-service-ui '.spec.rules[].host')"
+[ "$got" = "$want" ] || fail "Sextant PUBLIC_URL is '$got', want '$want' (its own Ingress host)"
 for probe in livenessProbe readinessProbe; do
 	got=$(yq ea -N "$qc | .$probe.httpGet.path" "$out")
 	[ "$got" = "/healthz" ] || fail "Sextant $probe path is '$got', want /healthz"

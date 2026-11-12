@@ -73,10 +73,6 @@ func (m *fakeMeridian) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
 	var buf []map[string]any
 	switch r.URL.Path {
-	case "/v1/usage/quota":
-		m.mu.Unlock()
-		fmt.Fprint(w, `{"buckets":[{"type":"five_hour","utilization":0.1},{"type":"seven_day","utilization":0.1}]}`)
-		return
 	case "/telemetry/requests":
 		buf = m.metrics
 		m.sawHops = m.sawHops || q.Get("hops") == "1"
@@ -391,7 +387,7 @@ func TestMeridianRestartIsReported(t *testing.T) {
 }
 
 func TestMeridianTelemetryFailureLeavesQuotaAlone(t *testing.T) {
-	// countingMeridian serves Quota but has no telemetry.
+	// countingUpstream serves Quota but has no telemetry.
 	h := startHub(t, &fakeGateway{})
 	waitFor(t, "meridian telemetry failure", func() bool {
 		src := h.sessions(t).Sources["meridian"]

@@ -427,6 +427,9 @@ quota-service:
                   key: token
             # Site: keep in sync with routes.host.
             BIFROST_DASHBOARD_URL: https://bifrost.homelab.jonmast.com
+            # Site: keep in sync with the ingress host below. Claude Login
+            # warnings link to its /claude/login page.
+            PUBLIC_URL: https://quota.homelab.jonmast.com
           probes:
             liveness: &probe
               enabled: true

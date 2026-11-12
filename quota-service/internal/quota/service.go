@@ -43,6 +43,8 @@ type Service struct {
 	sources   []*source
 	loc       *time.Location
 	panel     []byte
+	// claudeLogin is the Claude Login the claude Upstream is read with.
+	claudeLogin *claudeLogin
 
 	mu        sync.Mutex
 	lastError map[string]string
@@ -83,10 +85,11 @@ func New(ctx context.Context, cfg Config, opts Options) (*Service, error) {
 		loc:       opts.Location,
 		panel:     renderPanel(cfg.BifrostDashboardURL),
 	}
-	meridian := &meridianClient{baseURL: cfg.MeridianURL, apiKey: cfg.MeridianAPIKey, http: opts.HTTPClient}
+	s.claudeLogin = &claudeLogin{store: st, tokenURL: cfg.ClaudeTokenURL, apiURL: cfg.ClaudeAPIURL, publicURL: cfg.PublicURL, http: opts.HTTPClient}
+	claude := &claudeClient{apiURL: cfg.ClaudeAPIURL, login: s.claudeLogin, http: opts.HTTPClient}
 	openCodeGo := &openCodeGoClient{baseURL: cfg.OpenCodeGoURL, apiKey: cfg.OpenCodeGoAPIKey, http: opts.HTTPClient}
 	s.quota = []*source{
-		newSource(UpstreamClaude, s.pollQuota(meridian.fetch)),
+		newSource(UpstreamClaude, s.pollQuota(claude.fetch)),
 		newSource(UpstreamOpenCodeGo, s.pollQuota(openCodeGo.fetch)),
 	}
 	telemetry := &meridianTelemetryClient{baseURL: cfg.MeridianURL, apiKey: cfg.MeridianAPIKey, http: opts.HTTPClient}
@@ -124,6 +127,10 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/sessions/{id}", s.handleSession)
 	mux.HandleFunc("GET /v1/cache/{id}", s.handleSessionCache)
 	mux.HandleFunc("GET /v1/usage/summary", s.handleUsageSummary)
+	mux.HandleFunc("GET "+claudeLoginPage, s.handleLoginPage)
+	mux.HandleFunc("GET "+claudeLoginPage+"/status", s.handleLoginStatus)
+	mux.HandleFunc("POST "+claudeLoginPage+"/start", s.handleLoginStart)
+	mux.HandleFunc("POST "+claudeLoginPage+"/finish", s.handleLoginFinish)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	return mux
 }
@@ -150,6 +157,10 @@ type windowView struct {
 type upstreamView struct {
 	LastError *string               `json:"last_error"`
 	Windows   map[string]windowView `json:"windows"`
+	// Warning is something to act on before it breaks polling, such as the
+	// Claude Login nearing its expiry. LoginExpiresAt is that expiry.
+	Warning        *string    `json:"warning,omitempty"`
+	LoginExpiresAt *time.Time `json:"login_expires_at,omitempty"`
 }
 
 type quotaResponse struct {
@@ -193,6 +204,15 @@ func (s *Service) buildQuota(ctx context.Context) (quotaResponse, error) {
 	}
 	if err := s.attachProjections(ctx, &resp, now); err != nil {
 		s.log.Error("project quota; serving without projections", "error", err)
+	}
+	login, err := s.store.claudeLogin(ctx)
+	if err != nil {
+		return quotaResponse{}, err
+	}
+	if up, ok := resp.Upstreams[UpstreamClaude]; ok && login != nil {
+		up.Warning = s.loginWarning(login, now)
+		up.LoginExpiresAt = login.RefreshExpiresAt
+		resp.Upstreams[UpstreamClaude] = up
 	}
 	s.mu.Lock()
 	for name, up := range resp.Upstreams {

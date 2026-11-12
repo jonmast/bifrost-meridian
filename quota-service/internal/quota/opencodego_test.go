@@ -66,11 +66,11 @@ func (c *steppedClock) pending() int {
 	return len(c.waiters)
 }
 
-// startBoth runs the service against stub Meridian and opencode.ai servers,
-// driven by a stepped clock.
-func startBoth(t *testing.T, meridian, openCodeGo http.Handler, tweak func(*quota.Config)) (*harness, *steppedClock) {
+// startBoth runs the service against stub Anthropic and opencode.ai servers,
+// driven by a stepped clock, with a long-lived Claude Login stored.
+func startBoth(t *testing.T, claude, openCodeGo http.Handler, tweak func(*quota.Config)) (*harness, *steppedClock) {
 	t.Helper()
-	mStub := httptest.NewServer(meridian)
+	mStub := httptest.NewServer(claude)
 	t.Cleanup(mStub.Close)
 	gStub := httptest.NewServer(openCodeGo)
 	t.Cleanup(gStub.Close)
@@ -80,6 +80,8 @@ func startBoth(t *testing.T, meridian, openCodeGo http.Handler, tweak func(*quot
 		DatabaseURL:      dsnOnly(newDatabase(t)),
 		MeridianURL:      mStub.URL,
 		MeridianAPIKey:   "test-key",
+		ClaudeAPIURL:     mStub.URL,
+		ClaudeTokenURL:   mStub.URL + tokenPath,
 		OpenCodeGoURL:    gStub.URL,
 		OpenCodeGoAPIKey: goKey,
 		PollInterval:     interval,
@@ -97,6 +99,7 @@ func startBoth(t *testing.T, meridian, openCodeGo http.Handler, tweak func(*quot
 		cancel()
 		t.Fatal(err)
 	}
+	seedLogin(t, cfg.DatabaseURL, longLivedLogin)
 	done := make(chan struct{})
 	go func() { svc.Run(ctx); close(done) }()
 	api := httptest.NewServer(svc.Handler())
@@ -174,7 +177,7 @@ func TestServesOpenCodeGoQuota(t *testing.T) {
 	}
 	now := time.Now()
 	h, clock := startBoth(t,
-		meridianReturning(0.1, 0.2, now, now),
+		claudeReturning(10, 20, now, now),
 		openCodeGoReturning(0, 24, 53.5, resets), nil)
 
 	ups := h.eventuallyAll(t, func(u map[string]upstream) bool { return len(u["opencode-go"].Windows) == 3 })
@@ -206,7 +209,7 @@ func TestServesOpenCodeGoQuota(t *testing.T) {
 func TestOpenCodeGoWrongKeyIsAnError(t *testing.T) {
 	now := time.Now()
 	h, _ := startBoth(t,
-		meridianReturning(0.1, 0.2, now, now),
+		claudeReturning(10, 20, now, now),
 		openCodeGoReturning(1, 2, 3, [3]time.Time{now, now, now}),
 		func(c *quota.Config) { c.OpenCodeGoAPIKey = "wrong" })
 
@@ -220,19 +223,19 @@ func TestUpstreamsFailIndependently(t *testing.T) {
 	now := time.Now()
 	resets := [3]time.Time{now, now, now}
 	cases := map[string]struct {
-		meridian, openCodeGo http.Handler
-		failed, healthy      string
-		healthyWindows       int
+		claude, openCodeGo http.Handler
+		failed, healthy    string
+		healthyWindows     int
 	}{
 		"go fails": {
-			meridian:       meridianReturning(0.1, 0.2, now, now),
+			claude:         claudeReturning(10, 20, now, now),
 			openCodeGo:     failing(http.StatusBadGateway),
 			failed:         "opencode-go",
 			healthy:        "claude",
 			healthyWindows: 2,
 		},
 		"claude fails": {
-			meridian:       failing(http.StatusBadGateway),
+			claude:         failing(http.StatusBadGateway),
 			openCodeGo:     openCodeGoReturning(1, 2, 3, resets),
 			failed:         "claude",
 			healthy:        "opencode-go",
@@ -241,7 +244,7 @@ func TestUpstreamsFailIndependently(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			h, _ := startBoth(t, tc.meridian, tc.openCodeGo, nil)
+			h, _ := startBoth(t, tc.claude, tc.openCodeGo, nil)
 			ups := h.eventuallyAll(t, func(u map[string]upstream) bool {
 				return u[tc.failed].LastError != nil && len(u[tc.healthy].Windows) == tc.healthyWindows
 			})
@@ -267,7 +270,7 @@ func TestPerUpstreamIntervals(t *testing.T) {
 	var claudeHits, goHits atomic.Int32
 	now := time.Now()
 	_, clock := startBoth(t,
-		counting(&claudeHits, meridianReturning(0.1, 0.2, now, now)),
+		counting(&claudeHits, claudeReturning(10, 20, now, now)),
 		counting(&goHits, openCodeGoReturning(1, 2, 3, [3]time.Time{now, now, now})),
 		func(c *quota.Config) {
 			c.ClaudePollInterval = time.Minute

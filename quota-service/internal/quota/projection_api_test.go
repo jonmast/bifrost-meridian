@@ -103,7 +103,7 @@ func TestProjectionVerdicts(t *testing.T) {
 	reset7d := now.Add(84 * time.Hour)    // half the 7d window elapsed
 	// Fresh service, one sample per window: uniform basis, low confidence.
 	// 5h at 80% after half the window burns fast; 7d at 20% is slow.
-	h := start(t, dsnOnly(newDatabase(t)), meridianReturning(0.8, 0.2, reset5h, reset7d))
+	h := start(t, dsnOnly(newDatabase(t)), claudeReturning(80, 20, reset5h, reset7d))
 	h.eventually(t, hasWindows)
 
 	windows := h.projections(t)
@@ -144,7 +144,7 @@ func TestProjectionConfidenceGradesByDistinctDays(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(fmt.Sprintf("days_%d", tc.priorDays+1), func(t *testing.T) {
 			now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
-			h := start(t, dsnOnly(newDatabase(t)), meridianReturning(0.1, 0.3, now.Add(time.Hour), now.Add(84*time.Hour)))
+			h := start(t, dsnOnly(newDatabase(t)), claudeReturning(10, 30, now.Add(time.Hour), now.Add(84*time.Hour)))
 			h.eventually(t, hasWindows)
 			seedHistory(t, h, tc.priorDays)
 
@@ -164,7 +164,7 @@ func TestProjectionConfidenceGradesByDistinctDays(t *testing.T) {
 
 func TestProjectionUnderTwentySamplesIsLowConfidence(t *testing.T) {
 	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
-	h := start(t, dsnOnly(newDatabase(t)), meridianReturning(0.1, 0.3, now.Add(time.Hour), now.Add(84*time.Hour)))
+	h := start(t, dsnOnly(newDatabase(t)), claudeReturning(10, 30, now.Add(time.Hour), now.Add(84*time.Hour)))
 	h.eventually(t, hasWindows)
 	// Seed 8 samples spread over 8 days: 9 samples, 9 distinct days.
 	ctx := context.Background()
@@ -197,7 +197,7 @@ func TestProjectionForOpenCodeGoWindows(t *testing.T) {
 		time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC),
 	}
 	h, _ := startBoth(t,
-		meridianReturning(0.1, 0.2, now.Add(time.Hour), now.Add(time.Hour)),
+		claudeReturning(10, 20, now.Add(time.Hour), now.Add(time.Hour)),
 		openCodeGoReturning(50, 80, 10, resets), nil)
 	h.eventuallyAll(t, func(u map[string]upstream) bool { return len(u["opencode-go"].Windows) == 3 })
 
@@ -228,13 +228,11 @@ func TestProjectionForOpenCodeGoWindows(t *testing.T) {
 }
 
 func TestProjectionInRefreshBody(t *testing.T) {
-	h := startScheduled(t, &countingMeridian{util: 0.1})
+	h := startScheduled(t, &countingUpstream{util: 0.1})
 	h.clock.Advance(time.Minute)
 	now := h.clock.Now()
 	// 5h half elapsed at 80%; 7d has no resets_at, so it has no cycle to project.
-	h.stub.setBody(fmt.Sprintf(`{"buckets":[
-		{"type":"five_hour","utilization":0.8,"resetsAt":%d},
-		{"type":"seven_day","utilization":0.2,"resetsAt":null}]}`, now.Add(150*time.Minute).UnixMilli()))
+	h.stub.setBody(usageJSON(&win{80, ptr(now.Add(150 * time.Minute))}, &win{20, nil}, nil))
 
 	_, raw := h.refresh(t, "?upstream=claude")
 	var body struct {

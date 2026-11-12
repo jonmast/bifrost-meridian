@@ -1,6 +1,6 @@
 # Runbook: rotate Meridian's Claude setup-token
 
-Meridian holds two Claude credentials ([ADR 0004](../adr/0004-meridian-setup-token-for-inference-login-for-usage.md)). This runbook covers the inference one: a long-lived token from `claude setup-token`, held in the `meridian-claude-token` Secret (key `token`) and fed to Meridian as its one `MERIDIAN_PROFILES` setup-token profile. Rotate it before it expires, or when Meridian starts returning auth errors. The other is a `claude auth login` on the `meridian` PVC, used only for Claude usage; see [Log Meridian in for Claude usage](meridian-usage-login.md). Rotating the setup-token doesn't affect it.
+Meridian holds one Claude credential for inference ([ADR 0004](../adr/0004-meridian-setup-token-for-inference-login-for-usage.md)): a long-lived token from `claude setup-token`, held in the `meridian-claude-token` Secret (key `token`) and fed to Meridian as its one `MERIDIAN_PROFILES` setup-token profile. Rotate it before it expires, or when Meridian starts returning auth errors. Claude Quota uses a separate Claude Login that Sextant holds ([ADR 0009](../adr/0009-sextant-holds-the-claude-login-for-quota.md), [runbook](claude-login.md)). Rotating the setup-token doesn't affect it.
 
 1. **Mint a new token on the workstation:**
 

@@ -168,16 +168,18 @@ func startHub(t *testing.T, gateway *fakeGateway, configure ...func(*quota.Confi
 	dsn, _ := newDatabase(t)
 	gwSrv := httptest.NewServer(gateway)
 	t.Cleanup(gwSrv.Close)
-	meridian := httptest.NewServer(&countingMeridian{util: 0.1})
-	t.Cleanup(meridian.Close)
-	goSrv := httptest.NewServer(&countingMeridian{goFormat: true, util: 0.1})
+	claude := httptest.NewServer(&countingUpstream{util: 0.1})
+	t.Cleanup(claude.Close)
+	goSrv := httptest.NewServer(&countingUpstream{goFormat: true, util: 0.1})
 	t.Cleanup(goSrv.Close)
 
 	clock := &steppedClock{now: t0}
 	ctx, cancel := context.WithCancel(context.Background())
 	cfg := quota.Config{
 		DatabaseURL:       dsn,
-		MeridianURL:       meridian.URL,
+		MeridianURL:       claude.URL,
+		ClaudeAPIURL:      claude.URL,
+		ClaudeTokenURL:    claude.URL + tokenPath,
 		OpenCodeGoURL:     goSrv.URL,
 		BifrostURL:        gwSrv.URL,
 		BifrostSetupToken: setupToken,
@@ -191,6 +193,7 @@ func startHub(t *testing.T, gateway *fakeGateway, configure ...func(*quota.Confi
 		cancel()
 		t.Fatal(err)
 	}
+	seedLogin(t, dsn, longLivedLogin)
 	done := make(chan struct{})
 	go func() { svc.Run(ctx); close(done) }()
 	api := httptest.NewServer(svc.Handler())

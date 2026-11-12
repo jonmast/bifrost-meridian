@@ -176,6 +176,13 @@ func renderPanel(dashboardURL string) []byte {
 
 // handlePanel serves GET /: the session cache UI.
 func (s *Service) handlePanel(w http.ResponseWriter, r *http.Request) {
+	setPageHeaders(w)
+	_, _ = w.Write(s.panel)
+}
+
+// setPageHeaders locks a self-contained HTML page down to its own inline
+// script and style and same-origin fetches.
+func setPageHeaders(w http.ResponseWriter) {
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
@@ -184,7 +191,6 @@ func (s *Service) handlePanel(w http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'")
 	h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 	h.Set("Cross-Origin-Resource-Policy", "same-origin")
-	_, _ = w.Write(s.panel)
 }
 
 // validDashboardURL reports whether raw is an absolute http(s) URL.

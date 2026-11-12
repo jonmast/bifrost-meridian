@@ -182,7 +182,7 @@ func TestUsageSummaryReportsAFailingGateway(t *testing.T) {
 }
 
 func TestUsageSummaryReportsTheGatewaySourceOff(t *testing.T) {
-	h := start(t, dsnOnly(newDatabase(t)), &countingMeridian{util: 0.1})
+	h := start(t, dsnOnly(newDatabase(t)), &countingUpstream{util: 0.1})
 
 	var sum usageSummary
 	getJSON(t, h.api.URL+"/v1/usage/summary", http.StatusOK, &sum)

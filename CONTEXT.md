@@ -35,6 +35,10 @@ _Avoid_: calling it a "Plugin" unqualified
 An Upstream's own usage allowance for our subscription (e.g. Claude 5h/7d windows plus per-model weekly windows like 7d Fable, OpenCode Go rolling/weekly/monthly), set by the vendor. Not the Gateway's self-imposed budgets or rate limits.
 _Avoid_: budget, rate limit (those are Gateway governance)
 
+**Claude Login**:
+The full Claude account sign-in that the **Telemetry Hub** holds only to read Claude **Quota**. It renews itself, but it expires on a fixed date, so someone has to sign in again every few weeks. It is distinct from Meridian's setup-token, which serves inference and never expires that way.
+_Avoid_: usage login, credentials file
+
 **Telemetry Hub**:
 Sextant, the standalone service that keeps history the Gateway and Upstreams don't: each Upstream's **Quota** with projected exhaustion, and every request joined across the Gateway and Meridian.
 _Avoid_: Quota Service (its old name), quota plugin

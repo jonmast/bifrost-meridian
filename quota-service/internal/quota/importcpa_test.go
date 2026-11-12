@@ -167,7 +167,7 @@ func TestSeedShapesProjectionUntilTwentyOneNativeDays(t *testing.T) {
 	dsn, _ := newDatabase(t)
 	importCPA(t, writeCPAFixture(t), dsn)
 
-	h := start(t, dsn, meridianReturning(0.8, 0.2, reset5h, now.Add(84*time.Hour)))
+	h := start(t, dsn, claudeReturning(80, 20, reset5h, now.Add(84*time.Hour)))
 	h.eventually(t, hasWindows)
 
 	seeded := seededWindows(t, h)

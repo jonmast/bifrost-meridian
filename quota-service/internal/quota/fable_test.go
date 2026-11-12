@@ -1,17 +1,16 @@
 package quota_test
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 	"time"
 )
 
 func TestFablePollStoresAllThreeWindows(t *testing.T) {
-	h := startScheduled(t, &countingMeridian{body: `{"buckets":[
-		{"type":"five_hour","utilization":0.1,"resetsAt":1791136200289},
-		{"type":"seven_day","utilization":0.24,"resetsAt":1791414000289},
-		{"type":"seven_day_fable","utilization":0.27,"resetsAt":1791414000289}]}`})
+	h := startScheduled(t, &countingUpstream{body: usageJSON(
+		&win{10, ptr(time.UnixMilli(1791136200289))},
+		&win{24, ptr(time.UnixMilli(1791414000289))},
+		&win{27, ptr(time.UnixMilli(1791414000289))})})
 
 	claude := h.upstreamQuota(t, "claude")
 	if claude.LastError != nil {
@@ -30,7 +29,7 @@ func TestFablePollStoresAllThreeWindows(t *testing.T) {
 }
 
 func TestPollWithoutFableIsComplete(t *testing.T) {
-	h := startScheduled(t, &countingMeridian{util: 0.2})
+	h := startScheduled(t, &countingUpstream{util: 0.2})
 
 	claude := h.upstreamQuota(t, "claude")
 	if claude.LastError != nil {
@@ -42,10 +41,11 @@ func TestPollWithoutFableIsComplete(t *testing.T) {
 }
 
 func TestNullFableUtilizationIsSkippedSilently(t *testing.T) {
-	h := startScheduled(t, &countingMeridian{body: `{"buckets":[
-		{"type":"five_hour","utilization":0.1,"resetsAt":null},
-		{"type":"seven_day","utilization":0.2,"resetsAt":null},
-		{"type":"seven_day_fable","utilization":null,"resetsAt":1791414000289}]}`})
+	h := startScheduled(t, &countingUpstream{body: `{
+		"five_hour":{"utilization":10,"resets_at":null},
+		"seven_day":{"utilization":20,"resets_at":null},
+		"limits":[{"kind":"weekly_scoped","percent":null,"resets_at":"2026-10-04T23:00:00Z",
+			"scope":{"model":{"id":null,"display_name":"Fable"}}}]}`})
 
 	claude := h.upstreamQuota(t, "claude")
 	if claude.LastError != nil {
@@ -57,9 +57,7 @@ func TestNullFableUtilizationIsSkippedSilently(t *testing.T) {
 }
 
 func TestFableWithOneRequiredWindowIsDegraded(t *testing.T) {
-	h := startScheduled(t, &countingMeridian{body: `{"buckets":[
-		{"type":"five_hour","utilization":0.1,"resetsAt":null},
-		{"type":"seven_day_fable","utilization":0.27,"resetsAt":null}]}`})
+	h := startScheduled(t, &countingUpstream{body: usageJSON(&win{10, nil}, nil, &win{27, nil})})
 
 	claude := h.upstreamQuota(t, "claude")
 	if len(claude.Windows) != 2 || claude.Windows["7d_fable"].Utilization != 27 {
@@ -76,8 +74,7 @@ func TestFableWithOneRequiredWindowIsDegraded(t *testing.T) {
 }
 
 func TestOnlyFableFailsAndBacksOff(t *testing.T) {
-	h := startScheduled(t, &countingMeridian{body: `{"buckets":[
-		{"type":"seven_day_fable","utilization":0.27,"resetsAt":1791414000289}]}`})
+	h := startScheduled(t, &countingUpstream{body: usageJSON(nil, nil, &win{27, ptr(time.UnixMilli(1791414000289))})})
 
 	claude := h.upstreamQuota(t, "claude")
 	if len(claude.Windows) != 0 {
@@ -98,10 +95,8 @@ func TestOnlyFableFailsAndBacksOff(t *testing.T) {
 func TestFableIsProjected(t *testing.T) {
 	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
 	reset := now.Add(84 * time.Hour) // half the 7d window elapsed
-	h := start(t, dsnOnly(newDatabase(t)), &countingMeridian{body: fmt.Sprintf(`{"buckets":[
-		{"type":"five_hour","utilization":0.1,"resetsAt":%d},
-		{"type":"seven_day","utilization":0.2,"resetsAt":%d},
-		{"type":"seven_day_fable","utilization":0.8,"resetsAt":%d}]}`, now.Add(time.Hour).UnixMilli(), reset.UnixMilli(), reset.UnixMilli())})
+	h := start(t, dsnOnly(newDatabase(t)), &countingUpstream{body: usageJSON(
+		&win{10, ptr(now.Add(time.Hour))}, &win{20, &reset}, &win{80, &reset})})
 	h.eventually(t, func(u upstream) bool { return len(u.Windows) == 3 })
 
 	fable := h.projections(t)["7d_fable"]
