@@ -37,7 +37,7 @@ const panelDocument = `<!doctype html>
 @media(prefers-color-scheme:dark){:root{--bg:#171815;--surface:#22231f;--ink:#eeeadd;--muted:#aaa79e;--line:#41423b;--accent:#6fc0d2;--ok:#76c89a;--warn:#e8b45a;--bad:#f28d7c;--neutral:#77746a;--shadow:0 18px 60px rgba(0,0,0,.28)}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);min-height:100vh}button{font:inherit}
 .shell{max-width:1080px;margin:auto;padding:28px}
-.mast{margin-bottom:20px}.eyebrow{font:700 11px/1.2 ui-monospace,monospace;letter-spacing:.16em;text-transform:uppercase;color:var(--accent)}
+.mast{margin-bottom:20px}.nav{float:right;font-size:14px}.banner{background:var(--surface);border:1px solid var(--warn);border-radius:12px;padding:10px 14px;color:var(--warn);font-size:14px;margin:0 0 16px}.eyebrow{font:700 11px/1.2 ui-monospace,monospace;letter-spacing:.16em;text-transform:uppercase;color:var(--accent)}
 h1{font-size:clamp(26px,4.5vw,44px);line-height:.95;margin:8px 0 0;letter-spacing:-.03em}
 .card{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:20px;box-shadow:var(--shadow);margin-bottom:16px}
 .card h2{margin:0 0 12px}.hint{color:var(--muted);font-size:13px;line-height:1.5}
@@ -80,7 +80,8 @@ dl.breakdown dt{color:var(--muted)}dl.breakdown dd{margin:0;font-family:ui-monos
 </head>
 <body>
 <main class="shell">
-<header class="mast"><div class="eyebrow">Sextant · Telemetry Hub</div><h1>Session Cache</h1></header>
+<header class="mast"><nav class="nav"><a href="/claude/login">Claude Login</a></nav><div class="eyebrow">Sextant · Telemetry Hub</div><h1>Session Cache</h1></header>
+<p id="login-banner" class="banner" hidden></p>
 <div id="status" class="status" aria-live="polite"></div>
 <section id="sessions-view" class="view active" aria-label="Recent Sessions">
 <div class="card"><h2>Recent Sessions</h2><p class="hint">Most recent activity first. Click a Session to open its per-request cache chart. Rows refresh on page load; the cache countdown ticks live.</p>
@@ -155,7 +156,11 @@ async function openSession(sessionID,push){status("Loading Session\u2026");try{c
 function goBack(){if(history.state&&history.state.sessionID){history.back();return}history.replaceState(null,"",location.pathname+location.search);show("sessions-view");status("")}
 document.getElementById("back-button").addEventListener("click",goBack);
 window.addEventListener("popstate",()=>{const sessionID=(history.state&&history.state.sessionID)||hashSession();if(sessionID){openSession(sessionID,false);return}show("sessions-view");status("")});
+// The Claude Login expires on a fixed date; say so here too, not only in the
+// Clients, with the way to sign in again.
+async function loadLogin(){try{const login=await request("/claude/login/status");const message=!login.signed_in?"No Claude Login: Claude Quota is unavailable.":login.warning?login.warning+".":login.last_error?"Claude Quota polls are failing: "+login.last_error:"";if(!message)return;const banner=document.getElementById("login-banner"),link=document.createElement("a");link.href="/claude/login";link.textContent="Open the Claude Login page";banner.append(document.createTextNode(message+" "),link);banner.hidden=false}catch{}}
 setInterval(tick,1000);
+loadLogin();
 loadSessions().then(()=>{const initial=hashSession();if(initial){history.replaceState({sessionID:initial},"",location.hash);openSession(initial,false)}});
 })();
 </script>

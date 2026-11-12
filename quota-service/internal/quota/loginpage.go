@@ -154,7 +154,7 @@ const loginDocument = `<!doctype html>
 @media(prefers-color-scheme:dark){:root{--bg:#171815;--surface:#22231f;--ink:#eeeadd;--muted:#aaa79e;--line:#41423b;--accent:#6fc0d2;--ok:#76c89a;--warn:#e8b45a;--bad:#f28d7c;--shadow:0 18px 60px rgba(0,0,0,.28)}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);min-height:100vh}button,input{font:inherit}
 .shell{max-width:760px;margin:auto;padding:28px}
-.mast{margin-bottom:20px}.eyebrow{font:700 11px/1.2 ui-monospace,monospace;letter-spacing:.16em;text-transform:uppercase;color:var(--accent)}
+.mast{margin-bottom:20px}.nav{float:right;font-size:14px}.eyebrow{font:700 11px/1.2 ui-monospace,monospace;letter-spacing:.16em;text-transform:uppercase;color:var(--accent)}
 h1{font-size:clamp(26px,4.5vw,44px);line-height:.95;margin:8px 0 0;letter-spacing:-.03em}
 .card{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:20px;box-shadow:var(--shadow);margin-bottom:16px}
 .card h2{margin:0 0 12px}.hint{color:var(--muted);font-size:13px;line-height:1.5}
@@ -170,7 +170,7 @@ ol{padding-left:20px;line-height:1.7}
 </head>
 <body>
 <main class="shell">
-<header class="mast"><div class="eyebrow">Sextant · Telemetry Hub</div><h1>Claude Login</h1></header>
+<header class="mast"><nav class="nav"><a href="/">&#8592; Session Cache</a></nav><div class="eyebrow">Sextant · Telemetry Hub</div><h1>Claude Login</h1></header>
 <div class="card"><h2>Current Login</h2><p class="hint">Sextant reads Claude Quota with this Login and renews its access token itself. The Login itself still expires: sign in again before then. Requests to Claude don't use it.</p><dl id="login"></dl></div>
 <div class="card"><h2>Sign in</h2>
 <ol><li><button class="button" type="button" id="start">Start sign-in</button> <a id="authorize" href="#" target="_blank" rel="noopener noreferrer" hidden>Open Claude's sign-in page</a></li>
