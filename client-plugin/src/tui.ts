@@ -7,6 +7,7 @@ import {
   errorMessage,
   refreshQuota,
   verdictTracker,
+  warningTracker,
   type QuotaBody,
 } from "@jonmast/bifrost-client-shared/quota"
 import { registerCacheWidget } from "./cache-widget.js"
@@ -39,15 +40,16 @@ export function readQuotaOptions(input?: Record<string, unknown>): QuotaOptions 
 type Context = Pick<Plugin.Context, "options" | "keymap" | "ui" | "data" | "theme">
 
 /**
- * The TUI half of the Client Plugin: the Quota command, the verdict-change
- * toast and the cache widget. It never touches a request hook, so Sextant
- * can't delay or fail a chat request.
+ * The TUI half of the Client Plugin: the Quota command, the verdict-change and
+ * warning toasts and the cache widget. It never touches a request hook, so
+ * Sextant can't delay or fail a chat request.
  */
 export const clientPluginTui = {
   id: "opencode-bifrost.quota",
   setup: (ctx: Context) => {
     const options = readQuotaOptions(ctx.options)
     const verdicts = verdictTracker()
+    const warnings = warningTracker()
     let disposed = false
 
     const observe = (ticket: number, body: QuotaBody) => {
@@ -57,6 +59,13 @@ export const clientPluginTui = {
           title: "Quota",
           message: `${change.upstream} ${change.window}: ${change.from} → ${change.to}`,
           variant: changeSeverity(change),
+        })
+      }
+      for (const warning of warnings.observe(ticket, body)) {
+        ctx.ui.toast.show({
+          title: "Quota",
+          message: `${warning.upstream}: ${warning.text}`,
+          variant: "warning",
         })
       }
     }

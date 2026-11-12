@@ -74,6 +74,9 @@ export function QuotaDialog(props: { theme: Theme; data: QuotaDialogData }): JSX
             <text fg={t.text.action.primary.base} attributes={TextAttributes.BOLD}>
               {name}
             </text>
+            <Show when={upstream?.warning}>
+              {(warning) => <text fg={t.text.feedback.warning.base}>{`  warning: ${warning()}`}</text>}
+            </Show>
             <Show when={upstream?.last_error}>
               {(error) => <text fg={t.text.feedback.error.base}>{`  last error: ${error()}`}</text>}
             </Show>

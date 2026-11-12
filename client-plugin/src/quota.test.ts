@@ -6,6 +6,7 @@ import {
   eventually,
   liveQuotaBody,
   quotaBody as body,
+  QUOTA_WARNING as WARNING,
   stubQuota,
   usageSummaryBody,
 } from "@jonmast/bifrost-client-shared/testing"
@@ -134,6 +135,18 @@ describe("Quota command", () => {
     expect(shown).toMatch(/weekly .*\[stale\]/)
   })
 
+  test("shows an Upstream's warning", async () => {
+    const quota = stub()
+    quota.state.body.upstreams.claude!.warning = WARNING
+    cleanups.push(quota.stop)
+    const tui = fakeTui({ quotaURL: quota.url, quotaPollMs: 0 })
+    await startTui(tui)
+
+    await tui.run()
+
+    expect(await tui.shown()).toContain("warning: Claude login expires")
+  })
+
   test("still shows the latest data when the refresh fails", async () => {
     const quota = stub()
     quota.state.refreshStatus = 500
@@ -218,6 +231,42 @@ describe("verdict-change toast", () => {
     quota.state.body = body({ goWeekly: "will_exhaust" })
     await tui.run()
     expect(tui.toasts.map((t) => t.message)).toEqual(["opencode-go weekly: on_track → will_exhaust"])
+  })
+
+  test("toasts each new warning once", async () => {
+    const quota = stubQuota()
+    quota.state.body.upstreams.claude!.warning = WARNING
+    cleanups.push(quota.stop)
+    const tui = fakeTui({ quotaURL: quota.url, quotaPollMs: 20 })
+    await startTui(tui)
+
+    await eventually(() => expect(tui.toasts).toHaveLength(1))
+    expect(tui.toasts[0]).toMatchObject({ title: "Quota", message: `claude: ${WARNING}`, variant: "warning" })
+
+    // The unchanged warning holds: no further toasts.
+    await Bun.sleep(100)
+    expect(tui.toasts).toHaveLength(1)
+
+    const expired = WARNING.replace("expires", "expired")
+    quota.state.body = body()
+    quota.state.body.upstreams.claude!.warning = expired
+    await eventually(() => expect(tui.toasts).toHaveLength(2))
+    expect(tui.toasts[1]!.message).toBe(`claude: ${expired}`)
+  })
+
+  test("the command's reading also fires the warning toast", async () => {
+    const quota = stubQuota()
+    cleanups.push(quota.stop)
+    const tui = fakeTui({ quotaURL: quota.url, quotaPollMs: 0 })
+    await startTui(tui)
+
+    await tui.run()
+    expect(tui.toasts).toHaveLength(0)
+
+    quota.state.body = body()
+    quota.state.body.upstreams.claude!.warning = WARNING
+    await tui.run()
+    expect(tui.toasts.map((t) => t.message)).toEqual([`claude: ${WARNING}`])
   })
 })
 

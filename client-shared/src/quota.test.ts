@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { refreshQuota, renderQuota, verdictChanges, verdictsOf, verdictTracker } from "./quota.js"
-import { QUOTA_NOW as NOW, quotaBody as body, stubQuota } from "./testing.js"
+import {
+  refreshQuota,
+  renderQuota,
+  verdictChanges,
+  verdictsOf,
+  verdictTracker,
+  warningTracker,
+  type QuotaBody,
+} from "./quota.js"
+import { QUOTA_NOW as NOW, QUOTA_WARNING as WARNING, quotaBody as body, stubQuota } from "./testing.js"
 
 const cleanups: Array<() => unknown> = []
 afterEach(async () => {
@@ -73,6 +81,37 @@ describe("verdictTracker", () => {
   })
 })
 
+describe("warningTracker", () => {
+  const warned = (warning?: string | null) => {
+    const b = body()
+    b.upstreams.claude!.warning = warning
+    return b
+  }
+  const observeAll = (...readings: QuotaBody[]) => {
+    const tracker = warningTracker()
+    let ticket = 0
+    return readings.flatMap((r) => tracker.observe(++ticket, r).map((w) => `${w.upstream}: ${w.text}`))
+  }
+
+  test("announces each distinct warning once", () => {
+    expect(observeAll(warned(WARNING), warned(WARNING), warned(WARNING))).toEqual([`claude: ${WARNING}`])
+  })
+
+  test("announces a changed warning, but not one that comes back unchanged", () => {
+    const expired = WARNING.replace("expires", "expired")
+    expect(observeAll(warned(WARNING), warned(expired), warned(), warned(WARNING), warned(expired))).toEqual([
+      `claude: ${WARNING}`,
+      `claude: ${expired}`,
+    ])
+  })
+
+  test("drops a reading older than the last one observed", () => {
+    const tracker = warningTracker()
+    expect(tracker.observe(2, warned(WARNING))).toHaveLength(1)
+    expect(tracker.observe(1, warned(WARNING.replace("expires", "expired")))).toEqual([])
+  })
+})
+
 describe("renderQuota", () => {
   test("renders reset and exhaustion times relative to now", () => {
     const text = renderQuota({ body: body(), fresh: true }, NOW)
@@ -84,6 +123,13 @@ describe("renderQuota", () => {
     const b = body()
     b.upstreams.claude!.windows["5h"]!.seeded = true
     expect(renderQuota({ body: b, fresh: true }, NOW)).toMatch(/5h: .*\[seeded\]/)
+  })
+
+  test("renders an Upstream's warning after its name and before its last error", () => {
+    const b = body()
+    b.upstreams.claude!.warning = WARNING
+    b.upstreams.claude!.last_error = "boom"
+    expect(renderQuota({ body: b, fresh: true }, NOW)).toContain(`claude\n  warning: ${WARNING}\n  last error: boom\n`)
   })
 
   test("says when an Upstream has no readings yet", () => {

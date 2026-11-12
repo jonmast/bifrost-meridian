@@ -28,6 +28,7 @@ import {
   refreshQuota,
   renderQuota,
   verdictTracker,
+  warningTracker,
   type QuotaBody,
   type QuotaReading,
 } from "@jonmast/bifrost-client-shared/quota"
@@ -294,9 +295,10 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
   }
 }
 
-/** Quota is shown on demand and polled for verdict changes, never on the request path. */
+/** Quota is shown on demand and polled for verdict changes and warnings, never on the request path. */
 function quotaFeature(pi: ExtensionAPI, options: ExtensionOptions) {
   const verdicts = verdictTracker()
+  const warnings = warningTracker()
   let current: ExtensionContext | undefined
   let timer: ReturnType<typeof setInterval> | undefined
 
@@ -304,6 +306,10 @@ function quotaFeature(pi: ExtensionAPI, options: ExtensionOptions) {
     for (const change of verdicts.observe(ticket, body)) {
       if (!ctx?.hasUI) continue
       ctx.ui.notify(`Quota: ${change.upstream} ${change.window}: ${change.from} → ${change.to}`, changeSeverity(change))
+    }
+    for (const warning of warnings.observe(ticket, body)) {
+      if (!ctx?.hasUI) continue
+      ctx.ui.notify(`Quota: ${warning.upstream}: ${warning.text}`, "warning")
     }
   }
 

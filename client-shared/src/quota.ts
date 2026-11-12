@@ -23,6 +23,10 @@ export type QuotaWindow = {
 
 export type QuotaUpstream = {
   last_error: string | null
+  /** Something to tell the user that isn't an error, e.g. a login that expires; stable while the situation holds. */
+  warning?: string | null
+  /** When the Upstream's login expires; informational, and unset when unknown. */
+  login_expires_at?: string | null
   windows: Record<string, QuotaWindow>
 }
 
@@ -183,6 +187,39 @@ export function changeSeverity(change: VerdictChange): "info" | "warning" | "err
   return change.to === "on_track" ? "info" : change.to === "will_exhaust" ? "error" : "warning"
 }
 
+/** A warning an Upstream reports, and which Upstream reported it. */
+export type QuotaWarning = { upstream: string; text: string }
+
+/**
+ * Remembers the warnings each Upstream has reported and reports the ones it
+ * hasn't yet. The text is stable while the situation holds (it carries an
+ * absolute time, not a countdown), so a changed text is a new warning and one
+ * that disappears and comes back unchanged isn't. `observe` takes the reading's
+ * ticket from `verdictTracker`, so a slow poll can't announce a warning after a
+ * newer reading.
+ */
+export function warningTracker() {
+  const announced = new Map<string, Set<string>>()
+  let observed = 0
+  return {
+    observe: (ticket: number, body: QuotaBody): QuotaWarning[] => {
+      if (ticket < observed) return []
+      observed = ticket
+      const warnings: QuotaWarning[] = []
+      for (const [upstream, info] of Object.entries(body.upstreams)) {
+        const text = info?.warning
+        if (typeof text !== "string" || text === "") continue
+        const texts = announced.get(upstream) ?? new Set<string>()
+        if (texts.has(text)) continue
+        texts.add(text)
+        announced.set(upstream, texts)
+        warnings.push({ upstream, text })
+      }
+      return warnings
+    },
+  }
+}
+
 function splitKey(key: string) {
   const i = key.lastIndexOf("/")
   return i < 0 ? [key] : [key.slice(0, i), key.slice(i + 1)]
@@ -198,6 +235,7 @@ export function renderQuota(reading: QuotaReading, now = new Date()): string {
   for (const [name, upstream] of upstreams) {
     if (lines.length > 0) lines.push("")
     lines.push(name)
+    if (upstream?.warning) lines.push(`  warning: ${upstream.warning}`)
     if (upstream?.last_error) lines.push(`  last error: ${upstream.last_error}`)
     const windows = Object.entries(upstream?.windows ?? {})
     if (windows.length === 0) lines.push("  no readings yet")

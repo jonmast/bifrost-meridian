@@ -91,6 +91,7 @@ export class QuotaOverlay implements Component {
     if (upstreams.length === 0) lines.push(t.fg("muted", "No Upstreams reported."))
     for (const [name, upstream] of upstreams) {
       lines.push("", t.bold(t.fg("accent", name)))
+      if (upstream?.warning) lines.push(t.fg("warning", `  warning: ${upstream.warning}`))
       if (upstream?.last_error) lines.push(t.fg("error", `  last error: ${upstream.last_error}`))
       const windows = Object.entries(upstream?.windows ?? {})
       if (windows.length === 0) lines.push(t.fg("muted", "  no readings yet"))

@@ -11,6 +11,7 @@ import {
   eventually,
   liveQuotaBody,
   quotaBody,
+  QUOTA_WARNING as WARNING,
   sessionCacheBody,
   stubPocketID,
   stubQuota,
@@ -724,6 +725,15 @@ describe("Quota", () => {
     expect(shown).toMatch(/weekly .*\[stale\]/)
   })
 
+  test("the overlay shows an Upstream's warning", async () => {
+    const { quota, agentDir, options } = setup()
+    quota.state.body.upstreams.claude!.warning = WARNING
+    const pi = await load({ agentDir, options })
+    void pi.runCommand("quota")
+    await eventually(() => expect(pi.overlays).toHaveLength(1))
+    expect(pi.shown().join("\n")).toContain("warning: Claude login expires")
+  })
+
   test("the overlay still shows the latest data when the refresh fails", async () => {
     const { quota, agentDir, options } = setup()
     quota.state.refreshStatus = 500
@@ -803,6 +813,25 @@ describe("Quota", () => {
       expect(pi.notifications).toContainEqual({ message: "Quota: claude 5h: on_track → will_exhaust", type: "error" }),
     )
     expect(pi.notifications).toHaveLength(1)
+  })
+
+  test("notifies each new warning once", async () => {
+    const { quota, agentDir, options } = setup()
+    quota.state.body.upstreams.claude!.warning = WARNING
+    const pi = await load({ agentDir, options: { ...options, quotaPollMs: 20 } })
+    await pi.startSession("ses_1")
+    await eventually(() => expect(pi.notifications).toHaveLength(1))
+    expect(pi.notifications[0]).toEqual({ message: `Quota: claude: ${WARNING}`, type: "warning" })
+
+    // The unchanged warning holds: no further notifications.
+    await Bun.sleep(60)
+    expect(pi.notifications).toHaveLength(1)
+
+    const expired = WARNING.replace("expires", "expired")
+    quota.state.body = quotaBody()
+    quota.state.body.upstreams.claude!.warning = expired
+    await eventually(() => expect(pi.notifications).toHaveLength(2))
+    expect(pi.notifications[1]).toEqual({ message: `Quota: claude: ${expired}`, type: "warning" })
   })
 
   test("doesn't poll Quota without a UI to notify", async () => {

@@ -7,6 +7,9 @@ import type { QuotaBody, UsageSummary } from "./quota.js"
 
 export const QUOTA_RESETS = "2026-09-27T15:00:00Z"
 export const QUOTA_NOW = new Date("2026-09-27T12:30:00Z")
+/** A warning Sextant reports while the Claude login nears its expiry. */
+export const QUOTA_WARNING =
+  "Claude login expires Sun Nov 29 17:40 EST; sign in again at https://quota.homelab.jonmast.com/claude/login"
 
 /** A `GET /v1/quota` body with a Claude 5h window and a stale Go weekly window. */
 export function quotaBody(
