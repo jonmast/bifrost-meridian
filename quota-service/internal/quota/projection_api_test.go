@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"testing"
 	"time"
@@ -97,6 +98,10 @@ func num[T int64 | float64](p *T) string {
 	return fmt.Sprint(*p)
 }
 
+func near(p *float64, want float64) bool {
+	return p != nil && math.Abs(*p-want) <= 1e-9
+}
+
 func TestProjectionVerdicts(t *testing.T) {
 	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
 	reset5h := now.Add(150 * time.Minute) // half the 5h window elapsed
@@ -111,18 +116,20 @@ func TestProjectionVerdicts(t *testing.T) {
 	if str(fast.Verdict) != "will_exhaust" || str(fast.Confidence) != "low" {
 		t.Fatalf("5h verdict = %s, confidence = %s; want will_exhaust, low", str(fast.Verdict), str(fast.Confidence))
 	}
-	// Uniform pace: 80% in 150 min reaches 100% 37.5 min later.
-	want := now.Add(37*time.Minute + 30*time.Second)
+	// Uniform damped pace: 80 / (0.5 + 0.05) per cycle, so the remaining 20%
+	// takes 0.1375 of the 5h window, 41.25 min.
+	want := now.Add(41*time.Minute + 15*time.Second)
 	if fast.ProjectedExhaustion == nil || !fast.ProjectedExhaustion.Equal(want) {
 		t.Fatalf("5h projected_exhaustion = %v, want %v", fast.ProjectedExhaustion, want)
 	}
 	if !fast.ProjectedExhaustion.Before(reset5h) {
 		t.Fatalf("5h projected_exhaustion %v not before resets_at %v", fast.ProjectedExhaustion, reset5h)
 	}
-	// Uniform basis: the expected pace is the clock, so 80% at half time projects to 160% either way.
+	// Uniform basis: the expected pace is the clock, so 80% at half time is
+	// 160% on the naive clock ratio and 80 × 21/11 damped.
 	if str(fast.Basis) != "uniform" || num(fast.ElapsedFraction) != "0.5" || num(fast.ExpectedFraction) != "0.5" ||
-		num(fast.ProjectedUsedPercent) != "160" || num(fast.NaiveProjectedPercent) != "160" || num(fast.WindowSeconds) != "18000" {
-		t.Fatalf("5h basis %s, elapsed %s, expected %s, projected %s, naive %s, window_seconds %s; want uniform, 0.5, 0.5, 160, 160, 18000",
+		!near(fast.ProjectedUsedPercent, 80.0*21/11) || num(fast.NaiveProjectedPercent) != "160" || num(fast.WindowSeconds) != "18000" {
+		t.Fatalf("5h basis %s, elapsed %s, expected %s, projected %s, naive %s, window_seconds %s; want uniform, 0.5, 0.5, 152.73, 160, 18000",
 			str(fast.Basis), num(fast.ElapsedFraction), num(fast.ExpectedFraction),
 			num(fast.ProjectedUsedPercent), num(fast.NaiveProjectedPercent), num(fast.WindowSeconds))
 	}
@@ -203,11 +210,12 @@ func TestProjectionForOpenCodeGoWindows(t *testing.T) {
 
 	windows := h.projectionsFor(t, "opencode-go")
 	weekly := windows["weekly"]
-	// Uniform pace: 80% in 84h reaches 100% 21h later.
+	// Uniform damped pace: 80% at half time reaches 100% 0.1375 of the
+	// window (23.1h) later.
 	if str(weekly.Verdict) != "will_exhaust" || str(weekly.Confidence) != "low" {
 		t.Fatalf("weekly verdict = %s, confidence = %s", str(weekly.Verdict), str(weekly.Confidence))
 	}
-	if want := now.Add(21 * time.Hour); weekly.ProjectedExhaustion == nil || !weekly.ProjectedExhaustion.Equal(want) {
+	if want := now.Add(23*time.Hour + 6*time.Minute); weekly.ProjectedExhaustion == nil || !weekly.ProjectedExhaustion.Equal(want) {
 		t.Fatalf("weekly projected_exhaustion = %v, want %v", weekly.ProjectedExhaustion, want)
 	}
 	if num(weekly.WindowSeconds) != "604800" {
@@ -246,8 +254,8 @@ func TestProjectionInRefreshBody(t *testing.T) {
 	windows := body.Upstreams["claude"].Windows
 	fast := windows["5h"]
 	if str(fast.Verdict) != "will_exhaust" || str(fast.Basis) != "uniform" || num(fast.ElapsedFraction) != "0.5" ||
-		num(fast.ProjectedUsedPercent) != "160" || num(fast.WindowSeconds) != "18000" {
-		t.Fatalf("5h verdict %s, basis %s, elapsed %s, projected %s, window_seconds %s; want will_exhaust, uniform, 0.5, 160, 18000",
+		!near(fast.ProjectedUsedPercent, 80.0*21/11) || num(fast.WindowSeconds) != "18000" {
+		t.Fatalf("5h verdict %s, basis %s, elapsed %s, projected %s, window_seconds %s; want will_exhaust, uniform, 0.5, 152.73, 18000",
 			str(fast.Verdict), str(fast.Basis), num(fast.ElapsedFraction), num(fast.ProjectedUsedPercent), num(fast.WindowSeconds))
 	}
 	if slow := windows["7d"]; !unprojected(slow) {

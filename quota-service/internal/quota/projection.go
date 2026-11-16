@@ -12,7 +12,9 @@ import (
 // the naive wall-clock ratio.
 //
 // Unlike CPA, the profile is built from the rise in polled utilization between
-// consecutive samples of a window, not from per-request token counts.
+// consecutive samples of a window, not from per-request token counts, and the
+// observed pace is damped early in a cycle (projectionWarmup), where CPA
+// extrapolates it as is.
 
 const (
 	basisProfile = "profile"
@@ -39,6 +41,12 @@ const (
 	// profileHistory is how far back samples feed the profile (the 35-day
 	// sample retention).
 	profileHistory = 35 * 24 * time.Hour
+
+	// projectionWarmup is a pseudo-elapsed stretch of idle, in expected-fraction
+	// units, added before the observed pace is extrapolated. It shrinks the pace
+	// toward zero while little of the cycle is behind us, so an early burst
+	// doesn't project to hundreds of percent, and fades out as the cycle fills.
+	projectionWarmup = 0.05
 )
 
 // windowSpan returns the cycle start for a window given its reset instant.
@@ -51,8 +59,8 @@ var windowSpan = map[string]func(reset time.Time) time.Time{
 	"monthly":  func(r time.Time) time.Time { return r.AddDate(0, -1, 0) },
 }
 
-// uniformRates is the flat shape backing the uniform basis: it collapses the
-// projection exactly to the naive clock-ratio method.
+// uniformRates is the flat shape backing the uniform basis: it makes the
+// expected fraction the elapsed fraction.
 var uniformRates = func() [2][24]float64 {
 	var rates [2][24]float64
 	for d := range rates {
@@ -269,8 +277,10 @@ func verdictFor(projected float64) string {
 
 // computeWindowProjection projects one window from its latest reading. It
 // returns nil when the window has no fixed cycle or no reset instant. The
-// uniform basis sets the expected fraction to the elapsed fraction, so the
-// projection collapses exactly to the naive clock-ratio method.
+// uniform basis sets the expected fraction to the elapsed fraction; the
+// projection is still damped by projectionWarmup, so it sits below the
+// undamped naive clock ratio mid-cycle and meets it at the cycle's start and
+// reset.
 func computeWindowProjection(window string, used float64, resetsAt *time.Time, profile *usageProfile, now time.Time, loc *time.Location) *windowProjection {
 	span, ok := windowSpan[window]
 	if !ok || resetsAt == nil {
@@ -301,11 +311,14 @@ func computeWindowProjection(window string, used float64, resetsAt *time.Time, p
 		}
 	}
 
-	// used × (expected cycle total) / (expected so far); when nothing was
-	// expected yet the pace is unknowable and the level itself is reported.
+	// The level plus the rest of the cycle at the damped pace (usage per unit
+	// of expected fraction). Near the reset this tends to the level itself.
+	// When nothing was expected yet the pace is unknowable and the level
+	// itself is reported.
+	pace := used / (expectedFraction + projectionWarmup)
 	projected := used
 	if expectedFraction > 0 {
-		projected = used / expectedFraction
+		projected = used + (1-expectedFraction)*pace
 	}
 	naive := used
 	if elapsedFraction > 0 {
@@ -324,10 +337,10 @@ func computeWindowProjection(window string, used float64, resetsAt *time.Time, p
 	}
 	if projected > 100 && used > 0 {
 		// Consumption is modeled as proportional to the expected-consumption
-		// integral, so 100% falls where the integral reaches (100/used) times
-		// its value at now; walk the remainder forward from now.
-		soFar := integrateRates(rates, start, clamped, loc)
-		needed := soFar * (100 - used) / used
+		// integral at the damped pace, so the remaining (100 − used) needs
+		// (100 − used)/pace of the cycle's total; walk it forward from now.
+		total := integrateRates(rates, start, resetAt, loc)
+		needed := total * (100 - used) / pace
 		projection.ProjectedExhaustionAt = projectedExhaustion(rates, clamped, resetAt, loc, needed)
 	}
 	return projection

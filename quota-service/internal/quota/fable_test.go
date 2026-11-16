@@ -103,8 +103,9 @@ func TestFableIsProjected(t *testing.T) {
 	if str(fable.Verdict) != "will_exhaust" || str(fable.Confidence) != "low" {
 		t.Fatalf("7d_fable verdict = %s, confidence = %s; want will_exhaust, low", str(fable.Verdict), str(fable.Confidence))
 	}
-	// Uniform pace: 80% in 84h reaches 100% 21h later.
-	if want := now.Add(21 * time.Hour); fable.ProjectedExhaustion == nil || !fable.ProjectedExhaustion.Equal(want) {
+	// Uniform damped pace: 80% at half time reaches 100% 0.1375 of the
+	// window (23.1h) later.
+	if want := now.Add(23*time.Hour + 6*time.Minute); fable.ProjectedExhaustion == nil || !fable.ProjectedExhaustion.Equal(want) {
 		t.Fatalf("7d_fable projected_exhaustion = %v, want %v", fable.ProjectedExhaustion, want)
 	}
 }

@@ -175,9 +175,9 @@ func TestSeedShapesProjectionUntilTwentyOneNativeDays(t *testing.T) {
 	if !fast.Seeded || str(fast.Confidence) != "medium" {
 		t.Fatalf("5h seeded = %v, confidence = %s; want true, medium (31 days capped while seeded)", fast.Seeded, str(fast.Confidence))
 	}
-	// Uniform pace would hit 100% exactly 37.5 min from now; the seed's
+	// Uniform pace would hit 100% exactly 41.25 min from now; the seed's
 	// hour-rising weekday shape moves that.
-	if uniform := now.Add(37*time.Minute + 30*time.Second); fast.ProjectedExhaustion == nil || fast.ProjectedExhaustion.Equal(uniform) {
+	if uniform := now.Add(41*time.Minute + 15*time.Second); fast.ProjectedExhaustion == nil || fast.ProjectedExhaustion.Equal(uniform) {
 		t.Fatalf("5h projected_exhaustion = %v, want a non-uniform projection", fast.ProjectedExhaustion)
 	}
 	if !seeded["7d"].Seeded {

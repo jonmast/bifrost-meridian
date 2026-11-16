@@ -46,18 +46,21 @@ func within(d, tolerance time.Duration) bool {
 	return d <= tolerance
 }
 
-func TestUniformBasisCollapsesToNaiveClockRatio(t *testing.T) {
+func TestUniformBasisDampsNaiveClockRatio(t *testing.T) {
 	now := time.Date(2026, 9, 3, 12, 0, 0, 0, time.UTC) // half the cycle elapsed
+	// At half time the damped pace is used / 0.55, so the projection is
+	// used + 0.5 × used / 0.55 = used × 21/11.
 	cases := []struct {
 		name           string
 		used           float64
 		wantVerdict    string
 		wantExhaustion *time.Time
 	}{
-		{"on track", 40, "on_track", nil},
-		{"tight lower bound", 45, "tight", nil},
-		{"exactly 100 resets before crossing", 50, "tight", nil},
-		{"will exhaust", 60, "will_exhaust", utcMinute(2026, 9, 5, 20, 0)},
+		{"on track", 45, "on_track", nil},
+		{"tight", 48, "tight", nil},
+		{"naive 100 is damped below it", 50, "tight", nil},
+		// 100% at 0.5 + 40 × 0.55 / 60 of the cycle: 145.6 h in.
+		{"will exhaust", 60, "will_exhaust", utcMinute(2026, 9, 6, 1, 36)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -74,8 +77,8 @@ func TestUniformBasisCollapsesToNaiveClockRatio(t *testing.T) {
 			if projection.ExpectedFraction != projection.ElapsedFraction {
 				t.Fatalf("expected_fraction = %v, elapsed_fraction = %v; want exact equality", projection.ExpectedFraction, projection.ElapsedFraction)
 			}
-			if projection.ProjectedUsedPercent != projection.NaiveProjectedPercent {
-				t.Fatalf("projected = %v, naive = %v; want exact equality", projection.ProjectedUsedPercent, projection.NaiveProjectedPercent)
+			if want := tc.used * 21 / 11; math.Abs(projection.ProjectedUsedPercent-want) > 1e-9 {
+				t.Fatalf("projected = %v, want %v", projection.ProjectedUsedPercent, want)
 			}
 			if projection.NaiveProjectedPercent != tc.used*2 {
 				t.Fatalf("naive = %v, want %v", projection.NaiveProjectedPercent, tc.used*2)
@@ -91,6 +94,89 @@ func TestUniformBasisCollapsesToNaiveClockRatio(t *testing.T) {
 				t.Fatalf("exhaustion = %v, want %v", projection.ProjectedExhaustionAt, tc.wantExhaustion)
 			}
 		})
+	}
+}
+
+func TestEarlyBurstIsDampedButSustainedPaceStillExhausts(t *testing.T) {
+	reset := time.Date(2026, 9, 1, 17, 0, 0, 0, time.UTC)
+	// 5% three minutes into a 5h window: the clock ratio says 500%.
+	early := computeWindowProjection("5h", 5, &reset, nil, reset.Add(-5*time.Hour+3*time.Minute), time.UTC)
+	if early == nil {
+		t.Fatal("projection = nil")
+	}
+	if math.Abs(early.NaiveProjectedPercent-500) > 1e-9 {
+		t.Fatalf("naive = %v, want 500 (raw clock ratio)", early.NaiveProjectedPercent)
+	}
+	// 5 + 0.99 × 5 / (0.01 + 0.05)
+	if math.Abs(early.ProjectedUsedPercent-87.5) > 1e-9 || early.Verdict != "on_track" || early.ProjectedExhaustionAt != nil {
+		t.Fatalf("early burst: projected = %v, verdict = %q, exhaustion = %v; want 87.5, on_track, nil",
+			early.ProjectedUsedPercent, early.Verdict, early.ProjectedExhaustionAt)
+	}
+
+	// 50% two hours in (40% elapsed) is a pace that has had time to count.
+	late := computeWindowProjection("5h", 50, &reset, nil, reset.Add(-3*time.Hour), time.UTC)
+	if late == nil {
+		t.Fatal("projection = nil")
+	}
+	// 50 + 0.6 × 50 / (0.4 + 0.05)
+	if want := 50 + 0.6*50/0.45; math.Abs(late.ProjectedUsedPercent-want) > 1e-9 || late.Verdict != "will_exhaust" {
+		t.Fatalf("sustained pace: projected = %v, verdict = %q; want %v, will_exhaust", late.ProjectedUsedPercent, late.Verdict, want)
+	}
+}
+
+func TestProjectedExhaustionFollowsDampedPace(t *testing.T) {
+	now := time.Date(2026, 9, 1, 18, 0, 0, 0, time.UTC) // 42 of 168 hours: a quarter elapsed
+	projection := project(30, nil, now)
+	if projection == nil || projection.Verdict != "will_exhaust" {
+		t.Fatalf("projection = %#v, want will_exhaust", projection)
+	}
+	// Pace 30 / (0.25 + 0.05) = 100 per cycle, so 30 + 0.75 × 100 = 105.
+	if math.Abs(projection.ProjectedUsedPercent-105) > 1e-9 {
+		t.Fatalf("projected = %v, want 105", projection.ProjectedUsedPercent)
+	}
+	// The remaining 70% takes 0.7 of the cycle at that pace: 100% falls at
+	// 0.95 of it, 159.6 h in, not at the clock ratio's 0.25 × 100/30.
+	want := cycleStart.Add(time.Duration(0.95 * 168 * float64(time.Hour)))
+	if projection.ProjectedExhaustionAt == nil || !within(projection.ProjectedExhaustionAt.Sub(want), time.Second) {
+		t.Fatalf("exhaustion = %v, want %v", projection.ProjectedExhaustionAt, want)
+	}
+}
+
+func TestNothingExpectedYetReportsTheLevel(t *testing.T) {
+	// A weekday-workday profile and Monday 03:00: three hours into the cycle,
+	// none of them expected to see use.
+	profile := &usageProfile{recordsSeen: 20, distinctDays: 25}
+	for hour := 9; hour < 17; hour++ {
+		profile.rates[0][hour] = 1
+	}
+	projection := project(5, profile, cycleStart.Add(3*time.Hour))
+	if projection == nil || projection.Basis != "profile" || projection.ExpectedFraction != 0 {
+		t.Fatalf("projection = %#v, want profile basis with expected_fraction 0", projection)
+	}
+	if projection.ProjectedUsedPercent != 5 || projection.Verdict != "on_track" || projection.ProjectedExhaustionAt != nil {
+		t.Fatalf("projected = %v, verdict = %q, exhaustion = %v; want 5, on_track, nil",
+			projection.ProjectedUsedPercent, projection.Verdict, projection.ProjectedExhaustionAt)
+	}
+}
+
+func TestVerdictThresholds(t *testing.T) {
+	for projected, want := range map[float64]string{
+		89.99:  "on_track",
+		90:     "tight",
+		100:    "tight",
+		100.01: "will_exhaust",
+	} {
+		if got := verdictFor(projected); got != want {
+			t.Errorf("verdictFor(%v) = %q, want %q", projected, got, want)
+		}
+	}
+}
+
+func TestExactlyHundredAtResetIsTight(t *testing.T) {
+	// At the reset nothing of the cycle remains, so the projection is the level.
+	projection := project(100, nil, cycleReset)
+	if projection == nil || projection.ProjectedUsedPercent != 100 || projection.Verdict != "tight" || projection.ProjectedExhaustionAt != nil {
+		t.Fatalf("projection = %#v, want projected 100, tight, no exhaustion", projection)
 	}
 }
 
@@ -146,8 +232,12 @@ func TestColdStartForcesUniformBasis(t *testing.T) {
 				t.Fatalf("confidence = %q, want %q", projection.Confidence, wantConfidence)
 			}
 			if tc.wantBasis == "uniform" {
-				if projection.ExpectedFraction != projection.ElapsedFraction || projection.ProjectedUsedPercent != projection.NaiveProjectedPercent {
-					t.Fatalf("uniform projection did not collapse to naive: %#v", projection)
+				if projection.ExpectedFraction != projection.ElapsedFraction {
+					t.Fatalf("uniform expected_fraction = %v, want elapsed_fraction %v", projection.ExpectedFraction, projection.ElapsedFraction)
+				}
+				e := 5.0 / 7.0
+				if want := 40 + (1-e)*40/(e+projectionWarmup); math.Abs(projection.ProjectedUsedPercent-want) > 1e-9 {
+					t.Fatalf("uniform projected = %v, want %v", projection.ProjectedUsedPercent, want)
 				}
 				return
 			}
@@ -210,8 +300,9 @@ func TestWeekdayConcentratedProfileBeatsClockMidWorkday(t *testing.T) {
 	if math.Abs(projection.ExpectedFraction-0.5) > 1e-9 {
 		t.Fatalf("expected_fraction = %v, want 0.5", projection.ExpectedFraction)
 	}
-	if math.Abs(projection.ProjectedUsedPercent-80) > 1e-9 {
-		t.Fatalf("projected = %v, want 80", projection.ProjectedUsedPercent)
+	// 40 + 0.5 × 40 / 0.55
+	if want := 40.0 * 21 / 11; math.Abs(projection.ProjectedUsedPercent-want) > 1e-9 {
+		t.Fatalf("projected = %v, want %v", projection.ProjectedUsedPercent, want)
 	}
 	// The naive clock sees runaway pace; the profile knows it is a normal
 	// workday and stays on_track.
@@ -231,12 +322,14 @@ func TestProjectedExhaustionWalksForwardThroughWorkingHours(t *testing.T) {
 	if projection == nil || projection.Verdict != "will_exhaust" {
 		t.Fatalf("projection = %#v, want will_exhaust", projection)
 	}
-	if math.Abs(projection.ProjectedUsedPercent-110) > 1e-9 {
-		t.Fatalf("projected = %v, want 110", projection.ProjectedUsedPercent)
+	// Pace 55 / 0.55 = 100 per cycle: 55 + 0.5 × 100.
+	if math.Abs(projection.ProjectedUsedPercent-105) > 1e-9 {
+		t.Fatalf("projected = %v, want 105", projection.ProjectedUsedPercent)
 	}
-	// 16.3636 working hours remain to 100%: 4 Wednesday, 8 Thursday, then
-	// 4.3636 into Friday's workday; nights contribute nothing.
-	want := time.Date(2026, 9, 4, 13, 21, 49, 0, time.UTC)
+	// The remaining 45% is 0.45 of the cycle's 40 working hours: 18 hours,
+	// 4 Wednesday, 8 Thursday, then 6 into Friday's workday; nights
+	// contribute nothing.
+	want := time.Date(2026, 9, 4, 15, 0, 0, 0, time.UTC)
 	if projection.ProjectedExhaustionAt == nil || !within(projection.ProjectedExhaustionAt.Sub(want), 2*time.Second) {
 		t.Fatalf("exhaustion = %v, want ~%v", projection.ProjectedExhaustionAt, want)
 	}
