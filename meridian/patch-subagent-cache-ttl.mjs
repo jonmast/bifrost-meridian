@@ -12,7 +12,7 @@
 import { readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
-// Meridian 1.89.0 already forces a 5m cache for auxiliary (title/summary)
+// Meridian 1.93.0 already forces a 5m cache for auxiliary (title/summary)
 // requests; that branch is kept as is, and subagents and compactions get
 // their own. Compaction is `x-meridian-source: fork-compaction`, which keeps
 // the conversation's model tier, so it isn't an isSubagentRequest.

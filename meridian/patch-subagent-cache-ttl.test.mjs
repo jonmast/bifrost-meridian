@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { test } from "node:test"
 import { patchDist, patchSource } from "./patch-subagent-cache-ttl.mjs"
 
-// The lines around the anchor in Meridian 1.89.0's bundled dist/cli-*.js.
+// The lines around the anchor in Meridian 1.93.0's bundled dist/cli-*.js.
 const BUNDLE = `
         const requestSource = c.req.header("x-meridian-source")?.slice(0, 64) || undefined;
         const declaredAgentMode = adapter.getAgentMode?.(c, body) ?? (adapter.baseName === "polytoken" || adapter.name === "polytoken" ? undefined : c.req.header("x-opencode-agent-mode")) ?? null;
