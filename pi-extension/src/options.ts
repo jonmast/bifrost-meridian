@@ -1,3 +1,4 @@
+import { readAdvisorOptions, type AdvisorOptions } from "@jonmast/bifrost-client-shared/advisor"
 import { normalizeGatewayURL } from "@jonmast/bifrost-client-shared/catalog"
 import { machineName } from "@jonmast/bifrost-client-shared/machine"
 import { DEFAULT_POCKET_ID_ISSUER, DEFAULT_POCKET_ID_RESOURCE } from "@jonmast/bifrost-client-shared/pocket-id"
@@ -22,7 +23,7 @@ const DEFAULT_QUOTA_POLL_MS = 60_000
 const DEFAULT_QUOTA_TIMEOUT_MS = 10_000
 
 /** The OpenCode Client Plugin's options, under the same names and defaults. */
-export type ExtensionOptions = {
+export type ExtensionOptions = AdvisorOptions & {
   gatewayURL: string
   quotaURL: string
   /** models.dev-compatible metadata URL, or `false` to skip enrichment. */
@@ -67,6 +68,7 @@ export function readOptions(input?: Record<string, unknown>): ExtensionOptions {
     pocketIDClientID: stringOption(input?.pocketIDClientID) ?? DEFAULT_POCKET_ID_CLIENT_ID,
     pocketIDResource: stringOption(input?.pocketIDResource) ?? DEFAULT_POCKET_ID_RESOURCE,
     machine: machineName(stringOption(input?.machine)),
+    ...readAdvisorOptions(input),
   }
 }
 

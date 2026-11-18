@@ -65,6 +65,11 @@ const MERIDIAN_CONTROL_HEADERS = [
  */
 export const GENERATE_IDENTITY_HEADERS = { "x-opencode-agent-mode": "subagent", "x-opencode-agent-name": "generate" }
 
+/** OpenCode's hidden internal agents, which never run a visible turn. */
+export function isHiddenAgent(agent: string): boolean {
+  return PARENT_SESSION_ONE_SHOTS.has(agent) || agent === ATTACHED_COMPACTION_AGENT
+}
+
 function safeAgentName(agent: string): string {
   return agent.replace(/[^\x20-\x7E]/g, "").trim() || "unknown"
 }

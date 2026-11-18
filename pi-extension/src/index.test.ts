@@ -5,6 +5,7 @@ import { join } from "node:path"
 import type { Api, AuthEvent, AuthPrompt, Credential, Model, Provider } from "@earendil-works/pi-ai"
 import { createModels, InMemoryCredentialStore } from "@earendil-works/pi-ai/compat"
 import { hostname } from "node:os"
+import { ADVISOR_TOOL } from "@jonmast/bifrost-client-shared/advisor"
 import { MACHINE_HEADER, machineName } from "@jonmast/bifrost-client-shared/machine"
 import { PARENT_SESSION_HEADER, REQUEST_ID_HEADER, SESSION_HEADER } from "@jonmast/bifrost-client-shared/telemetry"
 import {
@@ -28,6 +29,8 @@ import {
   type ExtensionDeps,
 } from "./index.js"
 import { DEFAULT_POCKET_ID_CLIENT_ID } from "./options.js"
+import { ADVISOR_STATUS_KEY } from "./advisor.js"
+import { CLAUDE_API } from "./models.js"
 
 const VIRTUAL_KEY = "sk-bf-test-key"
 
@@ -228,6 +231,11 @@ function fakePi() {
   const api = {
     registerProvider: (provider: Provider) => void providers.push(provider),
     registerCommand: (name: string, command: any) => void commands.set(name, command),
+    // Pi appends to the current session's branch.
+    appendEntry: (customType: string, data?: unknown) => {
+      const entries = (state.entries[state.session ?? ""] ??= [])
+      entries.push({ type: "custom", id: crypto.randomUUID(), parentId: null, timestamp: new Date().toISOString(), customType, data })
+    },
     on: (event: string, handler: Handler) => {
       handlers.set(event, [...(handlers.get(event) ?? []), handler])
       return () => {}
@@ -239,6 +247,10 @@ function fakePi() {
     hasUI: true,
     registry: undefined as { getProviderAuth: (provider: string) => Promise<unknown> } | undefined,
     entries: {} as Record<string, unknown[]>,
+    /** The session that last started. */
+    session: undefined as string | undefined,
+    /** The current model, as `ctx.model` reports it. */
+    model: undefined as { provider: string; api: string; id: string } | undefined,
   }
   /** Footer statuses by key, as styled text: see `theme`. */
   const statuses = new Map<string, string>()
@@ -253,6 +265,7 @@ function fakePi() {
   const ctx = (sessionId: string, key: string | undefined = VIRTUAL_KEY) => ({
     mode: state.mode,
     hasUI: state.hasUI,
+    model: state.model,
     sessionManager: { getSessionId: () => sessionId, getBranch: () => state.entries[sessionId] ?? [] },
     modelRegistry: state.registry ?? { getProviderAuth: async () => (key ? { auth: { apiKey: key } } : undefined) },
     ui: {
@@ -279,12 +292,21 @@ function fakePi() {
     /** The newest overlay rendered at `width`, unstyled. */
     shown: (width = 120) => overlays.at(-1)!.component.render(width).map((line) => plain(line)!),
     press: (data: string) => overlays.at(-1)!.component.handleInput?.(data),
-    startSession: (sessionId: string, key?: string) => emit("session_start", { type: "session_start" }, ctx(sessionId, key)),
+    startSession: (sessionId: string, key?: string) => {
+      state.session = sessionId
+      return emit("session_start", { type: "session_start" }, ctx(sessionId, key))
+    },
+    selectModel: (model: { provider: string; api: string; id: string }) => {
+      state.model = model
+      return emit("model_select", { type: "model_select", model, previousModel: undefined, source: "set" }, ctx(state.session ?? ""))
+    },
+    /** Pi moved to another branch of the current session. */
+    navigateTree: () => emit("session_tree", { type: "session_tree", newLeafId: null, oldLeafId: null }, ctx(state.session ?? "")),
     /** A finished assistant message in `sessionId`, as Pi reports it. */
     messageEnd: (sessionId: string, message: Record<string, unknown>) =>
       emit("message_end", { type: "message_end", message: assistantMessage(message) }, ctx(sessionId)),
     shutdown: () => emit("session_shutdown", { type: "session_shutdown" }, undefined),
-    runCommand: async (name: string, sessionId = "ses_1") => commands.get(name)!.handler("", ctx(sessionId)),
+    runCommand: async (name: string, sessionId = "ses_1", args = "") => commands.get(name)!.handler(args, ctx(sessionId)),
   }
 }
 
@@ -688,6 +710,111 @@ describe("Pi extension", () => {
     const pi = await load({ agentDir })
     expect(gateway.requests("/v1/models")).toHaveLength(1)
     expect(pi.model("anthropic/claude-sonnet-4-6")?.baseUrl).toBe(`${gateway.url}/anthropic_passthrough`)
+  })
+})
+
+describe("Advisor", () => {
+  const ADVISOR = { type: ADVISOR_TOOL, name: "advisor", model: "claude-opus-5-5" }
+  const CLAUDE_MODEL = { provider: PROVIDER_ID, api: CLAUDE_API, id: "anthropic/claude-sonnet-4-6" }
+  const advisorTools = (gateway: ReturnType<typeof setup>["gateway"]) =>
+    gateway.requests("/anthropic_passthrough/v1/messages").map((request) => request.body.tools)
+
+  test("adds the advisor to the session's primary turns when the option is on", async () => {
+    const { gateway, agentDir, options } = setup()
+    const pi = await load({ agentDir, options: { ...options, advisor: true, advisorModel: "claude-opus-5-5" } })
+    await pi.startSession("ses_parent")
+
+    await send(pi, "anthropic/claude-sonnet-4-6", { sessionId: "ses_parent" })
+    await send(pi, "anthropic/claude-sonnet-4-6", { sessionId: "ses_parent", cacheRetention: "none" })
+    await send(pi, "anthropic/claude-sonnet-4-6", { sessionId: "ses_child" })
+    await send(pi, "anthropic/claude-opus-5-5", { sessionId: "ses_parent" })
+    const [primary, compaction, child, own] = advisorTools(gateway)
+    expect(primary).toEqual([ADVISOR])
+    expect(compaction).toBeUndefined()
+    expect(child).toBeUndefined()
+    // Opus advising itself is skipped.
+    expect(own).toBeUndefined()
+  })
+
+  test("leaves Claude requests alone while the option is off", async () => {
+    const { gateway, agentDir, options } = setup()
+    const pi = await load({ agentDir, options })
+    await pi.startSession("ses_parent")
+    await send(pi, "anthropic/claude-sonnet-4-6", { sessionId: "ses_parent" })
+    expect(advisorTools(gateway)).toEqual([undefined])
+  })
+
+  test("/advisor switches the session, records it, and a resumed session keeps it", async () => {
+    const { gateway, agentDir, options } = setup()
+    const pi = await load({ agentDir, options: { ...options, advisorModel: "claude-opus-5-5" } })
+    await pi.startSession("ses_parent")
+
+    await pi.runCommand("advisor", "ses_parent")
+    expect(pi.notifications.at(-1)).toEqual({ message: "Advisor on for this session (claude-opus-5-5)", type: "info" })
+    await send(pi, "anthropic/claude-sonnet-4-6", { sessionId: "ses_parent" })
+    await pi.runCommand("advisor", "ses_parent", "off")
+    await send(pi, "anthropic/claude-sonnet-4-6", { sessionId: "ses_parent" })
+    await pi.runCommand("advisor", "ses_parent", "on")
+    expect(advisorTools(gateway)).toEqual([[ADVISOR], undefined])
+
+    // Another session starts from the option; resuming this one restores its choice.
+    await pi.startSession("ses_other")
+    await send(pi, "anthropic/claude-sonnet-4-6", { sessionId: "ses_other" })
+    await pi.startSession("ses_parent")
+    await send(pi, "anthropic/claude-sonnet-4-6", { sessionId: "ses_parent" })
+    expect(advisorTools(gateway).slice(2)).toEqual([undefined, [ADVISOR]])
+  })
+
+  test("/advisor refuses anything but on or off", async () => {
+    const { agentDir, options } = setup()
+    const pi = await load({ agentDir, options })
+    await pi.startSession("ses_parent")
+    await pi.runCommand("advisor", "ses_parent", "maybe")
+    expect(pi.notifications.at(-1)?.type).toBe("warning")
+    expect(pi.state.entries.ses_parent ?? []).toEqual([])
+  })
+
+  test("names the advisor in the footer while a Bifrost Claude model uses it", async () => {
+    const { agentDir, options } = setup()
+    const pi = await load({ agentDir, options: { ...options, advisor: true, advisorModel: "claude-opus-5-5" } })
+    pi.state.model = CLAUDE_MODEL
+    await pi.startSession("ses_parent")
+    expect(plain(pi.statuses.get(ADVISOR_STATUS_KEY))).toBe("advisor claude-opus-5-5")
+
+    await pi.selectModel({ provider: PROVIDER_ID, api: "openai-completions", id: "opencode-go/kimi-k2" })
+    expect(pi.statuses.has(ADVISOR_STATUS_KEY)).toBe(false)
+    // Opus doesn't advise itself, so its requests carry no advisor.
+    await pi.selectModel({ ...CLAUDE_MODEL, id: "anthropic/claude-opus-5-5" })
+    expect(pi.statuses.has(ADVISOR_STATUS_KEY)).toBe(false)
+    await pi.selectModel(CLAUDE_MODEL)
+    await pi.runCommand("advisor", "ses_parent", "off")
+    expect(pi.statuses.has(ADVISOR_STATUS_KEY)).toBe(false)
+  })
+
+  test("moving to another branch takes up that branch's choice", async () => {
+    const { gateway, agentDir, options } = setup()
+    const pi = await load({ agentDir, options: { ...options, advisorModel: "claude-opus-5-5" } })
+    await pi.startSession("ses_parent")
+    await pi.runCommand("advisor", "ses_parent", "on")
+
+    // The branch Pi moved to never recorded a choice.
+    const recorded = pi.state.entries.ses_parent!
+    pi.state.entries.ses_parent = []
+    await pi.navigateTree()
+    await send(pi, "anthropic/claude-sonnet-4-6", { sessionId: "ses_parent" })
+    pi.state.entries.ses_parent = recorded
+    await pi.navigateTree()
+    await send(pi, "anthropic/claude-sonnet-4-6", { sessionId: "ses_parent" })
+    expect(advisorTools(gateway)).toEqual([undefined, [ADVISOR]])
+  })
+
+  test("sets no footer status outside Pi's TUI", async () => {
+    const { agentDir, options } = setup()
+    const pi = await load({ agentDir, options: { ...options, advisor: true } })
+    pi.state.mode = "rpc"
+    pi.state.model = CLAUDE_MODEL
+    await pi.startSession("ses_parent")
+    expect(pi.statuses.has(ADVISOR_STATUS_KEY)).toBe(false)
   })
 })
 

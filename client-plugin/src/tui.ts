@@ -10,6 +10,7 @@ import {
   warningTracker,
   type QuotaBody,
 } from "@jonmast/bifrost-client-shared/quota"
+import { advisorFeature } from "./advisor-tui.js"
 import { registerCacheWidget } from "./cache-widget.js"
 import { showQuotaDialog } from "./quota-dialog.js"
 
@@ -37,12 +38,12 @@ export function readQuotaOptions(input?: Record<string, unknown>): QuotaOptions 
   }
 }
 
-type Context = Pick<Plugin.Context, "options" | "keymap" | "ui" | "data" | "theme">
+type Context = Pick<Plugin.Context, "options" | "keymap" | "ui" | "data" | "theme" | "client">
 
 /**
  * The TUI half of the Client Plugin: the Quota command, the verdict-change and
- * warning toasts and the cache widget. It never touches a request hook, so
- * Sextant can't delay or fail a chat request.
+ * warning toasts, the cache widget and the advisor toggle. It never touches a
+ * request hook, so Sextant can't delay or fail a chat request.
  */
 export const clientPluginTui = {
   id: "opencode-bifrost.quota",
@@ -103,6 +104,8 @@ export const clientPluginTui = {
       }
     }
 
+    const advisor = advisorFeature(ctx)
+
     // The host calls `setup` from a detached continuation, outside the TUI's
     // component tree, where `keymap.layer` throws "Keymap.Provider is missing"
     // and the whole Quota feature is dropped. Register the layer from the
@@ -123,6 +126,7 @@ export const clientPluginTui = {
               slash: { name: "quota" },
               run: () => show(),
             },
+            advisor.command,
           ],
         }))
         return null
@@ -139,6 +143,7 @@ export const clientPluginTui = {
       disposed = true
       disposeLayer()
       disposeWidget()
+      advisor.dispose()
     }
     if (options.quotaPollMs === 0) return dispose
     let polling = false

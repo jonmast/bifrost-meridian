@@ -2,6 +2,7 @@ import { afterEach, describe, expect, spyOn, test, type Mock } from "bun:test"
 import { createAnthropic } from "@ai-sdk/anthropic"
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible"
 import { hostname } from "node:os"
+import { ADVISOR_TOOL } from "@jonmast/bifrost-client-shared/advisor"
 import { MACHINE_HEADER, machineName } from "@jonmast/bifrost-client-shared/machine"
 import { PARENT_SESSION_HEADER, REQUEST_ID_HEADER, SESSION_HEADER } from "@jonmast/bifrost-client-shared/telemetry"
 import { stubPocketID, type StubPocketID } from "@jonmast/bifrost-client-shared/testing"
@@ -13,6 +14,7 @@ import plugin, {
   JEV_PROVIDER_ID,
   readOptions,
 } from "./index.js"
+import { ADVISOR_METADATA_KEY } from "./advisor.js"
 import { SUMMARIZED_THINKING, THINKING_HEADER } from "./meridian.js"
 
 const VIRTUAL_KEY = "sk-bf-test-key"
@@ -124,6 +126,7 @@ type ModelState = Record<string, any>
  */
 function fakeHost(input: { options: Record<string, unknown>; key?: string; storage?: Map<string, unknown> }) {
   const storage = input.storage ?? new Map<string, unknown>()
+  const sessions = new Map<string, { id: string; parentID?: string; metadata?: Record<string, unknown> }>()
   const auth: { key?: string; oauth?: Record<string, any> } = { key: input.key }
   const listeners = new Set<(event: unknown) => void>()
   const providerTransforms: Array<(draft: any) => void> = []
@@ -243,6 +246,11 @@ function fakeHost(input: { options: Record<string, unknown>; key?: string; stora
       }),
     },
     session: {
+      get: async ({ sessionID }: { sessionID: string }) => {
+        const session = sessions.get(sessionID)
+        if (!session) throw new Error(`session ${sessionID} not found`)
+        return session
+      },
       hook: async (name: string, callback: (input: any) => unknown, options?: { providerID?: string }) => {
         sessionHooks.push({ name, callback, providerID: options?.providerID })
         return { dispose: async () => {} }
@@ -254,6 +262,7 @@ function fakeHost(input: { options: Record<string, unknown>; key?: string; stora
     ctx,
     auth,
     storage,
+    sessions,
     integrations,
     get providers() {
       return providers
@@ -282,12 +291,12 @@ function fakeHost(input: { options: Record<string, unknown>; key?: string; stora
       return input.headers
     },
     /** Runs the `http.request` hooks the way OpenCode does: scoped ones only for their provider. */
-    async httpRequest(request: { providerID: string; request: Request }) {
+    async httpRequest(request: { providerID: string; request: Request; sessionID?: string; agent?: string; kind?: string }) {
       const input = {
-        sessionID: "ses_1",
-        agent: "build",
+        sessionID: request.sessionID ?? "ses_1",
+        agent: request.agent ?? "build",
         model: { id: "m", providerID: request.providerID },
-        kind: "primary",
+        kind: request.kind ?? "primary",
         request: request.request,
       }
       for (const hook of sessionHooks) {
@@ -938,6 +947,113 @@ describe("generate request identity defaults", () => {
     cases.forEach((c, i) => {
       for (const [name, value] of Object.entries(c.expected)) expect(sent[i]!.headers.get(name)).toBe(value)
     })
+  })
+})
+
+describe("advisor", () => {
+  const ADVISOR = { type: ADVISOR_TOOL, name: "advisor", model: "claude-opus-5-5" }
+
+  async function advisorHost(options: Record<string, unknown> = {}) {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({
+      options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0, advisorModel: "claude-opus-5-5", ...options },
+      key: VIRTUAL_KEY,
+    })
+    await start(host)
+    const send = async (input: { sessionID?: string; agent?: string; kind?: string; body?: unknown } = {}) => {
+      const request = new Request(`${gateway.url}/anthropic_passthrough/v1/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(input.body ?? { model: "claude-sonnet-5-5", tools: [{ name: "read" }], messages: [] }),
+      })
+      const sent = await host.httpRequest({ providerID: CLAUDE_PROVIDER_ID, request, ...input })
+      return (await sent.json()) as { model: string; tools?: unknown[] }
+    }
+    return { gateway, host, send }
+  }
+
+  test("adds the advisor to a top-level Session's primary turns when the option is on", async () => {
+    const { host, send } = await advisorHost({ advisor: true })
+    host.sessions.set("ses_1", { id: "ses_1" })
+    expect((await send()).tools).toEqual([{ name: "read" }, ADVISOR])
+  })
+
+  test("leaves requests alone when the option is off and the Session has no choice", async () => {
+    const { host, send } = await advisorHost()
+    host.sessions.set("ses_1", { id: "ses_1" })
+    expect((await send()).tools).toEqual([{ name: "read" }])
+  })
+
+  test("follows the Session's own choice over the option", async () => {
+    const { host, send } = await advisorHost({ advisor: true })
+    host.sessions.set("ses_off", { id: "ses_off", metadata: { [ADVISOR_METADATA_KEY]: false } })
+    host.sessions.set("ses_on", { id: "ses_on", metadata: { [ADVISOR_METADATA_KEY]: true } })
+    expect((await send({ sessionID: "ses_off" })).tools).toEqual([{ name: "read" }])
+
+    const off = await advisorHost()
+    off.host.sessions.set("ses_on", { id: "ses_on", metadata: { [ADVISOR_METADATA_KEY]: true } })
+    expect((await off.send({ sessionID: "ses_on" })).tools).toEqual([{ name: "read" }, ADVISOR])
+  })
+
+  test("skips subagents, child Sessions, compaction and hidden one-shots", async () => {
+    const { host, send } = await advisorHost({ advisor: true })
+    host.sessions.set("ses_1", { id: "ses_1" })
+    host.sessions.set("ses_child", { id: "ses_child", parentID: "ses_1" })
+    const plain = [{ name: "read" }]
+    expect((await send({ agent: "general" })).tools).toEqual(plain)
+    expect((await send({ sessionID: "ses_child" })).tools).toEqual(plain)
+    expect((await send({ kind: "compaction" })).tools).toEqual(plain)
+    expect((await send({ agent: "title", kind: "title" })).tools).toEqual(plain)
+    expect((await send({ agent: "summary" })).tools).toEqual(plain)
+    expect((await send({ agent: "compaction" })).tools).toEqual(plain)
+    expect((await send({ kind: "generate" })).tools).toEqual(plain)
+  })
+
+  test("skips a request whose model is the advisor's own", async () => {
+    const { host, send } = await advisorHost({ advisor: true })
+    host.sessions.set("ses_1", { id: "ses_1" })
+    expect((await send({ body: { model: "claude-opus-5-5", messages: [] } })).tools).toBeUndefined()
+  })
+
+  test("a Session that can't be read keeps its last known answer, and gets no advisor without one", async () => {
+    const { host, send } = await advisorHost({ advisor: true })
+    expect((await send({ sessionID: "ses_unknown" })).tools).toEqual([{ name: "read" }])
+
+    host.sessions.set("ses_1", { id: "ses_1" })
+    expect((await send()).tools).toEqual([{ name: "read" }, ADVISOR])
+    host.sessions.delete("ses_1")
+    expect((await send()).tools).toEqual([{ name: "read" }, ADVISOR])
+
+    host.sessions.set("ses_off", { id: "ses_off", metadata: { [ADVISOR_METADATA_KEY]: false } })
+    expect((await send({ sessionID: "ses_off" })).tools).toEqual([{ name: "read" }])
+    host.sessions.delete("ses_off")
+    expect((await send({ sessionID: "ses_off" })).tools).toEqual([{ name: "read" }])
+  })
+
+  test("never touches Go requests", async () => {
+    const { gateway, host } = await advisorHost({ advisor: true })
+    host.sessions.set("ses_1", { id: "ses_1" })
+    const request = new Request(`${gateway.url}/v1/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "opencode-go/kimi-k2", messages: [] }),
+    })
+    const sent = await host.httpRequest({ providerID: GO_PROVIDER_ID, request })
+    expect(await sent.json()).toEqual({ model: "opencode-go/kimi-k2", messages: [] })
+  })
+
+  test("reaches the Gateway through the Anthropic SDK with the tool in the body", async () => {
+    const { gateway, host } = await advisorHost({ advisor: true })
+    host.sessions.set("ses_1", { id: "ses_1" })
+    const claude = host.providers.get(CLAUDE_PROVIDER_ID)!.settings
+    const anthropic = createAnthropic({
+      baseURL: claude.baseURL as string,
+      apiKey: claude.apiKey as string,
+      fetch: host.viaHooks(CLAUDE_PROVIDER_ID) as typeof fetch,
+    })
+    await anthropic("claude-sonnet-5-5").doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] } as any)
+    const sent = gateway.seen.find((r) => r.path === "/anthropic_passthrough/v1/messages")!
+    expect((sent.body as { tools: unknown[] }).tools).toEqual([ADVISOR])
   })
 })
 

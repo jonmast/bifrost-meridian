@@ -18,6 +18,7 @@ import {
   type CatalogStamp,
   type ModelGroup,
 } from "@jonmast/bifrost-client-shared/catalog"
+import { withAdvisorTool } from "@jonmast/bifrost-client-shared/advisor"
 import { MACHINE_HEADER } from "@jonmast/bifrost-client-shared/machine"
 import { isPocketIDPluginOff, isPocketIDToken, POCKET_ID_PLUGIN_OFF } from "@jonmast/bifrost-client-shared/pocket-id"
 import {
@@ -32,9 +33,10 @@ import {
   type QuotaBody,
   type QuotaReading,
 } from "@jonmast/bifrost-client-shared/quota"
+import { advisorSwitch } from "./advisor.js"
 import { cacheStatus } from "./cache-status.js"
 import { QUOTA_OVERLAY_OPTIONS, QuotaOverlay } from "./quota-overlay.js"
-import { claudeHeaders, effortPayload, goHeaders, SUBAGENT_CHILD_ENV } from "./meridian.js"
+import { classifyRequest, claudeHeaders, effortPayload, goHeaders, SUBAGENT_CHILD_ENV } from "./meridian.js"
 import {
   CLASSIFIER_API,
   classifierModels,
@@ -127,6 +129,13 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
     // The session whose requests are primary turns. pi-subagents children
     // stream through this same provider under their own session IDs.
     let primarySessionId: string | undefined
+    const advisor = advisorSwitch(pi, options)
+    /** Only the current session's primary turns carry the advisor: not compaction or subagents. */
+    const advised = (params: Record<string, unknown>, request: { sessionId?: string; cacheRetention?: string }) => {
+      if (!advisor.enabled()) return params
+      const kind = classifyRequest({ ...request, primarySessionId, childProcess })
+      return kind === "primary" ? (withAdvisorTool(params, options.advisorModel) ?? params) : params
+    }
 
     const claudeStreams = withRequestPayload(
       withClaudeResponseModel(
@@ -140,7 +149,7 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
           }),
         ),
       ),
-      (params) => effortPayload(claudeWirePayload(params)),
+      (params, request) => advised(effortPayload(claudeWirePayload(params)), request),
     )
     const goStreams = withRequestHeaders(withRequestIDs(withFetch(openAICompletionsApi(), signInAgainFetch)), (headers, request) =>
       goHeaders(headers, { sessionId: request.sessionId, primarySessionId, childProcess, machine: options.machine }),
@@ -251,11 +260,13 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
       clearTimeout(pollTimer)
       quota.stop()
       cache.stop()
+      advisor.stop()
     }
 
     pi.on("session_start", (_event, ctx) => {
       primarySessionId = ctx.sessionManager.getSessionId()
       stop()
+      advisor.start(ctx)
       // Children are short-lived and their parent already polls.
       if (childProcess) return
       const key = () => sessionKey(ctx)

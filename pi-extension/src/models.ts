@@ -222,16 +222,16 @@ export function withClassifierFetch(
  */
 export function withRequestPayload(
   streams: ProviderStreams,
-  payload: (params: Record<string, unknown>) => Record<string, unknown>,
+  payload: (params: Record<string, unknown>, options: { sessionId?: string; cacheRetention?: string }) => Record<string, unknown>,
 ): ProviderStreams {
   return {
     ...streams,
     stream: (model, context, options) => {
-      const callPayload = composePayload(options?.onPayload, payload)
+      const callPayload = composePayload(options?.onPayload, (params) => payload(params, options ?? {}))
       return streams.stream(model, context, { ...options, onPayload: callPayload })
     },
     streamSimple: (model, context, options) => {
-      const callPayload = composePayload(options?.onPayload, payload)
+      const callPayload = composePayload(options?.onPayload, (params) => payload(params, options ?? {}))
       return streams.streamSimple(model, context, { ...options, onPayload: callPayload })
     },
   }

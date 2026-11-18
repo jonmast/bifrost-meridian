@@ -30,13 +30,16 @@ import {
   type PocketIDConfig,
   type PocketIDTokens,
 } from "@jonmast/bifrost-client-shared/pocket-id"
+import { readAdvisorOptions, withAdvisorTool, type AdvisorOptions } from "@jonmast/bifrost-client-shared/advisor"
 import { MACHINE_HEADER, machineName } from "@jonmast/bifrost-client-shared/machine"
 import { PARENT_SESSION_HEADER, SESSION_HEADER, withRequestID } from "@jonmast/bifrost-client-shared/telemetry"
+import { sessionAdvisor } from "./advisor.js"
 import {
   applyMeridianHeaders,
   applyThinkingHeader,
   fallbackAgentTraits,
   GENERATE_IDENTITY_HEADERS,
+  isHiddenAgent,
   meridianRetryAfterMs,
   type AgentTraits,
 } from "./meridian.js"
@@ -61,6 +64,9 @@ const TRAITS_CACHE_TTL_MS = 5_000
 const TRAITS_CACHE_MAX = 256
 /** A hung agent lookup must never hold up a model request. */
 const TRAITS_LOOKUP_TIMEOUT_MS = 250
+/** Likewise for the Session lookup that decides the advisor. */
+const SESSION_LOOKUP_TIMEOUT_MS = 250
+const SESSION_ADVISORS_MAX = 256
 
 /** The integration `opencode auth login` stores the Virtual Key under. */
 export const INTEGRATION_ID = "bifrost"
@@ -70,7 +76,7 @@ const SIGN_IN_AGAIN =
 const CATALOG_CACHE_KEY = "catalog"
 const LOG_PREFIX = "[opencode-bifrost]"
 
-export type ClientPluginOptions = {
+export type ClientPluginOptions = AdvisorOptions & {
   gatewayURL: string
   /** Used by the Quota command (a later ticket). */
   quotaURL: string
@@ -112,6 +118,7 @@ export function readOptions(input?: Record<string, unknown>): ClientPluginOption
     coldWaitMs: num(input?.coldWaitMs, DEFAULT_COLD_WAIT_MS),
     startupJitterMs: num(input?.startupJitterMs, DEFAULT_STARTUP_JITTER_MS),
     machine: machineName(stringOption(input?.machine)),
+    ...readAdvisorOptions(input),
   }
 }
 
@@ -319,6 +326,27 @@ export default Plugin.define({
       if (parent) request.headers[PARENT_SESSION_HEADER] = parent
     })
 
+    // Only a primary turn of a top-level Session gets the advisor: subagents,
+    // compaction and hidden one-shots don't. A Session that can't be read
+    // keeps its last known answer, and gets no advisor if it has none: a slow
+    // lookup must not turn on an advisor the Session turned off.
+    const sessionAdvisors = new Map<string, boolean>()
+    const advisorOn = async (event: { sessionID: string; agent: string; kind: string }) => {
+      if (event.kind !== "primary" || isHiddenAgent(event.agent)) return false
+      if ((await resolveTraits(event.agent)).mode !== "primary") return false
+      const session = await readSession(ctx, event.sessionID)
+      if (!session) return sessionAdvisors.get(event.sessionID) ?? false
+      const on = !session.parentID && sessionAdvisor(session.metadata, options)
+      sessionAdvisors.delete(event.sessionID)
+      sessionAdvisors.set(event.sessionID, on)
+      while (sessionAdvisors.size > SESSION_ADVISORS_MAX) {
+        const oldest = sessionAdvisors.keys().next().value
+        if (oldest === undefined) break
+        sessionAdvisors.delete(oldest)
+      }
+      return on
+    }
+
     // Retries reuse the model request, so the request ID is set per HTTP attempt.
     // The credential is read then too, so a replaced key or a refreshed
     // Pocket ID token is used at once. The machine goes with every credential.
@@ -326,10 +354,12 @@ export default Plugin.define({
       await ctx.session.hook(
         "http.request",
         async (event) => {
-          const request = withRequestID(event.request)
+          let request = withRequestID(event.request)
           const credential = await readCredential(ctx)
           if (credential) setCredential(request.headers, providerID, credential.value)
           if (options.machine) request.headers.set(MACHINE_HEADER, options.machine)
+          if (providerID === CLAUDE_PROVIDER_ID && (await advisorOn(event)))
+            request = await withAdvisor(request, options.advisorModel)
           event.request = request
         },
         { providerID },
@@ -575,6 +605,35 @@ async function readAgentTraits(ctx: Pick<Plugin.Context, "agent">, agent: string
   } catch {
     return undefined
   }
+}
+
+/** A Session's parent and metadata, or `undefined` if the lookup fails. */
+async function readSession(
+  ctx: Pick<Plugin.Context, "session">,
+  sessionID: string,
+): Promise<{ parentID?: string; metadata?: unknown } | undefined> {
+  try {
+    const session: unknown = await withTimeout(ctx.session.get({ sessionID }), SESSION_LOOKUP_TIMEOUT_MS)
+    if (!isRecord(session)) return undefined
+    return { parentID: stringOption(session.parentID), metadata: session.metadata }
+  } catch {
+    return undefined
+  }
+}
+
+/** The request with the advisor tool added to its body, or as it was if the body takes none. */
+async function withAdvisor(request: Request, advisorModel: string): Promise<Request> {
+  let body: unknown
+  try {
+    body = JSON.parse(await request.clone().text())
+  } catch {
+    return request
+  }
+  const advised = withAdvisorTool(body, advisorModel)
+  if (!advised) return request
+  const headers = new Headers(request.headers)
+  headers.delete("content-length")
+  return new Request(request, { headers, body: JSON.stringify(advised) })
 }
 
 async function withTimeout<T>(pending: Promise<T>, timeoutMs: number): Promise<T | undefined> {
