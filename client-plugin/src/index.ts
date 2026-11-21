@@ -43,6 +43,7 @@ import {
   meridianRetryAfterMs,
   type AgentTraits,
 } from "./meridian.js"
+import { unavailableRetryDelayMs } from "./unavailable.js"
 
 export const DEFAULT_GATEWAY_URL = "https://bifrost.homelab.jonmast.com"
 export const DEFAULT_QUOTA_URL = "https://quota.homelab.jonmast.com"
@@ -389,6 +390,21 @@ export default Plugin.define({
       },
       { providerID: CLAUDE_PROVIDER_ID },
     )
+
+    // A 503 is the Gateway's pod being down. OpenCode retries it, but its
+    // backoff (ten retries from 2 s, capped at 10 s) ends in about 84 s,
+    // before the pod is back.
+    for (const providerID of OWNED_PROVIDERS) {
+      await ctx.session.hook(
+        "retry",
+        (event) => {
+          const wait = unavailableRetryDelayMs(event.error, event.attempt)
+          if (event.decision.retry && wait !== undefined && wait > event.decision.delay)
+            event.decision = { retry: true, delay: wait }
+        },
+        { providerID },
+      )
+    }
 
     const report = diagnostics()
     const adopt = async (next: DiscoveredProvider[], key: string | undefined) => {

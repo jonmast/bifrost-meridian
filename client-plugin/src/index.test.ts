@@ -360,13 +360,13 @@ function fakeHost(input: { options: Record<string, unknown>; key?: string; stora
       return auth.oauth!
     },
     /** Runs the `retry` hooks on OpenCode's proposed decision and returns the final one. */
-    async retry(request: { providerID: string; error: Record<string, unknown>; decision: Record<string, unknown> }) {
+    async retry(request: { providerID: string; error: Record<string, unknown>; decision: Record<string, unknown>; attempt?: number }) {
       const input = {
         sessionID: "ses_1",
         agent: "build",
         model: { id: "m", providerID: request.providerID },
         error: request.error,
-        attempt: 2,
+        attempt: request.attempt ?? 2,
         decision: request.decision,
       }
       for (const hook of sessionHooks) {
@@ -657,6 +657,55 @@ describe("Client Plugin", () => {
     const bare = { type: "provider.rate-limit", message: "rate limited", status: 429 }
     expect(await host.retry({ providerID: CLAUDE_PROVIDER_ID, error: bare, decision: backoff })).toEqual(backoff)
     expect(await host.retry({ providerID: GO_PROVIDER_ID, error: rateLimited, decision: backoff })).toEqual(backoff)
+  })
+
+  test("stretches OpenCode's retries of a 503 so they outlast a Gateway pod restart", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 }, key: VIRTUAL_KEY })
+    await start(host)
+
+    const unavailable = { type: "provider.internal", message: "Service Unavailable", status: 503 }
+    const delayOf = (decision: Record<string, unknown>) => (typeof decision.delay === "number" ? decision.delay : NaN)
+    for (const providerID of [CLAUDE_PROVIDER_ID, GO_PROVIDER_ID]) {
+      // OpenCode's own backoff for its first and fourth retries is about 2 s and 10 s.
+      const waits: number[] = []
+      for (let attempt = 2; attempt <= 11; attempt++) {
+        const decision = await host.retry({
+          providerID,
+          error: unavailable,
+          attempt,
+          decision: { retry: true, delay: attempt <= 5 ? 2_000 * 2 ** (attempt - 2) : 10_000 },
+        })
+        expect(decision.retry).toBe(true)
+        waits.push(delayOf(decision))
+      }
+      // Five waits double to 4 min, then the 5 min cap holds for the last five.
+      expect(waits[0]).toBeGreaterThanOrEqual(11_250)
+      expect(waits[0]).toBeLessThanOrEqual(15_000)
+      expect(waits[4]).toBeGreaterThanOrEqual(180_000)
+      expect(waits[4]).toBeLessThanOrEqual(240_000)
+      expect(waits[5]).toBeGreaterThanOrEqual(225_000)
+      expect(waits[9]).toBeGreaterThanOrEqual(225_000)
+      expect(waits[9]).toBeLessThanOrEqual(300_000)
+      // About 33 minutes in all, the time a homelab pod restart may take.
+      const total = waits.reduce((sum, wait) => sum + wait, 0)
+      expect(total).toBeGreaterThanOrEqual(24 * 60_000)
+      expect(total).toBeLessThanOrEqual(33 * 60_000)
+    }
+
+    // A longer wait OpenCode chose stands, and a refusal is never overturned.
+    const long = { retry: true, delay: 600_000 }
+    expect(await host.retry({ providerID: GO_PROVIDER_ID, error: unavailable, decision: long })).toEqual(long)
+    expect(await host.retry({ providerID: GO_PROVIDER_ID, error: unavailable, decision: { retry: false } })).toEqual({
+      retry: false,
+    })
+
+    // Other statuses and other providers keep OpenCode's backoff.
+    const backoff = { retry: true, delay: 2_000 }
+    const internal = { type: "provider.internal", message: "Internal Server Error", status: 500 }
+    expect(await host.retry({ providerID: GO_PROVIDER_ID, error: internal, decision: backoff })).toEqual(backoff)
+    expect(await host.retry({ providerID: "anthropic", error: unavailable, decision: backoff })).toEqual(backoff)
   })
 
   test("serves the cached catalog with metadata intact while the Gateway is down, then revalidates", async () => {
