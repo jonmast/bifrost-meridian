@@ -5,12 +5,14 @@
  */
 
 import { createHash } from "node:crypto"
-import { claudeReasoningVariants, goReasoningVariants } from "./variants.js"
+import { claudeReasoningVariants, copilotReasoningVariants, goReasoningVariants } from "./variants.js"
 
 /** Bifrost provider name that Meridian occupies, reached over Anthropic passthrough. */
 export const CLAUDE_UPSTREAM = "anthropic"
 /** Bifrost's native OpenCode Go provider, reached over the OpenAI-compatible route. */
 export const GO_UPSTREAM = "opencode-go"
+/** Bifrost's GitHub Copilot provider, reached over the OpenAI-compatible route. */
+export const COPILOT_UPSTREAM = "github-copilot"
 
 /** Context and output limits for models no metadata source knows. */
 export const FALLBACK_LIMIT = { context: 128_000, output: 8_192 }
@@ -53,7 +55,7 @@ export type DiscoveredModel = {
 }
 
 /** The Gateway's models, split by Upstream. */
-export type DiscoveredModels = { claude: DiscoveredModel[]; go: DiscoveredModel[] }
+export type DiscoveredModels = { claude: DiscoveredModel[]; go: DiscoveredModel[]; copilot: DiscoveredModel[] }
 
 /** Anything that groups discovered models under a provider ID. */
 export type ModelGroup = { providerID: string; models: DiscoveredModel[] }
@@ -140,12 +142,13 @@ export function parseMetadata(input: unknown): MetadataCatalog {
 }
 
 /**
- * Splits the Gateway's model list into Claude and Go models. Models of any
- * other Upstream are ignored.
+ * Splits the Gateway's model list into Claude, Go and Copilot models. Models
+ * of any other Upstream are ignored.
  */
 export function classifyModels(modelIDs: string[], metadata: MetadataCatalog): DiscoveredModels {
   const claude: DiscoveredModel[] = []
   const go: DiscoveredModel[] = []
+  const copilot: DiscoveredModel[] = []
 
   for (const upstreamID of modelIDs) {
     const slash = upstreamID.indexOf("/")
@@ -159,9 +162,12 @@ export function classifyModels(modelIDs: string[], metadata: MetadataCatalog): D
     } else if (upstream === GO_UPSTREAM) {
       const goMetadata = metadata[GO_UPSTREAM]?.[id]
       go.push(describeModel(id, upstreamID, goMetadata, goReasoningVariants(id, goMetadata?.reasoningEfforts)))
+    } else if (upstream === COPILOT_UPSTREAM) {
+      const copilotMetadata = metadata[COPILOT_UPSTREAM]?.[id]
+      copilot.push(describeModel(id, upstreamID, copilotMetadata, copilotReasoningVariants(copilotMetadata?.reasoningEfforts)))
     }
   }
-  return { claude, go }
+  return { claude, go, copilot }
 }
 
 function describeModel(

@@ -35,6 +35,10 @@ const gateway = Bun.serve({
         "opencode-go/kimi-k2.6",
         "opencode-go/grok-4.7",
         "opencode-go/mystery-model",
+        "github-copilot/gpt-5.5",
+        "github-copilot/claude-haiku-4.5",
+        "github-copilot/mystery-model",
+        "openai/gpt-5",
       ].map((id) => ({ id, object: "model", owned_by: id.split("/")[0] })),
     })
   },
@@ -55,7 +59,7 @@ const gatewayURL = `http://127.0.0.1:${gateway.port}`
 
 /** Discovers the stub Gateway's models, grouped the way a Client Plugin would. */
 async function discover(metadataPath: string): Promise<ModelGroup[]> {
-  const { claude, go } = await discoverModels({
+  const { claude, go, copilot } = await discoverModels({
     gatewayURL,
     metadataURL: `http://127.0.0.1:${metadataServer.port}${metadataPath}`,
     timeoutMs: 2_000,
@@ -63,6 +67,7 @@ async function discover(metadataPath: string): Promise<ModelGroup[]> {
   return [
     { providerID: "claude", models: claude },
     { providerID: "go", models: go },
+    { providerID: "copilot", models: copilot },
   ]
 }
 
@@ -79,10 +84,11 @@ function variantsOf(providers: ModelGroup[], providerID = "go") {
 }
 
 describe("discovery", () => {
-  test("splits the Gateway's models by Upstream and sends Go models with their prefix", async () => {
-    const [claude, go] = await discover("/api.json")
+  test("splits the Gateway's models by Upstream and sends Go and Copilot models with their prefix", async () => {
+    const [claude, go, copilot] = await discover("/api.json")
     expect(claude!.models.find((m) => m.id === "claude-sonnet-4-6")?.upstreamID).toBe("claude-sonnet-4-6")
     expect(go!.models.find((m) => m.id === "glm-5.3")?.upstreamID).toBe("opencode-go/glm-5.3")
+    expect(copilot!.models.find((m) => m.id === "gpt-5.5")?.upstreamID).toBe("github-copilot/gpt-5.5")
   })
 
   test("sends the caller's headers to the Gateway beside the key", async () => {
@@ -180,7 +186,25 @@ describe("Claude reasoning variants", () => {
   })
 })
 
-test.each(["go", "claude"])(
+describe("Copilot reasoning variants", () => {
+  test("come from models.dev, sent as reasoning_effort, with no Go fallback", async () => {
+    const providers = await discover("/api.json")
+    const variants = variantsOf(providers, "copilot")
+    expect(variants["gpt-5.5"]).toEqual(["none", "low", "medium", "high", "xhigh"])
+    expect(variants["claude-haiku-4.5"]).toEqual([]) // budget only
+    expect(variants["mystery-model"]).toEqual([])
+    const gpt = modelsOf(providers, "copilot").find((m) => m.id === "gpt-5.5")!
+    expect(gpt.variants[0]).toEqual({ id: "none", body: { reasoning_effort: "none" } })
+  })
+
+  test("are empty when models.dev is unreachable", async () => {
+    const variants = variantsOf(await discover("/unreachable.json"), "copilot")
+    expect(variants["gpt-5.5"]).toEqual([])
+    expect(variants["mystery-model"]).toEqual([])
+  })
+})
+
+test.each(["go", "claude", "copilot"])(
   "%s models.dev variants survive the catalog cache and a later models.dev outage",
   async (providerID) => {
     const good = await discover("/api.json")

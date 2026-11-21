@@ -43,6 +43,7 @@ import {
   CLAUDE_API,
   claudeModel,
   claudeWirePayload,
+  copilotModel,
   GO_API,
   goModel,
   PROVIDER_ID,
@@ -86,6 +87,7 @@ export type ExtensionDeps = {
 /** Group IDs in the catalog cache. */
 const CLAUDE = "claude"
 const GO = "go"
+const COPILOT = "copilot"
 
 /** Before a session, an expired stored Pocket ID token leaves discovery to the session. */
 const DEFER_TO_SESSION = Symbol("defer to session")
@@ -170,6 +172,7 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
           models: [
             ...modelsOf(groups, CLAUDE).map((model) => claudeModel(options.gatewayURL, model)),
             ...modelsOf(groups, GO).map((model) => goModel(options.gatewayURL, model)),
+            ...modelsOf(groups, COPILOT).map((model) => copilotModel(options.gatewayURL, model)),
             ...(classifier ? classifierModels(options.gatewayURL) : []),
           ],
           api: { [CLAUDE_API]: claudeStreams, [GO_API]: goStreams },
@@ -214,13 +217,15 @@ export function createBifrostExtension(deps: ExtensionDeps): ExtensionFactory {
         if (!isPocketIDToken(sent) || !/HTTP 401\b/.test(detail)) return report.failed(detail)
         return report.failed(isPocketIDPluginOff(detail) ? POCKET_ID_PLUGIN_OFF : SIGN_IN_AGAIN)
       }
-      if (fresh.claude.length + fresh.go.length === 0) return report.failed("the Gateway listed no Claude or Go models")
+      if (fresh.claude.length + fresh.go.length + fresh.copilot.length === 0)
+        return report.failed("the Gateway listed no Claude, Go or Copilot models")
       report.recovered()
       discovered = true
 
       const freshGroups = [
         { providerID: CLAUDE, models: fresh.claude },
         { providerID: GO, models: fresh.go },
+        { providerID: COPILOT, models: fresh.copilot },
       ]
       const merged = preserveVariants(preserveMetadata(freshGroups, groups), groups)
       const stamp = { checkedAt: Date.now(), credential: credentialFingerprint(sent) }
@@ -395,7 +400,7 @@ export function readCatalog(path: string, gatewayURL: string): { groups: ModelGr
     const cached: unknown = JSON.parse(readFileSync(path, "utf8"))
     if (!isRecord(cached) || cached.gatewayURL !== gatewayURL || !isRecord(cached.models)) return { groups: [] }
     const models = cached.models
-    const groups = [CLAUDE, GO].map((providerID) => ({ providerID, models: parseCachedModels(models[providerID]) }))
+    const groups = [CLAUDE, GO, COPILOT].map((providerID) => ({ providerID, models: parseCachedModels(models[providerID]) }))
     return { groups, stamp: parseCatalogStamp(cached) }
   } catch {
     return { groups: [] }

@@ -424,6 +424,20 @@ describe("Pi extension", () => {
     expect(pi.model("opencode-go/kimi-k2")).toMatchObject({ reasoning: false })
   })
 
+  test("registers Copilot models on /v1 from discovery", async () => {
+    const { agentDir, options } = setup([
+      "anthropic/claude-sonnet-4-6",
+      "opencode-go/glm-5.3",
+      "github-copilot/gpt-5.5",
+    ])
+    const pi = await load({ agentDir, options })
+
+    expect(pi.model("github-copilot/gpt-5.5")).toMatchObject({
+      api: "openai-completions",
+      baseUrl: `${options.gatewayURL}/v1`,
+    })
+  })
+
   test("registers OpenCode's Jev as classifiers on the Gateway's System One route", async () => {
     const { agentDir, options } = setup()
     const pi = await load({ agentDir, options })

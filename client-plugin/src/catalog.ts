@@ -34,6 +34,9 @@ export const CLAUDE_PROVIDER_ID = "bifrost-claude"
  */
 export const GO_PROVIDER_ID = "opencode-bifrost-go"
 
+/** GitHub Copilot models, served on the Gateway's OpenAI-compatible route. */
+export const COPILOT_PROVIDER_ID = "bifrost-copilot"
+
 /** OpenCode's Jev decision models, on the Gateway's System One route. */
 export const JEV_PROVIDER_ID = "bifrost-jev"
 
@@ -93,6 +96,15 @@ export function buildProviders(gatewayURL: string, discovered: DiscoveredModels)
       package: "aisdk:@ai-sdk/openai-compatible",
       baseURL: `${gatewayURL}/v1`,
       models: discovered.go,
+    })
+  }
+  if (discovered.copilot.length > 0) {
+    providers.push({
+      providerID: COPILOT_PROVIDER_ID,
+      providerName: "GitHub Copilot (Bifrost)",
+      package: "aisdk:@ai-sdk/openai-compatible",
+      baseURL: `${gatewayURL}/v1`,
+      models: discovered.copilot,
     })
   }
   return providers

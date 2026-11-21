@@ -28,6 +28,18 @@ bifrost:
         network_config:
           base_url: {{ upstream "anthropic-api" }}
           allow_private_network: true
+      github-copilot:
+        keys:
+          # A pre-minted Copilot token, so the provider never exchanges one with
+          # api.github.com. The stub's plain-http URL is refused before any
+          # request, so listing Copilot models fails harmlessly.
+          - name: github-copilot
+            value: e2e-copilot-token
+            models: ["*"]
+            weight: 1
+        network_config:
+          base_url: {{ upstream "github-copilot" }}
+          allow_private_network: true
       anthropic:
         network_config:
           base_url: {{ upstream "meridian" }}

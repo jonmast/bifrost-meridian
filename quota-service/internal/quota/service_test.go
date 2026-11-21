@@ -163,10 +163,11 @@ func claudeReturning(fiveHour, sevenDay float64, reset5h, reset7d time.Time) htt
 }
 
 type window struct {
-	Utilization float64    `json:"utilization"`
-	ResetsAt    *time.Time `json:"resets_at"`
-	FetchedAt   time.Time  `json:"fetched_at"`
-	Stale       bool       `json:"stale"`
+	Utilization   float64    `json:"utilization"`
+	ResetsAt      *time.Time `json:"resets_at"`
+	FetchedAt     time.Time  `json:"fetched_at"`
+	Stale         bool       `json:"stale"`
+	WindowSeconds *float64   `json:"window_seconds"`
 }
 
 type upstream struct {

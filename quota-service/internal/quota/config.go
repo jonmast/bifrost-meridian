@@ -29,6 +29,10 @@ type Config struct {
 
 	OpenCodeGoURL    string
 	OpenCodeGoAPIKey string
+	// CopilotURL serves GitHub's Copilot account endpoint; empty token turns
+	// the copilot Upstream off.
+	CopilotURL   string
+	CopilotToken string
 	// BifrostURL is the Gateway whose request logs are copied; empty means
 	// none. BifrostSetupToken authorises its /api/* calls.
 	BifrostURL        string
@@ -40,6 +44,7 @@ type Config struct {
 	// Per-source poll intervals; zero means PollInterval.
 	ClaudePollInterval     time.Duration
 	OpenCodeGoPollInterval time.Duration
+	CopilotPollInterval    time.Duration
 	BifrostPollInterval    time.Duration
 	// MeridianTelemetryPollInterval is how often Meridian's telemetry is
 	// copied. It must be short enough that Meridian's ring buffers don't
@@ -52,6 +57,7 @@ func (c Config) interval(source string) time.Duration {
 	d := map[string]time.Duration{
 		UpstreamClaude:     c.ClaudePollInterval,
 		UpstreamOpenCodeGo: c.OpenCodeGoPollInterval,
+		UpstreamCopilot:    c.CopilotPollInterval,
 		SourceBifrost:      c.BifrostPollInterval,
 		SourceMeridian:     c.MeridianTelemetryPollInterval,
 	}[source]
@@ -85,6 +91,9 @@ func ConfigFromEnv() (Config, error) {
 		OpenCodeGoURL:    getenv("OPENCODE_GO_URL", "https://opencode.ai"),
 		OpenCodeGoAPIKey: os.Getenv("OPENCODE_GO_API_KEY"),
 
+		CopilotURL:   getenv("COPILOT_URL", "https://api.github.com"),
+		CopilotToken: os.Getenv("COPILOT_TOKEN"),
+
 		BifrostURL:          os.Getenv("BIFROST_URL"),
 		BifrostSetupToken:   os.Getenv("BIFROST_SETUP_TOKEN"),
 		BifrostDashboardURL: os.Getenv("BIFROST_DASHBOARD_URL"),
@@ -96,6 +105,7 @@ func ConfigFromEnv() (Config, error) {
 		"POLL_INTERVAL":             &cfg.PollInterval,
 		"CLAUDE_POLL_INTERVAL":      &cfg.ClaudePollInterval,
 		"OPENCODE_GO_POLL_INTERVAL": &cfg.OpenCodeGoPollInterval,
+		"COPILOT_POLL_INTERVAL":     &cfg.CopilotPollInterval,
 		"BIFROST_POLL_INTERVAL":     &cfg.BifrostPollInterval,
 		"CLAUDE_LOGIN_WARN":         &cfg.ClaudeLoginWarn,
 

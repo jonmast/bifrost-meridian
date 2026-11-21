@@ -114,6 +114,14 @@ export function goModel(gatewayURL: string, model: DiscoveredModel): Model<Api> 
 }
 
 /**
+ * Copilot models use the same OpenAI-compatible route and request fields as
+ * Go; Bifrost converts `reasoning_effort` to what the Copilot endpoint takes.
+ */
+export function copilotModel(gatewayURL: string, model: DiscoveredModel): Model<Api> {
+  return goModel(gatewayURL, model)
+}
+
+/**
  * pi-ai's System One classifier, taken from its built-in TypeSafe provider.
  * Pi's extension loader serves `@earendil-works/pi-ai/providers/all` but not
  * the `api/*` module that exports the classifier itself. Undefined when this

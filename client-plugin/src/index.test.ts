@@ -8,6 +8,7 @@ import { PARENT_SESSION_HEADER, REQUEST_ID_HEADER, SESSION_HEADER } from "@jonma
 import { stubPocketID, type StubPocketID } from "@jonmast/bifrost-client-shared/testing"
 import plugin, {
   CLAUDE_PROVIDER_ID,
+  COPILOT_PROVIDER_ID,
   DEFAULT_POCKET_ID_CLIENT_ID,
   GO_PROVIDER_ID,
   INTEGRATION_ID,
@@ -444,6 +445,28 @@ describe("Client Plugin", () => {
 
     const discovery = gateway.seen.find((r) => r.path === "/v1/models")!
     expect(discovery.headers.get("authorization")).toBe(`Bearer ${VIRTUAL_KEY}`)
+  })
+
+  test("registers Copilot models on /v1 under their own provider", async () => {
+    const gateway = stubGateway([...MODELS, "github-copilot/gpt-5.5"])
+    cleanups.push(gateway.down)
+    const host = fakeHost({
+      options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 },
+      key: VIRTUAL_KEY,
+    })
+    await start(host)
+
+    const copilot = host.providers.get(COPILOT_PROVIDER_ID)!
+    expect(copilot.package).toBe("aisdk:@ai-sdk/openai-compatible")
+    expect(copilot.settings.baseURL).toBe(`${gateway.url}/v1`)
+    expect(copilot.settings.apiKey).toBe(VIRTUAL_KEY)
+    const gpt = host.models.get(COPILOT_PROVIDER_ID)!.get("gpt-5.5")!
+    expect(gpt.modelID).toBe("github-copilot/gpt-5.5")
+
+    // Discovery still ignores Upstreams the Client Plugin doesn't own.
+    expect([...host.providers.keys()].sort()).toEqual(
+      [CLAUDE_PROVIDER_ID, GO_PROVIDER_ID, COPILOT_PROVIDER_ID, JEV_PROVIDER_ID].sort(),
+    )
   })
 
   test("sends the Virtual Key in each SDK's native header", async () => {

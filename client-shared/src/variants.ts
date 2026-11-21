@@ -1,12 +1,12 @@
 /**
- * Reasoning-level variants for Claude and OpenCode Go models.
+ * Reasoning-level variants for Claude, OpenCode Go and Copilot models.
  *
  * The Gateway's `/v1/models` does not report reasoning levels for
  * `opencode-go/*`: opencode.ai lists bare IDs and Bifrost passes them through
  * without `reasoning` data (checked against Bifrost 411d62b, 2026-09-27). So
- * models.dev's `reasoning_options` is the primary source for both Upstreams.
+ * models.dev's `reasoning_options` is the primary source for every Upstream.
  * For Go, a static table covers models.dev being unreachable or not knowing a
- * model; models.dev covers Claude well enough to need none.
+ * model; models.dev covers Claude and Copilot well enough to need none.
  */
 
 import type { ModelVariant } from "./catalog.js"
@@ -46,6 +46,16 @@ export function goReasoningVariants(modelID: string, efforts: string[] | undefin
   // Bifrost's OpenAI-compatible route reads `reasoning_effort` and re-applies
   // it in the Upstream's own format.
   return levels.map((level) => ({ id: level, body: { reasoning_effort: level } }))
+}
+
+/**
+ * Variants for one Copilot model, from models.dev's levels only. The Go
+ * fallback table is deliberately not used: it is snapshotted from OpenCode
+ * Go's catalog, and a bare ID that both Upstreams serve (a Claude model, say)
+ * does not carry Go's levels on Copilot.
+ */
+export function copilotReasoningVariants(efforts: string[] | undefined): ModelVariant[] {
+  return (efforts ?? []).map((level) => ({ id: level, body: { reasoning_effort: level } }))
 }
 
 /** Variants for one Claude model, from models.dev's levels only. */

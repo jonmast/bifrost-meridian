@@ -18,6 +18,8 @@ import (
 // ignored. opencode-go also appears under its old OpenAI-compatible name.
 var cpaProviders = map[string]string{
 	"claude":                        UpstreamClaude,
+	"copilot":                       UpstreamCopilot,
+	"github-copilot":                UpstreamCopilot,
 	"opencode-go":                   UpstreamOpenCodeGo,
 	"openai-compatible-opencode go": UpstreamOpenCodeGo,
 }

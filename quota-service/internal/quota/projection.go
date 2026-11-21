@@ -57,6 +57,8 @@ var windowSpan = map[string]func(reset time.Time) time.Time{
 	"7d_fable": func(r time.Time) time.Time { return r.Add(-7 * 24 * time.Hour) },
 	"weekly":   func(r time.Time) time.Time { return r.Add(-7 * 24 * time.Hour) },
 	"monthly":  func(r time.Time) time.Time { return r.AddDate(0, -1, 0) },
+	// Copilot's premium requests reset each calendar month.
+	"premium": func(r time.Time) time.Time { return r.AddDate(0, -1, 0) },
 }
 
 // uniformRates is the flat shape backing the uniform basis: it makes the

@@ -92,6 +92,12 @@ func New(ctx context.Context, cfg Config, opts Options) (*Service, error) {
 		newSource(UpstreamClaude, s.pollQuota(claude.fetch)),
 		newSource(UpstreamOpenCodeGo, s.pollQuota(openCodeGo.fetch)),
 	}
+	// No token means no Copilot seat is wired up; leave the Upstream out
+	// rather than reporting a poll that can never succeed.
+	if cfg.CopilotToken != "" {
+		copilot := &copilotClient{baseURL: cfg.CopilotURL, token: cfg.CopilotToken, http: opts.HTTPClient}
+		s.quota = append(s.quota, newSource(UpstreamCopilot, s.pollQuota(copilot.fetch)))
+	}
 	telemetry := &meridianTelemetryClient{baseURL: cfg.MeridianURL, apiKey: cfg.MeridianAPIKey, http: opts.HTTPClient}
 	s.telemetry = append(s.telemetry, newSource(SourceMeridian, s.pollMeridian(telemetry)))
 	if cfg.BifrostURL != "" {

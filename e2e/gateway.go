@@ -204,7 +204,7 @@ func Start(t *testing.T, opts Options) *Gateway {
 // DefaultUpstreams are the stubs every Gateway gets, one per provider the
 // chart enables by default. testdata/site-values.yaml.tmpl points each
 // provider at its stub so no test reaches a real Upstream.
-var DefaultUpstreams = []string{"opencode-go", "opencode-jev", "anthropic-api", "meridian"}
+var DefaultUpstreams = []string{"opencode-go", "opencode-jev", "anthropic-api", "meridian", "github-copilot"}
 
 // defaultHandlers answer for default stubs that don't speak the OpenAI API,
 // including the Gateway's boot-time model listing.

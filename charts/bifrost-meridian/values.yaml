@@ -109,6 +109,17 @@ bifrost:
           base_provider_type: typesafe
           allowed_requests:
             decisions: true
+      # GitHub Copilot on a personal seat, served as github-copilot/<model>.
+      # Bifrost exchanges the GitHub token for Copilot tokens (about thirty
+      # minutes each) and refreshes them, looks up the plan's API host, and
+      # sends the editor-identity headers Copilot requires. The token is a
+      # `ghu_` Copilot CLI sign-in token or a PAT with Copilot Requests.
+      github-copilot:
+        keys:
+          - name: github-copilot
+            value: env.GITHUB_COPILOT_TOKEN
+            models: ["*"]
+            weight: 1
       # Anthropic's API on a pay-per-token key, served as anthropic-api/<model>.
       # Meridian keeps the built-in anthropic slot and /anthropic_passthrough.
       anthropic-api:
@@ -186,6 +197,10 @@ bifrost:
         existingSecret: bifrost-secrets
         key: anthropic_api_key
         envVar: ANTHROPIC_API_KEY
+      github-copilot:
+        existingSecret: bifrost-secrets
+        key: github_copilot_token
+        envVar: GITHUB_COPILOT_TOKEN
 
   storage:
     mode: postgres
@@ -417,6 +432,13 @@ quota-service:
                 secretKeyRef:
                   name: bifrost-secrets
                   key: opencode_go_api_key
+            # The same Copilot token the Gateway's github-copilot provider uses;
+            # empty turns the copilot Upstream off.
+            COPILOT_TOKEN:
+              valueFrom:
+                secretKeyRef:
+                  name: bifrost-secrets
+                  key: github_copilot_token
             # The Gateway Service, named as the upstream chart names it by default.
             BIFROST_URL: >-
               http://{{ ternary .Release.Name (printf "%s-bifrost" .Release.Name) (contains "bifrost" .Release.Name) }}:8080

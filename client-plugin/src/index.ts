@@ -2,6 +2,7 @@ import { Plugin, type Credential } from "@opencode/plugin"
 import {
   buildProviders,
   CLAUDE_PROVIDER_ID,
+  COPILOT_PROVIDER_ID,
   credentialFingerprint,
   discoverModels,
   GO_PROVIDER_ID,
@@ -123,7 +124,7 @@ export function readOptions(input?: Record<string, unknown>): ClientPluginOption
   }
 }
 
-const OWNED_PROVIDERS = new Set<string>([CLAUDE_PROVIDER_ID, GO_PROVIDER_ID])
+const OWNED_PROVIDERS = new Set<string>([CLAUDE_PROVIDER_ID, GO_PROVIDER_ID, COPILOT_PROVIDER_ID])
 
 export default Plugin.define({
   id: "opencode-bifrost",
@@ -434,7 +435,7 @@ export default Plugin.define({
         return undefined
       })
       if (!fresh) return
-      if (fresh.length === 0) return report.failed("the Gateway listed no Claude or Go models")
+      if (fresh.length === 0) return report.failed("the Gateway listed no Claude, Go or Copilot models")
       report.recovered()
 
       const merged = preserveVariants(preserveMetadata(fresh, providers), providers)
@@ -672,4 +673,4 @@ function stringOption(value: unknown) {
   return typeof value === "string" && value.trim() !== "" ? value : undefined
 }
 
-export { CLAUDE_PROVIDER_ID, GO_PROVIDER_ID, JEV_PROVIDER_ID } from "./catalog.js"
+export { CLAUDE_PROVIDER_ID, COPILOT_PROVIDER_ID, GO_PROVIDER_ID, JEV_PROVIDER_ID } from "./catalog.js"

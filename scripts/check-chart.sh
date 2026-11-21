@@ -166,6 +166,12 @@ got=$(echo "$config" | yq -p json '.setup_token')
 got=$(yq ea -N "$deploy | .spec.template.spec.containers[] | select(.name == \"bifrost\") | .env[] | select(.name == \"BIFROST_SETUP_TOKEN\") | .valueFrom.secretKeyRef.name" "$out")
 [ "$got" = "bifrost-setup-token" ] || fail "Gateway BIFROST_SETUP_TOKEN comes from '$got', want Secret bifrost-setup-token"
 
+# GitHub Copilot: config.json reads its token from the env, filled from bifrost-secrets.
+got=$(echo "$config" | yq -p json '.providers["github-copilot"].keys[0].value')
+[ "$got" = "env.GITHUB_COPILOT_TOKEN" ] || fail "github-copilot provider value is '$got', want env.GITHUB_COPILOT_TOKEN"
+got=$(yq ea -N "$deploy | .spec.template.spec.containers[] | select(.name == \"bifrost\") | .env[] | select(.name == \"GITHUB_COPILOT_TOKEN\") | .valueFrom.secretKeyRef.name" "$out")
+[ "$got" = "bifrost-secrets" ] || fail "Gateway GITHUB_COPILOT_TOKEN comes from '$got', want Secret bifrost-secrets"
+
 # Sextant: image, fixed Secret names, the Gateway it reads, and two Ingresses
 # on one TLS host: Quota and /healthz open, everything else behind forward-auth.
 quota='select(.metadata.labels["app.kubernetes.io/name"] == "quota-service")'
@@ -176,7 +182,7 @@ qc="$quota | select(.kind == \"Deployment\") | .spec.template.spec.containers[0]
 got=$(yq ea -N "$qc | .image" "$out")
 [ -z "$quota_image" ] || [ "$got" = "$quota_image" ] || fail "Sextant image is '$got', want '$quota_image'"
 case "$got" in ghcr.io/jonmast/quota-service:*) ;; *) fail "Sextant image is '$got'" ;; esac
-for pair in MERIDIAN_API_KEY:meridian-api-key OPENCODE_GO_API_KEY:bifrost-secrets BIFROST_SETUP_TOKEN:bifrost-setup-token PGUSER:quota-postgres-credentials PGPASSWORD:quota-postgres-credentials; do
+for pair in MERIDIAN_API_KEY:meridian-api-key OPENCODE_GO_API_KEY:bifrost-secrets COPILOT_TOKEN:bifrost-secrets BIFROST_SETUP_TOKEN:bifrost-setup-token PGUSER:quota-postgres-credentials PGPASSWORD:quota-postgres-credentials; do
 	var=${pair%%:*}
 	want=${pair#*:}
 	got=$(yq ea -N "$qc | .env[] | select(.name == \"$var\") | .valueFrom.secretKeyRef.name" "$out")
