@@ -292,11 +292,12 @@ meridian:
             - name: MERIDIAN_NO_FILE_CHANGES
               value: "1"
             # Official Meridian plugins: strip the harness's identifying prompt
-            # fingerprints before Claude sees them (opencode / pi adapters).
+            # fingerprints before Claude sees them (opencode / pi adapters, and
+            # Hermes Agent's tool identifiers on any adapter).
             # The image entrypoint `npm install`s them into the PVC-backed
             # config dir on every start, so Meridian needs npm-registry egress.
             - name: MERIDIAN_PLUGINS
-              value: "@rynfar/meridian-plugin-opencode-scrub@0.3.0,@rynfar/meridian-plugin-pi-scrub@0.2.3"
+              value: "@rynfar/meridian-plugin-opencode-scrub@0.3.0,@rynfar/meridian-plugin-pi-scrub@0.2.3,@rynfar/meridian-plugin-hermes-scrub@0.2.0"
           ports:
             - name: http
               containerPort: 3456
