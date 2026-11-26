@@ -52,10 +52,10 @@ Run `opencode auth login` twice, pasting your Virtual Key each time:
 
 OpenCode then sends the key as `x-api-key` (Anthropic) and `Authorization: Bearer` (`/v1`). The Gateway accepts both as a Virtual Key and never forwards it.
 
-## Why the Go provider ID must start with `opencode`
+## Why the Go provider ID still starts with `opencode`
 
-opencode.ai needs `x-opencode-session` on every Go request for sticky routing, prompt caching and usage accounting. Bifrost's `opencode-go` provider doesn't add it (bifrost#6815; fixes pending in bifrost#6818 and bifrost#7052). OpenCode sends its `x-opencode-session`, `x-opencode-request`, `x-opencode-client` and `x-opencode-project` headers only when the **provider ID starts with `opencode`** (its `opencode/<version>` User-Agent goes with every request). The chart's `client.header_filter_config.allowlist` then forwards them, and the User-Agent, to opencode.ai under their bare names.
+opencode.ai needs `x-opencode-session` on every Go request for sticky routing, prompt caching and usage accounting. Since Bifrost 2.6.0 the `opencode-go` provider resolves it itself (bifrost#7052): a client-sent value wins, namespaced with the Virtual Key (`<vk-id>:<value>`); with no client value it generates a fresh per-request UUID, which keeps the request compliant but carries no affinity across turns. Bifrost 2.5.1 and older did not add the header at all (bifrost#6815). OpenCode sends its `x-opencode-session`, `x-opencode-request`, `x-opencode-client` and `x-opencode-project` headers only when the **provider ID starts with `opencode`** (its `opencode/<version>` User-Agent goes with every request). The chart's `client.header_filter_config.allowlist` then forwards them, and the User-Agent, to opencode.ai under their bare names.
 
-So with the provider ID `opencode-bifrost-go` (the Client Plugin's ID too), the headers reach opencode.ai. With any other ID they are never sent. The stock `anthropic` provider doesn't send them either, which the Claude route tolerates.
+So with the provider ID `opencode-bifrost-go` (the Client Plugin's ID too), the headers reach opencode.ai. With any other ID they are never sent, and every Go request relies on Bifrost's per-request fallback: accepted, but a cold backend each turn. The stock `anthropic` provider doesn't send them either, which the Claude route tolerates.
 
-Once bifrost#6818 or bifrost#7052 lands, the provider ID requirement and the `x-opencode-*` allowlist entries can be re-evaluated.
+The `x-opencode-*` allowlist entries stay: they forward OpenCode's own values (and the sibling headers) under their bare names, which is what keeps one conversation on one backend.

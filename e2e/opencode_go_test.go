@@ -5,6 +5,7 @@ package e2e
 import (
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -95,7 +96,16 @@ func TestOpenCodeGoHeadersReachUpstream(t *testing.T) {
 			t.Fatalf("status %s: %s", resp.Status, body)
 		}
 		got := onlyRequest(t, gw.Upstream("opencode-go"), "/v1/chat/completions")
-		assertHeaders(t, got, opencodeHeaders)
+		// Bifrost owns x-opencode-session on the OpenCode provider family: a
+		// client value is namespaced with the Virtual Key (<vk-id>:<client>),
+		// and a request without one gets a generated session. Every other
+		// allowlisted header still reaches the Upstream unchanged.
+		want := maps.Clone(opencodeHeaders)
+		delete(want, "x-opencode-session")
+		assertHeaders(t, got, want)
+		if s := got.Header.Get("x-opencode-session"); !strings.HasSuffix(s, ":"+opencodeHeaders["x-opencode-session"]) {
+			t.Errorf("stub saw x-opencode-session = %q, want the client value namespaced by the Virtual Key", s)
+		}
 		if ua := got.Header.Get("User-Agent"); ua != opencodeUserAgent {
 			t.Errorf("stub saw User-Agent %q, want %q", ua, opencodeUserAgent)
 		}

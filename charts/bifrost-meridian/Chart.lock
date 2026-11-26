@@ -1,12 +1,12 @@
 dependencies:
 - name: bifrost
   repository: https://maximhq.github.io/bifrost/helm-charts
-  version: 2.1.48
+  version: 2.1.49
 - name: app-template
   repository: https://bjw-s-labs.github.io/helm-charts
   version: 5.2.1
 - name: app-template
   repository: https://bjw-s-labs.github.io/helm-charts
   version: 5.2.1
-digest: sha256:fbd610cba3d24a5651857e30fb2c31fa02e961f0ca85c0da073c932e4ae0b809
-generated: "2026-11-10T18:54:15.906585126-05:00"
+digest: sha256:40938a67c1853f267862e11aaac1fce3e52cb53e3a01c017abd3c60abe51c581
+generated: "2026-11-23T06:41:55.81540881Z"
