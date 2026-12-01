@@ -55,11 +55,12 @@ type claudeLimit struct {
 	} `json:"scope"`
 }
 
-// fetch reads GET /api/oauth/usage and returns a sample for 5h and 7d, and
-// for 7d_fable when the plan has that per-model weekly limit, naming the
-// missing required windows in a *missingWindowsError. 7d_fable is optional:
-// its absence is never reported, and alone it makes no usable poll. An access
-// token the endpoint rejects is refreshed once and the call retried.
+// fetch reads GET /api/oauth/usage and returns a sample for 7d, and for 5h
+// and 7d_fable when the plan has them, naming the missing windows in a
+// *missingWindowsError when 7d is absent. 5h is optional because some plans
+// (Ultra) have no five-hour limit; 7d_fable is optional and alone makes no
+// usable poll. An access token the endpoint rejects is refreshed once and the
+// call retried.
 func (c *claudeClient) fetch(ctx context.Context, now time.Time) ([]Sample, error) {
 	token, err := c.login.accessToken(ctx, now, "")
 	if err != nil {
@@ -100,6 +101,9 @@ func (c *claudeClient) fetch(ctx context.Context, now time.Time) ([]Sample, erro
 	}
 	if len(samples) == 0 {
 		return nil, missingWindows("claude", missing)
+	}
+	if u.SevenDay != nil && u.SevenDay.Utilization != nil {
+		missing = nil
 	}
 	if l := u.fable(); l != nil {
 		samples = append(samples, Sample{Upstream: UpstreamClaude, Window: "7d_fable", ObservedAt: now, Utilization: *l.Percent, ResetsAt: l.ResetsAt})

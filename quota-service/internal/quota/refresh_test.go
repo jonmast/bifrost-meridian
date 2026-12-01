@@ -147,7 +147,8 @@ func startScheduledBoth(t *testing.T, stub, goStub *countingUpstream) *schedHarn
 	})
 	(&harness{api: api}).eventuallyAll(t, func(ups map[string]upstream) bool {
 		c, g := ups["claude"], ups["opencode-go"]
-		return (hasWindows(c) || c.LastError != nil) && (len(g.Windows) == 3 || g.LastError != nil)
+		_, has7d := c.Windows["7d"]
+		return (has7d || c.LastError != nil) && (len(g.Windows) == 3 || g.LastError != nil)
 	})
 	h.assertHits(t, 1)
 	if got := goStub.hits.Load(); got != 1 {

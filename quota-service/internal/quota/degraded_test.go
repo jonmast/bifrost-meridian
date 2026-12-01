@@ -51,14 +51,35 @@ func TestDegradedClaudePollStoresPresentWindowsWithoutBackoff(t *testing.T) {
 
 func TestNullUtilizationCountsAsMissing(t *testing.T) {
 	h := startScheduled(t, &countingUpstream{body: `{
-		"five_hour":{"utilization":null,"resets_at":"2026-09-01T15:00:00Z"},
-		"seven_day":{"utilization":40,"resets_at":null}}`})
+		"five_hour":{"utilization":30,"resets_at":"2026-09-01T15:00:00Z"},
+		"seven_day":{"utilization":null,"resets_at":"2026-09-05T15:00:00Z"}}`})
 
 	claude := h.upstreamQuota(t, "claude")
-	if len(claude.Windows) != 1 || claude.Windows["7d"].Utilization != 40 {
-		t.Fatalf("windows = %+v, want only 7d at 40", claude.Windows)
+	if len(claude.Windows) != 1 || claude.Windows["5h"].Utilization != 30 {
+		t.Fatalf("windows = %+v, want only 5h at 30", claude.Windows)
 	}
-	assertLastErrorMentions(t, claude, "5h")
+	assertLastErrorMentions(t, claude, "lacks 7d")
+}
+
+// Plans without a five-hour limit (Ultra) report only weekly windows.
+func TestPollWithout5hIsComplete(t *testing.T) {
+	for name, body := range map[string]string{
+		"null utilization": `{"five_hour":{"utilization":null,"resets_at":null},"seven_day":{"utilization":40,"resets_at":null}}`,
+		"null window":      `{"five_hour":null,"seven_day":{"utilization":40,"resets_at":null}}`,
+		"absent window":    `{"seven_day":{"utilization":40,"resets_at":null}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := startScheduled(t, &countingUpstream{body: body})
+
+			claude := h.upstreamQuota(t, "claude")
+			if claude.LastError != nil {
+				t.Fatalf("last_error = %q, want null", *claude.LastError)
+			}
+			if len(claude.Windows) != 1 || claude.Windows["7d"].Utilization != 40 {
+				t.Fatalf("windows = %+v, want only 7d at 40", claude.Windows)
+			}
+		})
+	}
 }
 
 func TestClaudePollWithNoKnownWindowFailsAndBacksOff(t *testing.T) {
