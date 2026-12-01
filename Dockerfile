@@ -20,7 +20,8 @@ RUN npm ci
 
 COPY bifrost/ui/ ./
 
-RUN npm run build-enterprise
+# Bifrost 2.6.0's UI build exhausts Node's default ~2 GB heap.
+RUN NODE_OPTIONS=--max-old-space-size=4096 npm run build-enterprise
 
 # --- Go Build Stage: Compile the host binary and Plugins ---
 FROM docker.io/library/golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
