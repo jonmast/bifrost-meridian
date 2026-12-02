@@ -443,15 +443,12 @@ describe("Pi extension", () => {
     const pi = await load({ agentDir, options })
 
     const classifiers = pi.provider().getAllModels!().filter((m) => m.type === "classifier")
-    expect(classifiers.map((m) => [m.id, m.api])).toEqual([
-      ["opencode-jev/jev-1.13", "typesafe-system-one"],
-      ["opencode-jev/jev-1.13-free", "typesafe-system-one"],
-    ])
+    expect(classifiers.map((m) => [m.id, m.api])).toEqual([["opencode-jev/jev-1.14", "typesafe-system-one"]])
     expect(classifiers[0]).toMatchObject({
       provider: PROVIDER_ID,
       baseUrl: `${options.gatewayURL}/typesafe/v1`,
       input: ["text"],
-      contextWindow: 32_000,
+      contextWindow: 64_000,
     })
   })
 
@@ -463,7 +460,7 @@ describe("Pi extension", () => {
     await credentials.modify(PROVIDER_ID, async () => ({ type: "api_key", key: VIRTUAL_KEY }))
     const models = createModels({ credentials })
     models.setProvider(pi.provider())
-    const jev = models.getModelOfType("classifier", PROVIDER_ID, "opencode-jev/jev-1.13")!
+    const jev = models.getModelOfType("classifier", PROVIDER_ID, "opencode-jev/jev-1.14")!
     const result = await models.classify(jev, {
       state: { message: "The change works, thanks." },
       questions: {
@@ -480,7 +477,7 @@ describe("Pi extension", () => {
     const [request] = gateway.requests("/typesafe/v1/systemone")
     expect(request.headers.get("authorization")).toBe(`Bearer ${VIRTUAL_KEY}`)
     expect(request.headers.get("x-request-id")).not.toBeNull()
-    expect(request.body).toMatchObject({ model: "opencode-jev/jev-1.13", state: { message: "The change works, thanks." } })
+    expect(request.body).toMatchObject({ model: "opencode-jev/jev-1.14", state: { message: "The change works, thanks." } })
   })
 
   test("keeps a Claude and a Go model with the same bare ID apart", async () => {

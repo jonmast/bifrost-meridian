@@ -94,17 +94,18 @@ bifrost:
             value: env.OPENCODE_GO_API_KEY
             models: ["*"]
             weight: 1
-      # Jev on OpenCode's System One endpoint, served on /v1/decisions as
-      # opencode-jev/<model>. Same wire format as Typesafe; the provider
-      # appends /v1/systemone to the base URL.
+      # Jev on OpenCode Go's System One endpoint, billed to the Go
+      # subscription and served on /v1/decisions as opencode-jev/<model>.
+      # Same wire format as Typesafe; the provider appends /v1/systemone to
+      # the base URL.
       opencode-jev:
         keys:
           - name: opencode-jev
             value: env.OPENCODE_GO_API_KEY
-            models: ["jev-1.13", "jev-1.13-free"]
+            models: ["jev-1.14"]
             weight: 1
         network_config:
-          base_url: https://opencode.ai/inference/systemone
+          base_url: https://opencode.ai/inference/go/systemone
         custom_provider_config:
           base_provider_type: typesafe
           allowed_requests:

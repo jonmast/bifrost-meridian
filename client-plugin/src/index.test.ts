@@ -1144,13 +1144,13 @@ describe("Jev decision models", () => {
     expect(jev.integrationID).toBe(INTEGRATION_ID)
 
     const models = host.models.get(JEV_PROVIDER_ID)!
-    expect([...models.keys()]).toEqual(["jev-1.13", "jev-1.13-free"])
-    expect(models.get("jev-1.13")).toMatchObject({
+    expect([...models.keys()]).toEqual(["jev-1.14"])
+    expect(models.get("jev-1.14")).toMatchObject({
       type: "decision",
-      modelID: "opencode-jev/jev-1.13",
-      name: "Jev 1.13",
+      modelID: "opencode-jev/jev-1.14",
+      name: "Jev 1.14",
       capabilities: { input: ["text"] },
-      limit: { context: 32_000 },
+      limit: { context: 64_000 },
     })
   })
 
@@ -1162,7 +1162,7 @@ describe("Jev decision models", () => {
     await start(host)
 
     expect(host.providers.get(CLAUDE_PROVIDER_ID)).toBeUndefined()
-    expect([...host.models.get(JEV_PROVIDER_ID)!.keys()]).toEqual(["jev-1.13", "jev-1.13-free"])
+    expect([...host.models.get(JEV_PROVIDER_ID)!.keys()]).toEqual(["jev-1.14"])
   })
 
   test("names the machine in a provider header, since OpenCode runs no hook for a decision", async () => {

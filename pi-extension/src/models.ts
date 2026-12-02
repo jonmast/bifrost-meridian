@@ -44,11 +44,8 @@ export const classifierBaseURL = (gatewayURL: string) => `${gatewayURL}/typesafe
  * the `opencode-jev` key's models in the chart. Metadata is Pi's own catalog
  * entry for OpenCode's Jev.
  */
-const CLASSIFIERS = [
-  { id: "opencode-jev/jev-1.13", name: "Jev 1.13" },
-  { id: "opencode-jev/jev-1.13-free", name: "Jev 1.13 Free" },
-] as const
-const JEV_CONTEXT_WINDOW = 32_000
+const CLASSIFIERS = [{ id: "opencode-jev/jev-1.14", name: "Jev 1.14" }] as const
+const JEV_CONTEXT_WINDOW = 64_000
 
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
 

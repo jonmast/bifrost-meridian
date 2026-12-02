@@ -46,11 +46,8 @@ export const JEV_PROVIDER_ID = "bifrost-jev"
  * endpoint serves no model list for Bifrost to fall back on. Keep in step with
  * the `opencode-jev` key's models in the chart.
  */
-export const JEV_MODELS = [
-  { id: "jev-1.13", name: "Jev 1.13" },
-  { id: "jev-1.13-free", name: "Jev 1.13 Free" },
-] as const
-export const JEV_CONTEXT_WINDOW = 32_000
+export const JEV_MODELS = [{ id: "jev-1.14", name: "Jev 1.14" }] as const
+export const JEV_CONTEXT_WINDOW = 64_000
 
 /**
  * The Jev provider. OpenCode's TypeSafe decisions package posts to
