@@ -40,6 +40,9 @@ export const COPILOT_PROVIDER_ID = "bifrost-copilot"
 /** OpenCode's Jev decision models, on the Gateway's System One route. */
 export const JEV_PROVIDER_ID = "bifrost-jev"
 
+/** OpenCode Console image models, on the Gateway's OpenAI-compatible route. */
+export const IMAGES_PROVIDER_ID = "bifrost-images"
+
 /**
  * The Gateway's decision models. They are hardcoded because the Gateway can't
  * list them: `opencode-jev` allows decisions only, and OpenCode's System One
@@ -61,6 +64,28 @@ export function jevProvider(gatewayURL: string) {
     package: "@opencode/ai/providers/typesafe-ai/decisions",
     baseURL: `${gatewayURL}/typesafe/v1`,
     models: JEV_MODELS.map((model) => ({ ...model, upstreamID: `opencode-jev/${model.id}` })),
+  }
+}
+
+/**
+ * OpenCode Console's image models. They are hardcoded because the Console
+ * model list omits image models, so the Gateway can't discover them. Keep in
+ * step with the chart's `opencode-images` provider.
+ */
+export const IMAGE_MODELS = [{ id: "gemini-nano-banana-2.1", name: "Nano Banana 2.1" }] as const
+export const IMAGE_CONTEXT_WINDOW = 32_000
+
+/**
+ * The image provider. Its requests go to the Gateway's OpenAI images route,
+ * which Bifrost maps onto Gemini's native generateContent for this model.
+ */
+export function imageProvider(gatewayURL: string) {
+  return {
+    providerID: IMAGES_PROVIDER_ID,
+    providerName: "Images (Bifrost)",
+    package: "aisdk:@ai-sdk/openai-compatible",
+    baseURL: `${gatewayURL}/v1`,
+    models: IMAGE_MODELS.map((model) => ({ ...model, upstreamID: `opencode-images/${model.id}` })),
   }
 }
 

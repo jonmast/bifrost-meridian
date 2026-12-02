@@ -6,6 +6,9 @@ import {
   credentialFingerprint,
   discoverModels,
   GO_PROVIDER_ID,
+  IMAGE_CONTEXT_WINDOW,
+  IMAGES_PROVIDER_ID,
+  imageProvider,
   isFreshCatalog,
   jitteredInterval,
   JEV_CONTEXT_WINDOW,
@@ -124,7 +127,12 @@ export function readOptions(input?: Record<string, unknown>): ClientPluginOption
   }
 }
 
-const OWNED_PROVIDERS = new Set<string>([CLAUDE_PROVIDER_ID, GO_PROVIDER_ID, COPILOT_PROVIDER_ID])
+const OWNED_PROVIDERS = new Set<string>([
+  CLAUDE_PROVIDER_ID,
+  GO_PROVIDER_ID,
+  COPILOT_PROVIDER_ID,
+  IMAGES_PROVIDER_ID,
+])
 
 export default Plugin.define({
   id: "opencode-bifrost",
@@ -272,6 +280,31 @@ export default Plugin.define({
           // OpenCode's Jev takes text only.
           m.capabilities.input = ["text"] as typeof m.capabilities.input
           m.limit.context = JEV_CONTEXT_WINDOW
+        })
+      }
+
+      // Same hardcoding, for the same reason: OpenCode's Console model list
+      // omits image models. The type is what makes `generate_image` offer
+      // them; without it OpenCode treats every catalog model as chat.
+      const images = imageProvider(options.gatewayURL)
+      draft.update(images.providerID, (p) => {
+        p.name = images.providerName
+        p.package = images.package
+        p.integrationID = INTEGRATION_ID as unknown as typeof p.integrationID
+        p.settings = { ...p.settings, baseURL: images.baseURL }
+        if (options.machine) {
+          p.settings.headers = { ...(p.settings.headers as Record<string, string> | undefined), [MACHINE_HEADER]: options.machine }
+        }
+      })
+      for (const model of images.models) {
+        draft.models.update(images.providerID, model.id, (m) => {
+          m.type = "image"
+          m.modelID = model.upstreamID as unknown as typeof m.modelID
+          m.name = model.name
+          m.capabilities.tools = false
+          m.capabilities.input = ["text", "image"] as typeof m.capabilities.input
+          m.capabilities.output = ["image"] as typeof m.capabilities.output
+          m.limit.context = IMAGE_CONTEXT_WINDOW
         })
       }
     })
@@ -673,4 +706,10 @@ function stringOption(value: unknown) {
   return typeof value === "string" && value.trim() !== "" ? value : undefined
 }
 
-export { CLAUDE_PROVIDER_ID, COPILOT_PROVIDER_ID, GO_PROVIDER_ID, JEV_PROVIDER_ID } from "./catalog.js"
+export {
+  CLAUDE_PROVIDER_ID,
+  COPILOT_PROVIDER_ID,
+  GO_PROVIDER_ID,
+  IMAGES_PROVIDER_ID,
+  JEV_PROVIDER_ID,
+} from "./catalog.js"

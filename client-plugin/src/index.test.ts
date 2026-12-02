@@ -11,6 +11,7 @@ import plugin, {
   COPILOT_PROVIDER_ID,
   DEFAULT_POCKET_ID_CLIENT_ID,
   GO_PROVIDER_ID,
+  IMAGES_PROVIDER_ID,
   INTEGRATION_ID,
   JEV_PROVIDER_ID,
   readOptions,
@@ -390,9 +391,11 @@ async function start(host: ReturnType<typeof fakeHost>) {
   if (cleanup) cleanups.push(cleanup)
 }
 
-/** How many providers discovery registered: Jev is registered without it. */
+/** How many providers discovery registered: Jev and the image model are registered without it. */
+const HARDCODED_PROVIDERS = new Set([JEV_PROVIDER_ID, IMAGES_PROVIDER_ID])
+
 function discovered(host: ReturnType<typeof fakeHost>) {
-  return [...host.providers.keys()].filter((id) => id !== JEV_PROVIDER_ID).length
+  return [...host.providers.keys()].filter((id) => !HARDCODED_PROVIDERS.has(id)).length
 }
 
 async function eventually(check: () => void, timeoutMs = 2_000) {
@@ -441,7 +444,9 @@ describe("Client Plugin", () => {
     expect(kimi.name).toBe("Kimi K2")
 
     // Other discovered Upstreams are not the Client Plugin's business.
-    expect([...host.providers.keys()].sort()).toEqual([CLAUDE_PROVIDER_ID, GO_PROVIDER_ID, JEV_PROVIDER_ID].sort())
+    expect([...host.providers.keys()].sort()).toEqual(
+      [CLAUDE_PROVIDER_ID, GO_PROVIDER_ID, IMAGES_PROVIDER_ID, JEV_PROVIDER_ID].sort(),
+    )
 
     const discovery = gateway.seen.find((r) => r.path === "/v1/models")!
     expect(discovery.headers.get("authorization")).toBe(`Bearer ${VIRTUAL_KEY}`)
@@ -465,7 +470,7 @@ describe("Client Plugin", () => {
 
     // Discovery still ignores Upstreams the Client Plugin doesn't own.
     expect([...host.providers.keys()].sort()).toEqual(
-      [CLAUDE_PROVIDER_ID, GO_PROVIDER_ID, COPILOT_PROVIDER_ID, JEV_PROVIDER_ID].sort(),
+      [CLAUDE_PROVIDER_ID, GO_PROVIDER_ID, COPILOT_PROVIDER_ID, IMAGES_PROVIDER_ID, JEV_PROVIDER_ID].sort(),
     )
   })
 
@@ -1175,6 +1180,44 @@ describe("Jev decision models", () => {
     await start(host)
 
     expect(host.providers.get(JEV_PROVIDER_ID)!.settings.headers).toEqual({ [MACHINE_HEADER]: "devbox" })
+  })
+})
+
+describe("image models", () => {
+  test("registers Console's image model as an image model on the Gateway's OpenAI images route", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({ options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0 }, key: VIRTUAL_KEY })
+    await start(host)
+
+    const images = host.providers.get(IMAGES_PROVIDER_ID)!
+    expect(images.package).toBe("aisdk:@ai-sdk/openai-compatible")
+    expect(images.settings.baseURL).toBe(`${gateway.url}/v1`)
+    // OpenCode resolves the credential through the integration when it sends.
+    expect(images.settings.apiKey).toBeUndefined()
+    expect(images.integrationID).toBe(INTEGRATION_ID)
+
+    const models = host.models.get(IMAGES_PROVIDER_ID)!
+    expect([...models.keys()]).toEqual(["gemini-nano-banana-2.1"])
+    expect(models.get("gemini-nano-banana-2.1")).toMatchObject({
+      type: "image",
+      modelID: "opencode-images/gemini-nano-banana-2.1",
+      name: "Nano Banana 2.1",
+      capabilities: { tools: false, input: ["text", "image"], output: ["image"] },
+      limit: { context: 32_000 },
+    })
+  })
+
+  test("names the machine in a provider header, since OpenCode runs no hook for an image request", async () => {
+    const gateway = stubGateway(MODELS)
+    cleanups.push(gateway.down)
+    const host = fakeHost({
+      options: { gatewayURL: gateway.url, modelMetadataURL: false, refreshMs: 0, machine: "devbox" },
+      key: VIRTUAL_KEY,
+    })
+    await start(host)
+
+    expect(host.providers.get(IMAGES_PROVIDER_ID)!.settings.headers).toEqual({ [MACHINE_HEADER]: "devbox" })
   })
 })
 

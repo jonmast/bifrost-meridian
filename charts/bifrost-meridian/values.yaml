@@ -110,6 +110,24 @@ bifrost:
           base_provider_type: typesafe
           allowed_requests:
             decisions: true
+      # OpenCode Console image models, served on /v1 as opencode-images/<model>.
+      # The Console model list omits image models, so the Client Plugin hardcodes
+      # them. They are pay-per-image on the Console balance, not the Go
+      # allowance. Bifrost maps the OpenAI images request onto Gemini's native
+      # generateContent; list_models stays off because that route has no list.
+      opencode-images:
+        keys:
+          - name: opencode-images
+            value: env.OPENCODE_GO_API_KEY
+            models: ["gemini-nano-banana-2.1"]
+            weight: 1
+        network_config:
+          base_url: https://opencode.ai/inference/google/v1beta
+        custom_provider_config:
+          base_provider_type: gemini
+          allowed_requests:
+            image_generation: true
+            image_edit: true
       # GitHub Copilot on a personal seat, served as github-copilot/<model>.
       # Bifrost exchanges the GitHub token for Copilot tokens (about thirty
       # minutes each) and refreshes them, looks up the plan's API host, and
