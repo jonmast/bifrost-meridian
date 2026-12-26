@@ -195,7 +195,20 @@ func (s *Service) buildQuota(ctx context.Context) (quotaResponse, error) {
 	for _, src := range s.quota {
 		resp.Upstreams[src.name] = upstreamView{Windows: map[string]windowView{}}
 	}
+	// A window an upstream stops reporting (Claude Ultra has no 5h) keeps its
+	// last sample forever. While the upstream still answers for its other
+	// windows, that sample is a leftover, not a reading, so it is left out.
+	// When every window is stale the upstream itself is down and they all stay.
+	polling := map[string]bool{}
 	for _, smp := range samples {
+		if !s.sampleStale(smp, now) {
+			polling[smp.Upstream] = true
+		}
+	}
+	for _, smp := range samples {
+		if polling[smp.Upstream] && s.sampleStale(smp, now) {
+			continue
+		}
 		up, ok := resp.Upstreams[smp.Upstream]
 		if !ok {
 			up = upstreamView{Windows: map[string]windowView{}}
@@ -205,7 +218,7 @@ func (s *Service) buildQuota(ctx context.Context) (quotaResponse, error) {
 			Utilization: smp.Utilization,
 			ResetsAt:    smp.ResetsAt,
 			FetchedAt:   smp.ObservedAt,
-			Stale:       now.Sub(smp.ObservedAt) > 3*s.cfg.interval(smp.Upstream),
+			Stale:       s.sampleStale(smp, now),
 		}
 	}
 	if err := s.attachProjections(ctx, &resp, now); err != nil {
@@ -229,6 +242,10 @@ func (s *Service) buildQuota(ctx context.Context) (quotaResponse, error) {
 	}
 	s.mu.Unlock()
 	return resp, nil
+}
+
+func (s *Service) sampleStale(smp Sample, now time.Time) bool {
+	return now.Sub(smp.ObservedAt) > 3*s.cfg.interval(smp.Upstream)
 }
 
 func (s *Service) handleHealthz(w http.ResponseWriter, r *http.Request) {

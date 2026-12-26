@@ -266,6 +266,35 @@ func TestStaleAfterThreeIntervals(t *testing.T) {
 	}
 }
 
+func TestWindowTheUpstreamStoppedReportingIsDropped(t *testing.T) {
+	seed := func(dsn string) {
+		seedLogin(t, dsn, longLivedLogin)
+		ctx := context.Background()
+		conn, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close(ctx)
+		if _, err := conn.Exec(ctx, `INSERT INTO samples (upstream, "window", observed_at, utilization) VALUES ('claude', '5h', $1, 0)`,
+			time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reset7d := time.Date(2026, 9, 5, 9, 0, 0, 0, time.UTC)
+	h := startWith(t, dsnOnly(newDatabase(t)), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != usagePath {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		fmt.Fprint(w, usageJSON(nil, &win{17.5, &reset7d}, nil))
+	}), nil, seed)
+
+	claude := h.eventually(t, func(u upstream) bool { _, ok := u.Windows["7d"]; return ok })
+	if w, ok := claude.Windows["5h"]; ok {
+		t.Errorf("5h window served although the upstream stopped reporting it: %+v", w)
+	}
+}
+
 func TestFailingClaudeRecordsLastErrorAndNoSample(t *testing.T) {
 	h := start(t, dsnOnly(newDatabase(t)), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "boom", http.StatusBadGateway)
