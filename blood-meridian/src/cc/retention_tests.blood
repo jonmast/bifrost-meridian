@@ -94,16 +94,18 @@ test "missing roots are nothing to do" {
     }
 }
 
-test "saved fork points older than the cutoff are pruned unless live" {
+test "saved fork points are pruned per session: a live or recently used session keeps all of its own" {
     let s = PoolState.new(PoolConfig { claude_path: "", config_root: "", slots: 1 })
-    let cp: Checkpoint = Checkpoint { profile_id: "claude", cwd: "", head: "h", len: 1, digest: "d", session_id: "old", uuid: "u", used_ms: 10 }
+    let cp: Checkpoint = Checkpoint { session: "c\nold", cwd: "", head: "h", len: 1, digest: "d", session_id: "old", uuid: "u", used_ms: 10 }
     s.checkpoints.push(cp.clone())
-    s.checkpoints.push(Checkpoint { session_id: "live", ..cp.clone() })
-    s.checkpoints.push(Checkpoint { session_id: "new", used_ms: 5_000, ..cp.clone() })
-    s.slots[0] = Slot { status: .Idle, session_id: "live" }
+    s.checkpoints.push(Checkpoint { session: "c\nlive", session_id: "live-1", ..cp.clone() })
+    s.checkpoints.push(Checkpoint { session: "c\nnew", session_id: "new-1", len: 1, ..cp.clone() })
+    s.checkpoints.push(Checkpoint { session: "c\nnew", session_id: "new-2", len: 2, used_ms: 5_000, ..cp.clone() })
+    s.slots[0] = Slot { status: .Idle, session: "c\nlive", session_id: "live-2" }
     assert prune_checkpoints_in(mut s, 1_000) == 1
-    assert s.checkpoints.len() == 2 && s.checkpoints[0].session_id == "live"
-    assert live_sessions_in(s) == ["live"]
+    assert s.checkpoints.len() == 3 && s.checkpoints[0].session == "c\nlive"
+    assert s.checkpoints.filter { c => c.session == "c\nnew" }.len() == 2
+    assert live_sessions_in(s) == ["live-2"]
 }
 
 test "the cutoff never underflows" {
@@ -143,9 +145,10 @@ test "with no HOME the profiles under the config root are still swept" {
 
 test "sessions of recently used saved points are protected" {
     let s = PoolState.new(PoolConfig { claude_path: "", config_root: "", slots: 1 })
-    let cp: Checkpoint = Checkpoint { profile_id: "claude", cwd: "", head: "h", len: 1, digest: "d", session_id: "old", uuid: "u", used_ms: 10 }
+    let cp: Checkpoint = Checkpoint { session: "c\nold", cwd: "", head: "h", len: 1, digest: "d", session_id: "old", uuid: "u", used_ms: 10 }
     s.checkpoints.push(cp.clone())
-    s.checkpoints.push(Checkpoint { session_id: "recent", used_ms: 5_000, ..cp.clone() })
-    s.slots[0] = Slot { status: .Parked, session_id: "live" }
-    assert protected_sessions_in(s, 1_000) == ["live", "recent"]
+    s.checkpoints.push(Checkpoint { session: "c\nrecent", session_id: "recent-1", ..cp.clone() })
+    s.checkpoints.push(Checkpoint { session: "c\nrecent", session_id: "recent-2", used_ms: 5_000, ..cp.clone() })
+    s.slots[0] = Slot { status: .Parked, session: "c\nlive", session_id: "live" }
+    assert protected_sessions_in(s, 1_000) == ["live", "recent-1", "recent-2"]
 }

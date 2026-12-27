@@ -1,0 +1,31 @@
+/// Parsing a `POST /v1/messages` body. Never panics: any input is either a request or a refusal
+/// with Meridian's message.
+namespace blood_meridian.api
+
+/// Deeper request JSON is refused rather than parsed.
+pub const MAX_REQUEST_DEPTH: u64 = 256
+
+pub struct MessagesBody {
+    /// `model` as sent, or `sonnet` when it isn't a string (Meridian's default).
+    pub model: str,
+    pub stream: bool,
+    /// The `messages` array as JSON.
+    pub messages: str,
+    pub message_count: u64,
+    pub body: std.json.Value,
+}
+
+/// The body, or the `400 invalid_request_error` message Meridian gives for it.
+pub fn parse_messages(bytes: [u8]) -> MessagesBody fails { blood_meridian.adapt.Invalid } {
+    let parsed: Option<std.json.Value> = (try std.json.decode_value_bytes(bytes, MAX_REQUEST_DEPTH)).ok()
+    let .Some(body) = parsed else { fail blood_meridian.adapt.Invalid { message: "Request body must be valid JSON" } }
+    if !body.is_object() { fail blood_meridian.adapt.Invalid { message: "Request body must be valid JSON" } }
+    let .Some(msgs) = body.get_view("messages") else { fail blood_meridian.adapt.Invalid { message: "messages: Field required" } }
+    if !msgs.is_array() { fail blood_meridian.adapt.Invalid { message: "messages: Field required" } }
+    if msgs.len() == 0 { fail blood_meridian.adapt.Invalid { message: "messages: Cannot be empty — at least one message is required" } }
+    let model = (body.get_view("model") ?? std.json.Value.Null).as_str() ?? "sonnet"
+    let stream = (body.get_view("stream") ?? std.json.Value.Null).as_bool() ?? false
+    let messages = msgs.encode()
+    let message_count = msgs.len()
+    MessagesBody { model, stream, messages, message_count, body }
+}

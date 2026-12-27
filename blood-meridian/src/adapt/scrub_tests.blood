@@ -1,0 +1,57 @@
+namespace blood_meridian.adapt
+
+// Expected outputs come from running the plugins' own dist code (opencode-scrub 0.3.0, pi-scrub
+// 0.2.3, hermes-scrub 0.2.0) on these inputs.
+
+test "opencode-scrub matches the plugin on its fixtures" {
+    assert scrub_opencode("You are OpenCode, the best coding agent on the planet. Extra words\n\nDo things.\n", false) == "You are an expert coding assistant. You help users with software engineering tasks by reading files, executing commands, editing code, and writing new files.\nDo things."
+    assert scrub_opencode("Intro\nIf the user asks for help or wants to give feedback inform them of the following:\n- ctrl+p to list\n- To give feedback, users should report the issue at https://github.com/anomalyco/opencode/issues\n\nWhen the user directly asks about OpenCode (eg. \"can OpenCode do...\"), first use WebFetch to gather information from https://opencode.ai/docs\nTail OpenCode text.\n", false) == "Intro\nTail the assistant text."
+    assert scrub_opencode("It is best for the user if OpenCode honestly applies the same standards. OpenCode's opencode OpenCodeX MyOpenCode OhMyOpenCode rules.", false) == "It is best for the user if the assistant honestly applies the same standards. the assistant's opencode OpenCodeX MyOpenCode the assistant rules."
+    assert scrub_opencode("<agent-identity>\nI am X\n</agent-identity>\n\nYou are \"Sisyphus\" - Powerful AI Agent with orchestration capabilities from OhMyOpenCode.\nYou are **Sisyphus** the OhMyOpenCode agent\n<omo-env>\nstuff\n</omo-env>\nYou are powered by the model named claude-opus. The exact model ID is x\nend", false) == "end"
+    assert scrub_opencode("Start\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: /home/u/proj\n  Is directory a git repo: yes\n  Platform: linux\n</env>\n<files>\n</files>\nMore text\n\n\n\nand   \n\n", false) == "Start\n<env>\n  Working directory: /home/u/proj\n</env>\n<files>\n</files>\nMore text\n\nand"
+    assert scrub_opencode("Start\nHere is some useful information about the environment you are running in:\n<env>\n  Platform: linux\n</env>\nAfter", false) == "Start\nAfter"
+    assert scrub_opencode("A\n<env>\n  Primary Working Directory: /srv/app\n</env>\nB OpenCode", false) == "A\n<env>\n  Working directory: /srv/app\n</env>\nB the assistant"
+    assert scrub_opencode("x <ENV>\n working   directory:   C:/w \n</ENV> y", false) == "x <env>\n  Working directory: C:/w\n</env> y"
+    assert scrub_opencode("nothing to do here   \n\n\n\n", false) == "nothing to do here"
+    assert scrub_opencode("Line\r\nHere is some useful information about the environment you are running in:\r\n<env>\r\n Working directory: /r\r\n</env>\r\nRest", false) == "Line\r\n<env>\n  Working directory: /r\n</env>\r\nRest"
+    assert scrub_opencode("", false) == ""
+    assert scrub_opencode("You are OpenCode, the best coding agent on the planet. Extra words\n\nDo things.\n", true) == "Do things."
+    assert scrub_opencode("Intro\nIf the user asks for help or wants to give feedback inform them of the following:\n- ctrl+p to list\n- To give feedback, users should report the issue at https://github.com/anomalyco/opencode/issues\n\nWhen the user directly asks about OpenCode (eg. \"can OpenCode do...\"), first use WebFetch to gather information from https://opencode.ai/docs\nTail OpenCode text.\n", true) == "Intro\nTail OpenCode text."
+    assert scrub_opencode("It is best for the user if OpenCode honestly applies the same standards. OpenCode's opencode OpenCodeX MyOpenCode OhMyOpenCode rules.", true) == "It is best for the user if the assistant honestly applies the same standards. OpenCode's opencode OpenCodeX MyOpenCode OhMyOpenCode rules."
+    assert scrub_opencode("<agent-identity>\nI am X\n</agent-identity>\n\nYou are \"Sisyphus\" - Powerful AI Agent with orchestration capabilities from OhMyOpenCode.\nYou are **Sisyphus** the OhMyOpenCode agent\n<omo-env>\nstuff\n</omo-env>\nYou are powered by the model named claude-opus. The exact model ID is x\nend", true) == "end"
+    assert scrub_opencode("Start\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: /home/u/proj\n  Is directory a git repo: yes\n  Platform: linux\n</env>\n<files>\n</files>\nMore text\n\n\n\nand   \n\n", true) == "Start\n<env>\n  Working directory: /home/u/proj\n</env>\n<files>\n</files>\nMore text\n\nand"
+}
+
+test "pi-scrub matches the plugin on its fixtures" {
+    assert scrub_pi("You are an expert coding assistant operating inside pi, a coding agent harness. You help users.\n\nAvailable tools:\n- read\n\n<docs>\n  Pi documentation (read only when the user asks about pi itself):\n- Main docs: /x\n</docs>\n\nCurrent date: 2026-01-01\nCurrent working directory: /p   \n") == "You are an expert coding assistant. You help users by reading files, executing commands, editing code, and writing new files.\nAvailable tools:\n- read\n\nCurrent date: 2026-01-01\nCurrent working directory: /p"
+    assert scrub_pi("Intro\nPi documentation (read only when asked):\n- a\n- b\n\nAfter") == "Intro\n\nAfter"
+    assert scrub_pi("Intro\nPi documentation (read only when asked):\n- a\nCurrent date: today") == "Intro\n\nCurrent date: today"
+    assert scrub_pi("A\nHere is some useful information about the environment you are running in:\n<env>\nfoo\n</env>\nB\n\n\n\n") == "A\nB"
+    assert scrub_pi("untouched   \n\n\n\n") == "untouched   \n\n\n\n"
+}
+
+test "hermes-scrub matches the plugin on its fixtures" {
+    assert scrub_hermes("Use session_search and skill_manage, not xsession_search or skills_list_more; memory_search. skill_view_") == "Use session search and skill manage, not xsession_search or skills_list_more; memory search. skill_view_"
+    assert scrub_hermes("nothing") == "nothing"
+}
+
+
+test "the first line naming a working directory decides, as clientCwd does (plugin goldens)" {
+    assert scrub_opencode("Intro\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: <y\n  Working directory: /x\n</env>\nAfter", false) == "Intro\nAfter"
+    assert scrub_opencode("Intro\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory:   \n  Working directory: /x\n</env>\nAfter", false) == "Intro\nAfter"
+    assert scrub_opencode("Intro\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory:<y\n  Working directory: /x\n</env>\nAfter", false) == "Intro\n<env>\n  Working directory: /x\n</env>\nAfter"
+}
+
+test "megabytes of prompt with many matches scrub in linear time" {
+    let piece = "OpenCode uses session_search. <agent-identity>a</agent-identity>\nYou are \"Sisyphus\" of OhMyOpenCode\nIt is fine.\n"
+    let prompt = piece.repeat(40_000)
+    assert prompt.len() > 3_000_000
+    provide { std.sys.Clock.Live } {
+        let start = std.sys.Clock.now()
+        let out = scrub_hermes(scrub_pi(scrub_opencode(prompt, false)))
+        let secs = (std.sys.Clock.now() - start) / 1_000_000_000
+        assert secs < 30
+        assert !out.contains("OpenCode") && !out.contains("Sisyphus") && !out.contains("session_search")
+        assert out.contains("the assistant uses session search.") && out.contains("It is fine.")
+    }
+}

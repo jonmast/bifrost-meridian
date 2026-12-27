@@ -14,6 +14,8 @@ pub const DEFAULT_PROCESS_IDLE_SECONDS: u64 = 600
 pub const DEFAULT_UPSTREAM_IDLE_MS: u64 = 90_000
 pub const DEFAULT_RETENTION_DAYS: u64 = 30
 pub const DEFAULT_RETENTION_INTERVAL_HOURS: u64 = 24
+pub const DEFAULT_QUEUE_WAIT_MS: u64 = 300_000
+pub const DEFAULT_DEFER_TOOL_THRESHOLD: u64 = 15
 
 /// A Claude subscription login: Meridian's `oauth-token` profile. The token is a secret, so a
 /// profile has no `Show` and is never logged.
@@ -56,6 +58,27 @@ pub struct Settings {
     pub upstream_idle_ms: u64 = DEFAULT_UPSTREAM_IDLE_MS,
     pub retention_days: u64 = DEFAULT_RETENTION_DAYS,
     pub retention_interval_hours: u64 = DEFAULT_RETENTION_INTERVAL_HOURS,
+    /// How long a request may wait for its session's running turn, a free process or a
+    /// `MERIDIAN_MAX_CONCURRENT` permit before it is refused with `503` (`BLOOD_MERIDIAN_QUEUE_WAIT_MS`).
+    pub queue_wait_ms: u64 = DEFAULT_QUEUE_WAIT_MS,
+    /// `false` when `MERIDIAN_1M_CONTEXT_SUPPORT` is `0`, `false` or `no`: no `[1m]` aliases.
+    pub one_m_support: bool = true,
+    /// `MERIDIAN_OPUS_MODEL=opus` / `MERIDIAN_FABLE_MODEL=fable` opt out of `[1m]`;
+    /// `MERIDIAN_SONNET_MODEL=sonnet[1m]` opts sonnet in.
+    pub opus_model: str = "",
+    pub fable_model: str = "",
+    pub sonnet_model: str = "",
+    /// More client tools than this defer behind ToolSearch for OpenCode; `0` never defers
+    /// (`MERIDIAN_DEFER_TOOL_THRESHOLD`).
+    pub defer_tool_threshold: u64 = DEFAULT_DEFER_TOOL_THRESHOLD,
+    /// Meridian's scratchpad note, off when `MERIDIAN_SUPPRESS_SCRATCHPAD=0`.
+    pub scratchpad_note: bool = true,
+    /// `MERIDIAN_OPENCODE_SCRUB_MODE=minimal`.
+    pub opencode_scrub_minimal: bool = false,
+    /// `MERIDIAN_REPLAY_BUDGET_TOKENS`: replaces the computed replay budget when set.
+    pub replay_budget_tokens: u64 = 0,
+    /// Our own working directory, which the CLI inherits when `workdir` is empty.
+    pub proxy_cwd: str = "",
     /// Values that were ignored for their defaults, to report at startup.
     pub warnings: Vec<str> = [],
 }
@@ -96,6 +119,20 @@ pub fn from_env() -> Settings needs { std.sys.Env } fails { Invalid } {
     s.upstream_idle_ms = positive(mut s.warnings, "UPSTREAM_IDLE_MS", DEFAULT_UPSTREAM_IDLE_MS)
     s.retention_days = positive(mut s.warnings, "RETENTION_DAYS", DEFAULT_RETENTION_DAYS)
     s.retention_interval_hours = positive(mut s.warnings, "RETENTION_INTERVAL_HOURS", DEFAULT_RETENTION_INTERVAL_HOURS)
+    s.queue_wait_ms = blood_positive(mut s.warnings, "BLOOD_MERIDIAN_QUEUE_WAIT_MS", DEFAULT_QUEUE_WAIT_MS)
+    let one_m = std.text.lower(meridian_env("1M_CONTEXT_SUPPORT") ?? "")
+    s.one_m_support = !(one_m == "0" || one_m == "false" || one_m == "no")
+    s.opus_model = std.text.lower((meridian_env("OPUS_MODEL") ?? "").trim())
+    s.fable_model = std.text.lower((meridian_env("FABLE_MODEL") ?? "").trim())
+    s.sonnet_model = (meridian_env("SONNET_MODEL") ?? "").trim()
+    if meridian_env("DEFER_TOOL_THRESHOLD") is .Some(raw) {
+        s.defer_tool_threshold = std.num.parse_u64(raw) ?? DEFAULT_DEFER_TOOL_THRESHOLD
+    }
+    s.scratchpad_note = (std.sys.Env.var("MERIDIAN_SUPPRESS_SCRATCHPAD") ?? "") != "0"
+    s.opencode_scrub_minimal = (std.sys.Env.var("MERIDIAN_OPENCODE_SCRUB_MODE") ?? "") == "minimal"
+    if meridian_env("REPLAY_BUDGET_TOKENS") is .Some(raw) {
+        s.replay_budget_tokens = std.num.parse_u64(raw) ?? 0
+    }
     s
 }
 

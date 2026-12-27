@@ -49,15 +49,15 @@ priv fn conv(msgs: [str]) -> str {
     "[${std.text.join(msgs.to_vec(), ",")}]"
 }
 
-priv fn start_with(s: LaunchSpec, messages: str) -> (u64, u64, Route) needs { Pool } {
-    match Pool.acquire(TurnRequest { spec: s.clone(), messages: messages.clone() }) {
+priv fn start_with(s: LaunchSpec, session: str, messages: str) -> (u64, u64, Route) needs { Pool } {
+    match Pool.acquire(TurnRequest { spec: s.clone(), messages: messages.clone(), session: session.clone() }) {
         .Started { turn, slot, route } => (turn, slot, route),
         _ => (0, 0, .Fresh),
     }
 }
 
-priv fn start(messages: str) -> (u64, u64, Route) needs { Pool } {
-    start_with(spec(), messages)
+priv fn start(session: str, messages: str) -> (u64, u64, Route) needs { Pool } {
+    start_with(spec(), session, messages)
 }
 
 /// Polls `turn` until its final event, for at most `ms`.
@@ -157,7 +157,7 @@ test "a fresh turn: initialize, the MCP handshake, streamed events and a result"
         let cfg = test_config(dir.path(), 2)
         provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
             let ok = with_slots() {
-                let (turn, slot, route) = start(conv([user("say:hello")]))
+                let (turn, slot, route) = start("a", conv([user("say:hello")]))
                 let events = wait_turn(turn, 10_000)
                 let pid = pid_of(slot)
                 assert route == Route.Fresh
@@ -193,14 +193,14 @@ test "multi-turn: one process serves every turn of a conversation" {
         let cfg = test_config(dir.path(), 2)
         provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
             let ok = with_slots() {
-                let (t1, s1, _) = start(conv([user("say:a")]))
+                let (t1, s1, _) = start("a", conv([user("say:a")]))
                 let first = final_of(wait_turn(t1, 10_000))
                 let pid = pid_of(s1)
                 assert first == "done:a from $pid"
-                let (t2, s2, r2) = start(conv([user("say:a"), assistant("a from $pid"), user("say:b")]))
+                let (t2, s2, r2) = start("a", conv([user("say:a"), assistant("a from $pid"), user("say:b")]))
                 assert r2 == Route.Continued && s2 == s1
                 assert final_of(wait_turn(t2, 10_000)) == "done:b from $pid"
-                let (t3, _, r3) = start(conv([user("say:a"), assistant("a from $pid"), user("say:b"), assistant("b from $pid"), user("say:c")]))
+                let (t3, _, r3) = start("a", conv([user("say:a"), assistant("a from $pid"), user("say:b"), assistant("b from $pid"), user("say:c")]))
                 assert r3 == Route.Continued
                 assert final_of(wait_turn(t3, 10_000)) == "done:c from $pid"
                 assert pid_of(s1) == pid
@@ -208,7 +208,7 @@ test "multi-turn: one process serves every turn of a conversation" {
                 assert info is .Some(i) && i.turns_served == 3
                 // Cancelling a finished turn sends nothing: the process stays and serves on.
                 Pool.cancel(t3)
-                let (t4, _, r4) = start(conv([user("say:a"), assistant("a from $pid"), user("say:b"), assistant("b from $pid"), user("say:c"), assistant("c from $pid"), user("say:d")]))
+                let (t4, _, r4) = start("a", conv([user("say:a"), assistant("a from $pid"), user("say:b"), assistant("b from $pid"), user("say:c"), assistant("c from $pid"), user("say:d")]))
                 assert r4 == Route.Continued
                 assert final_of(wait_turn(t4, 10_000)) == "done:d from $pid"
                 true
@@ -225,12 +225,12 @@ test "one parked tool call, then its result on the same process" {
         let cfg = test_config(dir.path(), 2)
         provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
             let ok = with_slots() {
-                let (t1, s1, _) = start(conv([user("tools:1")]))
+                let (t1, s1, _) = start("a", conv([user("tools:1")]))
                 let ids = parked_ids(wait_turn(t1, 10_000))
                 let pid = pid_of(s1)
                 assert ids == ["toolu_${pid}_1_1"]
                 assert Pool.counts().parked == 1
-                let (t2, s2, r2) = start(conv([user("tools:1"), tool_calls(ids), tool_results(ids)]))
+                let (t2, s2, r2) = start("a", conv([user("tools:1"), tool_calls(ids), tool_results(ids)]))
                 assert r2 == Route.Continued && s2 == s1
                 assert final_of(wait_turn(t2, 10_000)) == "done:got r1;"
                 assert pid_of(s1) == pid
@@ -248,32 +248,32 @@ test "parallel, late and serial tool calls all park and resume" {
         let cfg = test_config(dir.path(), 2)
         provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
             let ok = with_slots() {
-                let (t1, _, _) = start(conv([user("tools:3")]))
+                let (t1, _, _) = start("a", conv([user("tools:3")]))
                 let ids = parked_ids(wait_turn(t1, 10_000))
                 assert ids.len() == 3
-                let (t2, _, r2) = start(conv([user("tools:3"), tool_calls(ids), tool_results(ids)]))
+                let (t2, _, r2) = start("a", conv([user("tools:3"), tool_calls(ids), tool_results(ids)]))
                 assert r2 == Route.Continued
                 assert final_of(wait_turn(t2, 10_000)) == "done:got r1;r2;r3;"
                 // The calls come a second after the reply: the results wait for them.
-                let (t3, _, _) = start(conv([user("late:2")]))
+                let (t3, _, _) = start("b", conv([user("late:2")]))
                 let late = parked_ids(wait_turn(t3, 10_000))
                 assert late.len() == 2
-                let (t4, _, r4) = start(conv([user("late:2"), tool_calls(late), tool_results(late)]))
+                let (t4, _, r4) = start("b", conv([user("late:2"), tool_calls(late), tool_results(late)]))
                 assert r4 == Route.Continued
                 assert final_of(wait_turn(t4, 10_000)) == "done:got r1;r2;"
                 // Each call comes only after the previous one is answered.
-                let (t5, _, _) = start(conv([user("serial:3")]))
+                let (t5, _, _) = start("c", conv([user("serial:3")]))
                 let serial = parked_ids(wait_turn(t5, 10_000))
                 assert serial.len() == 3
-                let (t6, _, r6) = start(conv([user("serial:3"), tool_calls(serial), tool_results(serial)]))
+                let (t6, _, r6) = start("c", conv([user("serial:3"), tool_calls(serial), tool_results(serial)]))
                 assert r6 == Route.Continued
                 assert final_of(wait_turn(t6, 10_000)) == "done:got r1;r2;r3;"
-                // Answering only some parked calls doesn't continue the process: it forks.
-                let (t7, _, _) = start(conv([user("tools:2")]))
+                // Answering only some parked calls is refused: the process waits for all of them.
+                let (t7, s7, _) = start("d", conv([user("tools:2")]))
                 let two = parked_ids(wait_turn(t7, 10_000))
-                let partial = Pool.acquire(TurnRequest { spec: spec(), messages: conv([user("tools:2"), tool_calls(two), tool_results(two[0..1])]) })
-                assert partial is .Started { route: .Forked, .. }
-                if partial is .Started { turn, .. } { Pool.cancel(turn) }
+                let partial = Pool.acquire(TurnRequest { spec: spec(), messages: conv([user("tools:2"), tool_calls(two), tool_results(two[0..1])]), session: "d" })
+                assert partial == Acquired.Invalid { reason: "tool_result missing for parked call(s): ${two[1]}" }
+                assert Pool.slot_info(s7) is .Some(info) && info.status == SlotStatus.Parked
                 true
             }
             assert ok
@@ -288,11 +288,11 @@ test "an unstreamed reply parks on all its tool calls, not the first block's" {
         let cfg = test_config(dir.path(), 1)
         provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
             let ok = with_slots() {
-                let (t1, s1, _) = start(conv([user("unstreamed:3")]))
+                let (t1, s1, _) = start("a", conv([user("unstreamed:3")]))
                 let ids = parked_ids(wait_turn(t1, 10_000))
                 let pid = pid_of(s1)
                 assert ids == ["toolu_${pid}_1_1", "toolu_${pid}_1_2", "toolu_${pid}_1_3"]
-                let (t2, _, r2) = start(conv([user("unstreamed:3"), tool_calls(ids), tool_results(ids)]))
+                let (t2, _, r2) = start("a", conv([user("unstreamed:3"), tool_calls(ids), tool_results(ids)]))
                 assert r2 == Route.Continued
                 assert final_of(wait_turn(t2, 10_000)) == "done:got r1;r2;r3;"
                 true
@@ -309,14 +309,14 @@ test "a divergent history forks from the last matching point" {
         let cfg = test_config(dir.path(), 2)
         provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
             let ok = with_slots() {
-                let (t1, s1, _) = start(conv([user("say:a")]))
+                let (t1, s1, _) = start("a", conv([user("say:a")]))
                 let _ = wait_turn(t1, 10_000)
                 let pid = pid_of(s1)
                 let session = session_of(s1)
-                let (t2, _, _) = start(conv([user("say:a"), assistant("a from $pid"), user("say:b")]))
+                let (t2, _, _) = start("a", conv([user("say:a"), assistant("a from $pid"), user("say:b")]))
                 let _ = wait_turn(t2, 10_000)
                 // The client edits its second message: fork after the first reply.
-                let (t3, s3, r3) = start(conv([user("say:a"), assistant("a from $pid"), user("say:c")]))
+                let (t3, s3, r3) = start("a", conv([user("say:a"), assistant("a from $pid"), user("say:c")]))
                 assert r3 == Route.Forked
                 let events = wait_turn(t3, 10_000)
                 let pid3 = pid_of(s3)
@@ -328,11 +328,11 @@ test "a divergent history forks from the last matching point" {
                 assert argv.contains("--resume\n$session\n--fork-session\n--resume-session-at\n$at\n--session-id\n${session_of(s3)}\n")
                 // A changed system prompt is a new launch key: the conversation forks onto it.
                 let other = LaunchSpec { system_prompt: "changed", ..spec() }
-                let (t4, s4, r4) = start_with(other, conv([user("say:a"), assistant("a from $pid"), user("say:c"), assistant("c from $pid3"), user("say:d")]))
+                let (t4, s4, r4) = start_with(other, "a", conv([user("say:a"), assistant("a from $pid"), user("say:c"), assistant("c from $pid3"), user("say:d")]))
                 assert r4 == Route.Forked
                 assert final_of(wait_turn(t4, 10_000)) == "done:d from ${pid_of(s4)}"
                 // Nothing matches an edited first message: a new process gets the history as text.
-                let (t5, _, r5) = start(conv([user("say:x"), assistant("never said"), user("say:y")]))
+                let (t5, _, r5) = start("a", conv([user("say:x"), assistant("never said"), user("say:y")]))
                 assert r5 == Route.Replayed
                 assert final_of(wait_turn(t5, 10_000)).starts_with("done:unknown")
                 true
@@ -349,7 +349,7 @@ test "a fork from a parked point resumes at the tool call's last transcript entr
         let cfg = test_config(dir.path(), 2)
         provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
             let ok = with_slots() {
-                let (t1, s1, _) = start(conv([user("tools:2")]))
+                let (t1, s1, _) = start("a", conv([user("tools:2")]))
                 let ids = parked_ids(wait_turn(t1, 10_000))
                 let pid = pid_of(s1)
                 let session = session_of(s1)
@@ -358,7 +358,7 @@ test "a fork from a parked point resumes at the tool call's last transcript entr
                 assert at.lines().len() >= 1
                 let want = last_uuid(dir.path(), pid, "msg_${pid}_1")
                 let other = LaunchSpec { system_prompt: "changed", ..spec() }
-                let (t2, s2, r2) = start_with(other, conv([user("tools:2"), tool_calls(ids), tool_results(ids)]))
+                let (t2, s2, r2) = start_with(other, "a", conv([user("tools:2"), tool_calls(ids), tool_results(ids)]))
                 assert r2 == Route.Forked
                 let _ = wait_turn(t2, 10_000)
                 let pid2 = pid_of(s2)
@@ -379,17 +379,17 @@ test "a fork that dies before answering drops its saved point; the next try repl
         let cfg = test_config(dir.path(), 2)
         provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
             let ok = with_slots() {
-                let (t1, s1, _) = start(conv([user("say:a")]))
+                let (t1, s1, _) = start("a", conv([user("say:a")]))
                 let _ = wait_turn(t1, 10_000)
                 let pid = pid_of(s1)
                 let session = session_of(s1)
                 std.sys.Fs.write("${dir.path()}/profiles/claude/fake-broken-$session", []) ?? ()
                 let edited = conv([user("say:a"), assistant("a from $pid"), user("say:b")])
                 let other = LaunchSpec { system_prompt: "changed", ..spec() }
-                let (t2, _, r2) = start_with(other, edited)
+                let (t2, _, r2) = start_with(other, "a", edited)
                 assert r2 == Route.Forked
                 assert final_of(wait_turn(t2, 10_000)).starts_with("failed:InitFailed:")
-                let (t3, _, r3) = start_with(other, edited)
+                let (t3, _, r3) = start_with(other, "a", edited)
                 assert r3 == Route.Replayed
                 assert final_of(wait_turn(t3, 10_000)).starts_with("done:")
                 true
@@ -406,15 +406,15 @@ test "the warm cap evicts idle before parked processes, and unused ones time out
         let cfg = test_config(dir.path(), 2)
         provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
             let ok = with_slots() {
-                let (t1, s1, _) = start(conv([user("tools:1")]))
+                let (t1, s1, _) = start("p", conv([user("tools:1")]))
                 let _ = wait_turn(t1, 10_000)
                 let parked = pid_of(s1)
-                let (t2, s2, _) = start(conv([user("say:two")]))
+                let (t2, s2, _) = start("i", conv([user("say:two")]))
                 let _ = wait_turn(t2, 10_000)
                 let idle = pid_of(s2)
                 assert Pool.counts().warm == 2
                 // The parked process is older, but the idle one goes.
-                let (t3, s3, _) = start(conv([user("say:three")]))
+                let (t3, s3, _) = start("t", conv([user("say:three")]))
                 assert s3 == s2
                 assert final_of(wait_turn(t3, 10_000)) == "done:three from ${pid_of(s3)}"
                 assert gone_within(idle, "fake-claude", 3_000) && runs(parked, "fake-claude")
@@ -430,10 +430,10 @@ test "the warm cap evicts idle before parked processes, and unused ones time out
         let cfg = PoolConfig { idle_timeout_ns: 300_000_000, ..test_config(dir.path(), 2) }
         provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
             let ok = with_slots() {
-                let (t1, s1, _) = start(conv([user("say:one")]))
+                let (t1, s1, _) = start("a", conv([user("say:one")]))
                 let _ = wait_turn(t1, 10_000)
                 let p1 = pid_of(s1)
-                let (t2, s2, _) = start(conv([user("tools:1")]))
+                let (t2, s2, _) = start("b", conv([user("tools:1")]))
                 let _ = wait_turn(t2, 10_000)
                 let p2 = pid_of(s2)
                 assert gone_within(p1, "fake-claude", 3_000) && gone_within(p2, "fake-claude", 3_000)
@@ -452,14 +452,14 @@ test "a crashed process fails its turn and the conversation resumes from disk" {
         let cfg = test_config(dir.path(), 2)
         provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
             let ok = with_slots() {
-                let (t1, s1, _) = start(conv([user("say:a")]))
+                let (t1, s1, _) = start("a", conv([user("say:a")]))
                 let _ = wait_turn(t1, 10_000)
                 let pid = pid_of(s1)
-                let (t2, _, _) = start(conv([user("say:a"), assistant("a from $pid"), user("die")]))
+                let (t2, _, _) = start("a", conv([user("say:a"), assistant("a from $pid"), user("die")]))
                 assert final_of(wait_turn(t2, 10_000)).starts_with("failed:Crashed:claude exited")
                 assert gone_within(pid, "fake-claude", 3_000)
                 assert warm_within(0, 3_000)
-                let (t3, s3, r3) = start(conv([user("say:a"), assistant("a from $pid"), user("say:b")]))
+                let (t3, s3, r3) = start("a", conv([user("say:a"), assistant("a from $pid"), user("say:b")]))
                 assert r3 == Route.Forked
                 assert final_of(wait_turn(t3, 10_000)) == "done:b from ${pid_of(s3)}"
                 true
@@ -476,11 +476,11 @@ test "a turn sent to a process that exits on its own still ends" {
         let cfg = test_config(dir.path(), 1)
         provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
             let ok = with_slots() {
-                let (t1, s1, _) = start(conv([user("exitsoon")]))
+                let (t1, s1, _) = start("a", conv([user("exitsoon")]))
                 assert final_of(wait_turn(t1, 10_000)) == "done:ok"
                 let pid = pid_of(s1)
                 // It exits 0.3 s after its reply without reading this.
-                let (t2, _, r2) = start(conv([user("exitsoon"), assistant("ok"), user("say:late")]))
+                let (t2, _, r2) = start("a", conv([user("exitsoon"), assistant("ok"), user("say:late")]))
                 assert r2 == Route.Continued
                 let fin = final_of(wait_turn(t2, 10_000))
                 assert fin.starts_with("failed:Crashed:") || fin == "done:late from $pid"
@@ -499,10 +499,10 @@ test "conversations run in parallel; a repeated request waits for its turn" {
         let cfg = test_config(dir.path(), 3)
         provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
             let ok = with_slots() {
-                let (ta, sa, _) = start(conv([user("slow:a")]))
-                let (tb, sb, _) = start(conv([user("slow:b")]))
+                let (ta, sa, _) = start("a", conv([user("slow:a")]))
+                let (tb, sb, _) = start("b", conv([user("slow:b")]))
                 assert ta != 0 && tb != 0 && sa != sb
-                assert Pool.acquire(TurnRequest { spec: spec(), messages: conv([user("slow:a")]) }) == Acquired.SessionBusy
+                assert Pool.acquire(TurnRequest { spec: spec(), messages: conv([user("slow:a")]), session: "a" }) == Acquired.SessionBusy
                 // Both started their second-long reply before either finished.
                 let both = false
                 let deadline = std.sys.Clock.now() + 5_000_000_000
@@ -535,23 +535,23 @@ test "malformed output, bad results, stalls and interrupts never take the server
         let cfg = PoolConfig { stall_timeout_ns: 2_000_000_000, ..test_config(dir.path(), 2) }
         provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
             let ok = with_slots() {
-                let (t1, s1, _) = start(conv([user("garbage")]))
+                let (t1, s1, _) = start("g", conv([user("garbage")]))
                 assert final_of(wait_turn(t1, 10_000)) == "done:ok"
                 let pid = pid_of(s1)
-                let (t2, _, _) = start(conv([user("garbage"), assistant("ok"), user("say:still")]))
+                let (t2, _, _) = start("g", conv([user("garbage"), assistant("ok"), user("say:still")]))
                 assert final_of(wait_turn(t2, 10_000)) == "done:still from $pid"
-                let (t3, _, _) = start(conv([user("badresult")]))
+                let (t3, _, _) = start("br", conv([user("badresult")]))
                 let bad = wait_turn(t3, 10_000)
                 assert final_of(bad) == "done:"
                 assert bad.filter { e => e is .Done { raw, .. } && raw.contains("\"usage\":7") }.len() == 1
-                let (t4, _, _) = start(conv([user("hang")]))
+                let (t4, _, _) = start("h", conv([user("hang")]))
                 assert final_of(wait_turn(t4, 10_000)).starts_with("failed:Stalled:claude produced no output")
-                let (t5, s5, _) = start(conv([user("tools:1")]))
+                let (t5, s5, _) = start("t", conv([user("tools:1")]))
                 let _ = wait_turn(t5, 10_000)
                 let ids = parked_ids(wait_turn(t5, 10))
                 let p5 = pid_of(s5)
                 let _ = ids
-                let (t6, s6, _) = start(conv([user("slow:x")]))
+                let (t6, s6, _) = start("s", conv([user("slow:x")]))
                 let started = read_when("${dir.path()}/profiles/claude/slow-${pid_of(s6)}.start", "", 3_000)
                 let _ = started
                 let p6 = pid_of(s6)
@@ -574,7 +574,7 @@ test "an interrupt before initialize is answered stops the process without a tur
             let ok = with_slots() {
                 // `hang` as the model makes the fake never answer initialize.
                 let s = LaunchSpec { model: "hang-init", ..spec() }
-                let (t1, s1, _) = start_with(s, conv([user("say:never")]))
+                let (t1, s1, _) = start_with(s, "a", conv([user("say:never")]))
                 let deadline = std.sys.Clock.now() + 3_000_000_000
                 while pid_of(s1) == 0 && std.sys.Clock.now() < deadline {
                     std.sys.Clock.sleep(std.time.millis(5))
@@ -601,16 +601,16 @@ test "shutdown leaves no child or grandchild behind" {
         provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
             let seen = with_slots() {
                 let seen: Vec<u64> = []
-                let (t1, s1, _) = start(conv([user("say:idle")]))
+                let (t1, s1, _) = start("a", conv([user("say:idle")]))
                 let _ = wait_turn(t1, 10_000)
                 seen.push(pid_of(s1))
-                let (t2, s2, _) = start(conv([user("tools:2")]))
+                let (t2, s2, _) = start("b", conv([user("tools:2")]))
                 let _ = wait_turn(t2, 10_000)
                 seen.push(pid_of(s2))
-                let (t3, s3, _) = start(conv([user("spawnchild")]))
+                let (t3, s3, _) = start("c", conv([user("spawnchild")]))
                 let _ = wait_turn(t3, 10_000)
                 seen.push(pid_of(s3))
-                let (t4, s4, _) = start(conv([user("hang")]))
+                let (t4, s4, _) = start("d", conv([user("hang")]))
                 let deadline = std.sys.Clock.now() + 3_000_000_000
                 while pid_of(s4) == 0 && std.sys.Clock.now() < deadline {
                     std.sys.Clock.sleep(std.time.millis(5))
@@ -632,13 +632,32 @@ test "shutdown leaves no child or grandchild behind" {
 }
 
 priv fn acquire_pure(mut s: PoolState, messages: str, profile: str) -> Acquired {
+    acquire_in_session(mut s, messages, profile, "s", LaunchSpec { profile_id: profile.clone() }, "")
+}
+
+priv fn acquire_in_session(mut s: PoolState, messages: str, profile: str, session: str, sp: LaunchSpec, parent: str) -> Acquired {
+    acquire_req(mut s, messages, TurnRequest { spec: LaunchSpec { profile_id: profile.clone(), ..sp.clone() }, messages: messages.clone(), session: session.clone(), parent: parent.clone() })
+}
+
+priv fn acquire_one_shot(mut s: PoolState, messages: str) -> Acquired {
+    acquire_req(mut s, messages, TurnRequest { spec: LaunchSpec { profile_id: "claude" }, messages: messages.clone(), session: "", detached: true })
+}
+
+priv fn acquire_req(mut s: PoolState, messages: str, req: TurnRequest) -> Acquired {
     let msgs = normalize(messages) ?? []
-    let req = TurnRequest { spec: LaunchSpec { profile_id: profile.clone() }, messages: messages.clone() }
-    acquire_in(mut s, req, msgs, chain(msgs), "sid", 1, 1)
+    let sid = "sid-${s.next_id + 1}"
+    acquire_in(mut s, req, msgs, chain(msgs), sid, 1, 1)
 }
 
 priv fn pure_state(slots: u64) -> PoolState {
-    PoolState.new(PoolConfig { claude_path: "", config_root: "/cfg", slots, profiles: [blood_meridian.config.Profile { id: "claude", oauth_token: "t" }] })
+    PoolState.new(PoolConfig { claude_path: "", config_root: "/cfg", slots, profiles: [blood_meridian.config.Profile { id: "claude", oauth_token: "t" }, blood_meridian.config.Profile { id: "other", oauth_token: "u" }] })
+}
+
+/// Ends the slot's turn as an actor would: idle after replying `reply`.
+priv fn finish_idle(mut s: PoolState, slot: u64, reply: str, uuid: str) {
+    let gen = s.slots[slot].gen
+    let _ = take_commands_in(mut s, slot, 2)
+    let _ = report_in(mut s, slot, gen, .Idle { digest: reply_digest(reply, []), msg_id: "m-$uuid", uuid: uuid.clone() }, 3, 3)
 }
 
 test "acquire refuses bad requests and never takes a slot running a turn" {
@@ -646,15 +665,72 @@ test "acquire refuses bad requests and never takes a slot running a turn" {
     assert acquire_pure(mut s, conv([user("x")]), "nobody") is .Invalid { .. }
     assert acquire_pure(mut s, "[]", "claude") is .Invalid { .. }
     assert acquire_pure(mut s, conv([user("x"), assistant("y")]), "claude") is .Invalid { .. }
+    assert acquire_in_session(mut s, conv([user("x")]), "claude", "", LaunchSpec { profile_id: "claude" }, "") is .Invalid { .. }
     let first = acquire_pure(mut s, conv([user("x")]), "claude")
     assert first == Acquired.Started { turn: 1, slot: 0, route: .Fresh }
     assert s.slots[0].inbox.len() == 1 && s.slots[0].status == SlotStatus.Starting
-    // The same request again waits; another conversation finds no free slot.
+    // The session waits for its running turn, whatever it sends; another session finds no free slot.
     assert acquire_pure(mut s, conv([user("x")]), "claude") == Acquired.SessionBusy
-    assert acquire_pure(mut s, conv([user("x"), assistant("other"), user("z")]), "claude") == Acquired.Full
-    assert acquire_pure(mut s, conv([user("other")]), "claude") == Acquired.Full
+    assert acquire_pure(mut s, conv([user("x"), assistant("other"), user("z")]), "claude") == Acquired.SessionBusy
+    let any = LaunchSpec { profile_id: "claude" }
+    assert acquire_in_session(mut s, conv([user("other")]), "claude", "o", any, "") == Acquired.Full
     shutdown_in(mut s)
     assert acquire_pure(mut s, conv([user("other")]), "claude") == Acquired.Closed
+}
+
+test "two sessions with identical histories never share a process" {
+    let s = pure_state(3)
+    let any = LaunchSpec { profile_id: "claude" }
+    let a = acquire_in_session(mut s, conv([user("x")]), "claude", "A", any, "")
+    let b = acquire_in_session(mut s, conv([user("x")]), "claude", "B", any, "")
+    assert a is .Started { slot: 0, route: .Fresh, .. } && b is .Started { slot: 1, route: .Fresh, .. }
+    finish_idle(mut s, 0, "hi", "ua")
+    finish_idle(mut s, 1, "hi", "ub")
+    let next = conv([user("x"), assistant("hi"), user("y")])
+    assert acquire_in_session(mut s, next, "claude", "A", any, "") is .Started { slot: 0, route: .Continued, .. }
+    assert acquire_in_session(mut s, next, "claude", "B", any, "") is .Started { slot: 1, route: .Continued, .. }
+    // A new session with the same history neither continues nor forks from them: it replays.
+    assert acquire_in_session(mut s, next, "claude", "C", any, "") is .Started { slot: 2, route: .Replayed, .. }
+    // The same session id under another profile is another session.
+    let s2 = pure_state(2)
+    assert acquire_in_session(mut s2, conv([user("x")]), "claude", "A", any, "") is .Started { slot: 0, .. }
+    assert acquire_in_session(mut s2, conv([user("x")]), "other", "A", any, "") is .Started { slot: 1, .. }
+}
+
+test "a launch-key change forks within the session, onto the old process's slot" {
+    let s = pure_state(2)
+    let any = LaunchSpec { profile_id: "claude" }
+    let _ = acquire_in_session(mut s, conv([user("x")]), "claude", "A", any, "")
+    finish_idle(mut s, 0, "hi", "u1")
+    let changed = LaunchSpec { profile_id: "claude", system_prompt: "new prompt" }
+    let got = acquire_in_session(mut s, conv([user("x"), assistant("hi"), user("y")]), "claude", "A", changed, "")
+    assert got is .Started { slot: 0, route: .Forked, .. }
+    // The old process is told to stop before the fork spawns in its slot; the other slot is untouched.
+    assert s.slots[0].inbox.len() == 2 && s.slots[0].inbox[0] == Command.Stop
+    assert s.slots[0].inbox[1] is .Spawn { job } && job.start is .Fork { from: "sid-1", at: .Some("u1"), .. }
+    assert s.slots[1].status == SlotStatus.Empty
+    // An edited history in the same session replays on that same slot.
+    let s2 = pure_state(2)
+    let _ = acquire_in_session(mut s2, conv([user("x")]), "claude", "A", any, "")
+    finish_idle(mut s2, 0, "hi", "u1")
+    assert acquire_in_session(mut s2, conv([user("q"), assistant("r"), user("y")]), "claude", "A", any, "") is .Started { slot: 0, route: .Replayed, .. }
+}
+
+test "a compaction request forks from its parent's saved point and leaves the parent's process alone" {
+    let s = pure_state(2)
+    let any = LaunchSpec { profile_id: "claude" }
+    let _ = acquire_in_session(mut s, conv([user("x")]), "claude", "ses", any, "")
+    finish_idle(mut s, 0, "hi", "u1")
+    let compact = conv([user("x"), assistant("hi"), user("summarize")])
+    let got = acquire_in_session(mut s, compact, "claude", "ses#fork-compaction", any, "ses")
+    assert got is .Started { slot: 1, route: .Forked, .. }
+    assert s.slots[0].status == SlotStatus.Idle && s.slots[0].inbox.is_empty()
+    assert s.slots[1].inbox[0] is .Spawn { job } && job.start is .Fork { from: "sid-1", at: .Some("u1"), .. }
+    // The parent still continues on its own process.
+    assert acquire_in_session(mut s, compact, "claude", "ses", any, "") is .Started { slot: 0, route: .Continued, .. }
+    // Without a parent saved point, the side session replays instead.
+    let t = pure_state(2)
+    assert acquire_in_session(mut t, compact, "claude", "ses#fork-compaction", any, "ses") is .Started { route: .Replayed, .. }
 }
 
 test "a stopping process takes no turn, and its queued turns fail when it goes" {
@@ -673,18 +749,13 @@ test "a stopping process takes no turn, and its queued turns fail when it goes" 
     let out: Vec<Event> = []
     assert poll_in(mut s, turn, mut out, 4)
     assert final_of(out) == "failed:Crashed:claude exited"
-    // Nothing continues on it; the same request forks onto its slot, behind its stop.
+    // The session waits while its process stops, then forks from its saved point.
+    assert acquire_pure(mut s, conv([user("x"), assistant("hi"), user("y")]), "claude") == Acquired.SessionBusy
+    assert report_in(mut s, 0, gen, .Exited { kind: .Crashed, reason: "claude exited" }, 5, 5)
+    assert s.slots[0].status == SlotStatus.Empty && s.generation == 2
     let again = acquire_pure(mut s, conv([user("x"), assistant("hi"), user("y")]), "claude")
     assert again is .Started { route: .Forked, .. }
-    assert !report_in(mut s, 0, gen, .Exited { kind: .Crashed, reason: "claude exited" }, 5, 5)
     assert s.slots[0].status == SlotStatus.Starting && s.slots[0].gen != gen
-    // With nothing queued, the end of a process frees its slot.
-    let t = pure_state(1)
-    let _ = acquire_pure(mut t, conv([user("x")]), "claude")
-    let g = t.slots[0].gen
-    let _ = take_commands_in(mut t, 0, 2)
-    assert report_in(mut t, 0, g, .Exited { kind: .Crashed, reason: "gone" }, 5, 5)
-    assert t.slots[0].status == SlotStatus.Empty && t.generation == 1
 }
 
 test "a later transcript entry moves the saved point; a failed fork drops it" {
@@ -695,7 +766,7 @@ test "a later transcript entry moves the saved point; a failed fork drops it" {
     let _ = report_in(mut s, 0, gen, .Uuid { msg_id: "m1", uuid: "u-last" }, 3, 3)
     let _ = report_in(mut s, 0, gen, .Uuid { msg_id: "other", uuid: "u-wrong" }, 3, 3)
     assert s.checkpoints.len() == 1 && s.checkpoints[0].uuid == "u-last"
-    let _ = report_in(mut s, 0, gen, .ForkFailed { from: "sid", at: "u-last" }, 4, 4)
+    let _ = report_in(mut s, 0, gen, .ForkFailed { from: "sid-1", at: "u-last" }, 4, 4)
     assert s.checkpoints.is_empty()
 }
 
@@ -719,4 +790,120 @@ test "a turn holds a bounded number of events, and unpolled ended turns are drop
     let later: Vec<Event> = []
     let _ = poll_in(mut s, 99, mut later, 100 + BOX_TTL_NS + 1)
     assert !s.boxes.contains(7)
+}
+
+test "a child request on a full pool waits rather than evict its parent" {
+    let s = pure_state(1)
+    let any = LaunchSpec { profile_id: "claude" }
+    let _ = acquire_in_session(mut s, conv([user("x")]), "claude", "ses", any, "")
+    finish_idle(mut s, 0, "hi", "u1")
+    let child = acquire_in_session(mut s, conv([user("x"), assistant("hi"), user("summarize")]), "claude", "ses#fork-compaction", any, "ses")
+    assert child == Acquired.Full
+    assert s.slots[0].status == SlotStatus.Idle && s.slots[0].inbox.is_empty()
+    // Any other session may still take the parent's idle slot.
+    assert acquire_in_session(mut s, conv([user("q")]), "claude", "other", any, "") is .Started { slot: 0, .. }
+}
+
+test "one-shots run on processes of their own that stop after the turn" {
+    let s = pure_state(3)
+    let any = LaunchSpec { profile_id: "claude" }
+    let _ = acquire_in_session(mut s, conv([user("x")]), "claude", "ses", any, "")
+    finish_idle(mut s, 0, "hi", "u1")
+    let before = s.checkpoints.len()
+    // The same history as the session's: neither continued nor forked, and the session's slot is untouched.
+    let a = acquire_one_shot(mut s, conv([user("x"), assistant("hi"), user("title?")]))
+    assert a is .Started { slot: 1, route: .Replayed, .. }
+    let b = acquire_one_shot(mut s, conv([user("x"), assistant("hi"), user("title?")]))
+    assert b is .Started { slot: 2, route: .Replayed, .. }
+    assert s.slots[0].status == SlotStatus.Idle && s.slots[0].inbox.is_empty()
+    // Its reply keeps no saved point; the process is told to stop.
+    finish_idle(mut s, 1, "Title", "u9")
+    assert s.checkpoints.len() == before
+    assert s.slots[1].status == SlotStatus.Stopping && s.slots[1].inbox == [Command.Stop]
+    // The session still continues on its own process.
+    assert acquire_in_session(mut s, conv([user("x"), assistant("hi"), user("y")]), "claude", "ses", any, "") is .Started { slot: 0, route: .Continued, .. }
+    // A session-less request that isn't a one-shot is refused.
+    assert acquire_in_session(mut s, conv([user("x")]), "claude", "", any, "") is .Invalid { .. }
+}
+
+test "a session forks only once the process holding its transcript has stopped" {
+    let s = pure_state(2)
+    let any = LaunchSpec { profile_id: "claude" }
+    let _ = acquire_in_session(mut s, conv([user("x")]), "claude", "A", any, "")
+    finish_idle(mut s, 0, "hi", "u1")
+    let _ = acquire_in_session(mut s, conv([user("c")]), "claude", "C", any, "")
+    // B evicts A's idle process; A comes straight back.
+    assert acquire_in_session(mut s, conv([user("b")]), "claude", "B", any, "") is .Started { slot: 0, .. }
+    let next = conv([user("x"), assistant("hi"), user("y")])
+    assert acquire_in_session(mut s, next, "claude", "A", any, "") == Acquired.SessionBusy
+    // Once B's process has spawned, A's old one is gone; A waits only for a slot.
+    let gen = s.slots[0].gen
+    let _ = take_commands_in(mut s, 0, 2)
+    let _ = report_in(mut s, 0, gen, .Spawned { pid: 7 }, 2, 2)
+    assert acquire_in_session(mut s, next, "claude", "A", any, "") == Acquired.Full
+    let _ = report_in(mut s, 0, gen, .Idle { digest: reply_digest("bb", []), msg_id: "m", uuid: "ub" }, 3, 3)
+    assert acquire_in_session(mut s, next, "claude", "A", any, "") is .Started { slot: 0, route: .Forked, .. }
+}
+
+test "a parked process takes only all of its results" {
+    let s = pure_state(1)
+    let any = LaunchSpec { profile_id: "claude" }
+    let _ = acquire_in_session(mut s, conv([user("x")]), "claude", "A", any, "")
+    let gen = s.slots[0].gen
+    let _ = take_commands_in(mut s, 0, 2)
+    let _ = report_in(mut s, 0, gen, .Parked { digest: reply_digest("", ["t1", "t2"]), msg_id: "m1", uuid: "u1", pending: ["t1", "t2"] }, 2, 2)
+    let calls = tool_calls(["t1", "t2"])
+    assert acquire_in_session(mut s, conv([user("x"), calls.clone(), tool_results(["t2"])]), "claude", "A", any, "") == Acquired.Invalid { reason: "tool_result missing for parked call(s): t1" }
+    assert acquire_in_session(mut s, conv([user("x"), calls.clone(), user("never mind")]), "claude", "A", any, "") == Acquired.Invalid { reason: "tool_result missing for parked call(s): t1, t2" }
+    assert s.slots[0].status == SlotStatus.Parked && s.slots[0].inbox.is_empty()
+    assert acquire_in_session(mut s, conv([user("x"), calls, tool_results(["t1", "t2"])]), "claude", "A", any, "") is .Started { route: .Continued, .. }
+}
+
+test "a retried request after its turn ended forks from the saved point before it" {
+    let s = pure_state(1)
+    let any = LaunchSpec { profile_id: "claude" }
+    let _ = acquire_in_session(mut s, conv([user("x")]), "claude", "A", any, "")
+    finish_idle(mut s, 0, "hi", "u1")
+    let second = conv([user("x"), assistant("hi"), user("y")])
+    assert acquire_in_session(mut s, second, "claude", "A", any, "") is .Started { route: .Continued, .. }
+    finish_idle(mut s, 0, "yo", "u2")
+    let retry = acquire_in_session(mut s, second, "claude", "A", any, "")
+    assert retry is .Started { slot: 0, route: .Forked, .. }
+    assert s.slots[0].inbox[0] == Command.Stop
+    assert s.slots[0].inbox[1] is .Spawn { job } && job.start is .Fork { from: "sid-1", at: .Some("u1"), .. }
+}
+
+test "a replay with nothing to say is refused" {
+    let s = pure_state(1)
+    let empty = r#"[{"role":"user","content":[]},{"role":"assistant","content":[]},{"role":"user","content":[{"type":"weird"}]}]"#
+    assert acquire_in_session(mut s, empty, "claude", "A", LaunchSpec { profile_id: "claude" }, "") is .Invalid { .. }
+}
+
+test "a one-shot's process exits after its reply" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cc")?
+        defer dir.close_quiet()
+        let cfg = test_config(dir.path(), 2)
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
+            let ok = with_slots() {
+                let got = Pool.acquire(TurnRequest { spec: spec(), messages: conv([user("say:title")]), session: "", detached: true })
+                let .Started { turn, slot, .. } = got else { return false }
+                assert final_of(wait_turn(turn, 10_000)).starts_with("done:title from")
+                let pid = pid_of(slot)
+                assert gone_within(pid, "fake-claude", 5_000)
+                assert warm_within(0, 3_000)
+                true
+            }
+            assert ok
+        }
+    }
+}
+
+test "several user messages in a new session are trimmed like a replay" {
+    let s = pure_state(1)
+    let big = "w ".repeat(2000)
+    let msgs = conv([user("first"), user(big), user("now")])
+    let req = TurnRequest { spec: LaunchSpec { profile_id: "claude" }, messages: msgs.clone(), session: "A", replay_budget: 50 }
+    assert acquire_req(mut s, msgs, req) is .Started { route: .Fresh, .. }
+    assert s.slots[0].inbox[0] is .Spawn { job } && job.input.user.contains("[Meridian: 1 earlier messages (~") && !job.input.user.contains("w w w")
 }

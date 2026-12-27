@@ -16,8 +16,8 @@ pub const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024
 /// Claude Code and Stainless clients send many `anthropic-*` and `x-stainless-*` headers.
 pub const MAX_HEAD_BYTES: u64 = 64 * 1024
 pub const MAX_HEADERS: u64 = 256
-/// Deeper request JSON is refused rather than parsed.
-pub const MAX_JSON_DEPTH: u64 = 256
+/// How often the reactor wakes with nothing to do, so idle streams get their `: ping`.
+pub const TICK_MS: u64 = 5000
 
 pub fn server_config(s: blood_meridian.config.Settings) -> http.ServerConfig {
     http.ServerConfig {
@@ -29,17 +29,20 @@ pub fn server_config(s: blood_meridian.config.Settings) -> http.ServerConfig {
             max_headers: MAX_HEADERS,
             idle_ms: s.idle_timeout_ms,
         },
+        tick_ms: .Some(TICK_MS),
         drain_ms: s.shutdown_grace_ms,
     }
 }
 
-pub layer Exchange.Meridian(settings: blood_meridian.config.Settings): http.Exchange needs { blood_meridian.telemetry.Telemetry, blood_meridian.cc.Pool, std.sys.Clock } {
+pub layer Exchange.Meridian(settings: blood_meridian.config.Settings): http.Exchange needs { blood_meridian.telemetry.Telemetry, blood_meridian.cc.Pool, Flights, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ROUTE_ROOT)?
         b.add(.Get, "/health", ROUTE_HEALTH)?
         b.add(.Get, "/v1/models", ROUTE_MODELS)?
-        b.add(.Post, "/v1/messages", ROUTE_MESSAGES)?
-        b.add(.Post, "/messages", ROUTE_MESSAGES_ALIAS)?
+        // Parsing, planning and waiting for a process run on the worker lane, off the reactor.
+        let worker = http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY_BYTES) }
+        b.add_with_plan(.Post, "/v1/messages", ROUTE_MESSAGES, worker)?
+        b.add_with_plan(.Post, "/messages", ROUTE_MESSAGES_ALIAS, worker)?
         b.add(.Get, "/telemetry/requests", ROUTE_TELEMETRY_REQUESTS)?
         b.add(.Get, "/telemetry/logs", ROUTE_TELEMETRY_LOGS)?
     }
@@ -52,8 +55,25 @@ pub layer Exchange.Meridian(settings: blood_meridian.config.Settings): http.Exch
         http.ExchangeHeadVerdict.Proceed
     }
 
+    /// Without a worker lane (tests), Messages requests run here, on the reactor.
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.match_status == 200 && (meta.route_id == ROUTE_MESSAGES || meta.route_id == ROUTE_MESSAGES_ALIAS) {
+            if needs_auth(meta, req) && !authorized(settings.api_key, req) {
+                return http.Outcome.Reply(blood_meridian.api.unauthorized())
+            }
+            return handle_messages(settings, meta.request_id, req)
+        }
         http.Outcome.Reply(respond(settings, meta, req))
+    }
+
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        pull_flight(meta.request_id, mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if meta.route_id == ROUTE_MESSAGES || meta.route_id == ROUTE_MESSAGES_ALIAS {
+            close_flight(meta.request_id)
+        }
     }
 }
 
@@ -70,7 +90,6 @@ pub fn respond(settings: blood_meridian.config.Settings, meta: http.RequestMeta,
         ROUTE_ROOT => http.Response.json(200, Root {}),
         ROUTE_HEALTH => health(settings, blood_meridian.cc.Pool.counts()),
         ROUTE_MODELS => models(settings, req),
-        ROUTE_MESSAGES | ROUTE_MESSAGES_ALIAS => messages(req),
         ROUTE_TELEMETRY_REQUESTS => telemetry_requests(req),
         ROUTE_TELEMETRY_LOGS => telemetry_logs(req),
         _ => blood_meridian.api.not_found(req.method(), req.path()),
@@ -134,25 +153,6 @@ pub fn models(settings: blood_meridian.config.Settings, req: http.Request) -> ht
     let ns = std.sys.Clock.wall().ns
     let created_at = std.time.format_rfc3339(std.time.Timestamp { ns: ns - ns % 1_000_000_000 })
     http.Response.json(200, blood_meridian.api.list_models(page, created_at, settings.disable_1m))
-}
-
-pub fn messages(req: http.Request) -> http.Response {
-    if !is_json_object(req.body_bytes()) {
-        return blood_meridian.api.invalid_request("request body must be a JSON object")
-    }
-    blood_meridian.api.error_response(501, "api_error", "POST /v1/messages is not served by this build of blood-meridian")
-}
-
-/// Whether `body` is one JSON object, parsed with a depth bound so hostile nesting can't exhaust
-/// the stack.
-pub fn is_json_object(body: [u8]) -> bool {
-    let i: u64 = 0
-    while i < body.len() && (body[i] == ' ' || body[i] == '\n' || body[i] == '\r' || body[i] == '\t') {
-        i += 1
-    }
-    if i >= body.len() || body[i] != '{' { return false }
-    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
-    (try std.json.Doc.parse_bytes_with(body, opts)).is_ok()
 }
 
 pub fn telemetry_requests(req: http.Request) -> http.Response needs { blood_meridian.telemetry.Telemetry } {

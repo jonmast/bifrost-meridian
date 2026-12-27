@@ -116,3 +116,29 @@ test "a cache_miss alert is a token entry Sextant can read" {
         assert stderr.contains("[PROXY] req-8 TOKEN WARN: ")
     }
 }
+
+test "token-health rules follow Meridian's thresholds and wording" {
+    let prev = RequestMetric { request_id: "a", timestamp: 1, sdk_session_id: .Some("s"), input_tokens: .Some(2000), output_tokens: .Some(1000) }
+    let cur = RequestMetric { request_id: "b", timestamp: 2, sdk_session_id: .Some("s"), is_resume: true, input_tokens: .Some(5000), output_tokens: .Some(3000), cache_read_input_tokens: .Some(0), cache_hit_rate: .Some(0.0) }
+    let got = token_anomalies(cur, .Some(prev))
+    assert got.len() == 3
+    assert got[0] == Anomaly { kind: "context_spike", critical: false, detail: "Input tokens grew 150% in one turn (2k -> 5k). Possible context leak or full replay." }
+    assert got[1].kind == "cache_miss" && got[1].critical && got[1].detail.starts_with("Cache hit rate 0% on resume (expected >50%).")
+    assert got[2].detail == "Output tokens 3k are 3.0x the previous turn (1000)."
+    let first = token_anomalies(cur, .None)
+    assert first.len() == 1 && !first[0].critical && first[0].detail.contains("normal after proxy restart")
+    let fresh = RequestMetric { request_id: "c", timestamp: 3, input_tokens: .Some(10), cache_hit_rate: .Some(0.0) }
+    assert token_anomalies(fresh, .None).is_empty()
+    assert usage_summary(3, 416, 71_000, 2_000) == "input=3 output=416 cache_read=71k cache_write=2k cache=97%"
+    assert cache_hit_rate(0, 0, 0).is_none()
+}
+
+test "the newest successful row of a session is found" {
+    provide { Telemetry.Memory } {
+        Telemetry.record(RequestMetric { request_id: "1", timestamp: 1, sdk_session_id: .Some("s") })
+        Telemetry.record(RequestMetric { request_id: "2", timestamp: 2, sdk_session_id: .Some("s"), error: .Some("api_error") })
+        Telemetry.record(RequestMetric { request_id: "3", timestamp: 3, sdk_session_id: .Some("t") })
+        assert (Telemetry.last_for_session("s") ?? RequestMetric { request_id: "", timestamp: 0 }).request_id == "1"
+        assert Telemetry.last_for_session("u").is_none()
+    }
+}

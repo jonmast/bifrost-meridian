@@ -1,0 +1,244 @@
+namespace blood_meridian.adapt
+
+priv fn hdrs(pairs: [(str, str)]) -> Headers {
+    Headers { pairs: pairs.to_vec() }
+}
+
+priv fn json(text: str) -> std.json.Value {
+    (try std.json.decode_value_bytes(std.bytes.of_str(text), 64)).ok() ?? std.json.Value.Null
+}
+
+priv fn key_of(a: Adapter, h: Headers, md: Option<str>) -> str {
+    try { session_key(a, h, md)?.key } catch { Invalid { message } => "error: $message" }
+}
+
+test "adapters are detected as Meridian detects them" {
+    assert detect(hdrs([("x-meridian-agent", "PI"), ("x-opencode-session", "s")])) == Adapter.Pi
+    assert detect(hdrs([("x-opencode-session", "s")])) == Adapter.OpenCode
+    assert detect(hdrs([("user-agent", "opencode/1.2")])) == Adapter.OpenCode
+    assert detect(hdrs([("user-agent", "pi/0.90")])) == Adapter.Pi
+    assert detect(hdrs([("user-agent", "pi (linux; x64)")])) == Adapter.Pi
+    assert detect(hdrs([("user-agent", "pip/1")])) == Adapter.Generic
+    assert detect(hdrs([("x-session-affinity", "s")])) == Adapter.OpenCode
+    assert detect(hdrs([("user-agent", "Anthropic/Python 0.40"), ("x-session-id", "h1")])) == Adapter.Generic
+    assert detect(hdrs([])) == Adapter.Generic
+}
+
+test "every request needs a session key, scoped by agent and source" {
+    assert key_of(.OpenCode, hdrs([("x-opencode-session", "ses_1")]), .None) == "ses_1"
+    let sub = hdrs([("x-opencode-session", "ses_1"), ("x-opencode-agent-mode", "subagent"), ("x-opencode-agent-name", " explore ")])
+    assert key_of(.OpenCode, sub, .None) == "ses_1#explore"
+    assert key_of(.Pi, hdrs([]), .Some("pi-7")) == "pi-7"
+    assert key_of(.Pi, hdrs([("x-session-affinity", "aff")]), .Some("pi-7")) == "aff"
+    assert key_of(.Generic, hdrs([("x-session-id", "h1")]), .None) == "h1"
+    assert key_of(.OpenCode, hdrs([("x-session-affinity", "aff")]), .None) == "aff"
+    // Spaces and non-ASCII in agent names and sources are sanitised; control characters refuse.
+    let spaced = hdrs([("x-opencode-session", "ses_1"), ("x-opencode-agent-mode", "subagent"), ("x-opencode-agent-name", "my agent\u{e9}")])
+    assert key_of(.OpenCode, spaced, .None) == "ses_1#my_agent__"
+    let ctl = hdrs([("x-opencode-session", "ses_1"), ("x-opencode-agent-mode", "subagent"), ("x-opencode-agent-name", "a\tb")])
+    assert key_of(.OpenCode, ctl, .None) == "error: $BAD_SESSION"
+    assert key_of(.Pi, hdrs([("x-session-affinity", "p"), ("x-meridian-source", "subagent-big task")]), .None) == "p#subagent-big_task"
+    assert key_of(.Generic, hdrs([]), .None) == "error: $MISSING_SESSION"
+    assert key_of(.OpenCode, hdrs([("x-opencode-session", "a b")]), .None) == "error: $BAD_SESSION"
+    assert key_of(.OpenCode, hdrs([("x-opencode-session", "x".repeat(300))]), .None) == "error: $BAD_SESSION"
+    assert key_of(.OpenCode, hdrs([("x-opencode-session", "s\u{e9}")]), .None) == "error: $BAD_SESSION"
+    // Requests forked off a session get their own key and name it as their parent.
+    let compaction = hdrs([("x-opencode-session", "ses_1"), ("x-meridian-source", "fork-compaction")])
+    let k = session_key(.OpenCode, compaction, .None) ?? SessionKey { key: "" }
+    assert k == SessionKey { key: "ses_1#fork-compaction", parent: "ses_1" }
+    assert kind_of(compaction) == Kind.Compaction
+    assert kind_of(sub) == Kind.Subagent
+    assert kind_of(hdrs([("x-meridian-source", "subagent-child")])) == Kind.Subagent
+    assert kind_of(hdrs([("x-opencode-agent-mode", "primary")])) == Kind.Primary
+    assert metadata_session(json(r#"{"metadata":{"user_id":"{\"session_id\":\"s9\"}"}}"#)) == Option<str>.Some("s9")
+    assert metadata_session(json(r#"{"metadata":{"user_id":{"session_id":"s8"}}}"#)) == Option<str>.Some("s8")
+    assert metadata_session(json(r#"{"metadata":{"user_id":"plain"}}"#)).is_none()
+}
+
+test "models map to Meridian's aliases and pins" {
+    let s = blood_meridian.config.Settings {}
+    assert model_alias("claude-opus-4-7", false, s) == "opus[1m]"
+    assert model_alias("claude-opus-4-5", false, s) == "opus"
+    assert model_alias("opus", true, s) == "opus"
+    assert model_alias("claude-sonnet-5-5", false, s) == "sonnet"
+    assert model_alias("gpt-4o", false, s) == "sonnet"
+    assert model_alias("claude-haiku-4-5", false, s) == "haiku"
+    assert model_alias("claude-fable-5-2", false, s) == "fable[1m]"
+    assert model_alias("claude-mythos-1", true, s) == "fable"
+    assert model_alias("sonnet", false, blood_meridian.config.Settings { sonnet_model: "sonnet[1m]" }) == "sonnet[1m]"
+    assert model_alias("opus", false, blood_meridian.config.Settings { one_m_support: false }) == "opus"
+    assert model_pin("claude-opus-4-7") == Option<blood_meridian.cc.ModelPin>.Some(blood_meridian.cc.ModelPin { tier: "OPUS", id: "claude-opus-4-7" })
+    assert model_pin("Claude-Sonnet-5-5[1m]") == Option<blood_meridian.cc.ModelPin>.Some(blood_meridian.cc.ModelPin { tier: "SONNET", id: "claude-sonnet-5-5" })
+    assert model_pin("claude-mythos-2") == Option<blood_meridian.cc.ModelPin>.Some(blood_meridian.cc.ModelPin { tier: "FABLE", id: "claude-mythos-2" })
+    assert model_pin("sonnet").is_none() && model_pin("claude-sonnet").is_none() && model_pin("claude-opus-x").is_none()
+    assert context_window("opus[1m]", "claude-opus-5-5", false) == 1_000_000
+    assert context_window("opus", "claude-opus-5-5", false) == 200_000
+    assert context_window("opus[1m]", "claude-opus-5-5", true) == 200_000
+}
+
+test "thinking comes from x-opencode-thinking over the body, and any budget is adaptive" {
+    let body = json(r#"{"type":"enabled","budget_tokens":5000}"#)
+    let t = thinking(hdrs([]), .Some(body.clone()))
+    assert t.mode == "adaptive" && t.display.is_none() && t.requested == "enabled"
+    let h = hdrs([("x-opencode-thinking", r#"{"type":"adaptive","display":"summarized"}"#)])
+    let ht = thinking(h, .Some(body.clone()))
+    assert ht.mode == "adaptive" && ht.display == Option<str>.Some("summarized")
+    assert thinking(hdrs([("x-opencode-thinking", "not json")]), .Some(json(r#"{"type":"disabled"}"#))).mode == "disabled"
+    assert thinking(hdrs([]), .Some(json(r#"{"type":"adaptive","display":"updates"}"#))).display.is_none()
+    assert thinking(hdrs([]), .None).mode == ""
+    assert thinking_error("claude-opus-5-6", t).is_some()
+    assert thinking_error("claude-opus-5-6", ht).is_none() && thinking_error("claude-opus-5-5", t).is_none()
+}
+
+test "effort comes from the header, the body, then Pi's last system entry" {
+    assert effort(hdrs([("x-opencode-effort", "high")]), json(r#"{"effort":"low"}"#)) == Option<str>.Some("high")
+    assert effort(hdrs([]), json(r#"{"output_config":{"effort":"xhigh"}}"#)) == Option<str>.Some("xhigh")
+    assert effort(hdrs([]), json(r#"{"effort":"turbo","output_config":{"effort":"low"}}"#)).is_none()
+    let pi = json(r#"{"messages":[{"role":"system","content":[],"output_config":{"effort":"low"}},{"role":"user","content":"x"},{"role":"system","outputConfig":{"effort":"max"}}]}"#)
+    assert effort(hdrs([]), pi) == Option<str>.Some("max")
+}
+
+priv fn tool(name: str, extra: str) -> std.json.Value {
+    json("{\"name\":\"$name\",\"description\":\"t\",\"input_schema\":{\"type\":\"object\",\"properties\":{}}$extra}")
+}
+
+priv fn names(tools: [std.json.Value]) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tools { out.push(str_of(t, "name")) }
+    out
+}
+
+test "Pi's tool changes apply as our patch applies them" {
+    let placeholder = tool("__pi_deferred_placeholder__", ",\"defer_loading\":true")
+    let by_value = json(r#"[{"role":"user","content":"hi"},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"subagent","input_schema":{"type":"object"}}}}]}]"#)
+    assert names(apply_tool_changes([tool("read", ""), placeholder.clone()], .Some(by_value))) == ["read", "__pi_deferred_placeholder__", "subagent"]
+    let by_ref = json(r#"[{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_reference","name":"grep"}}]}]"#)
+    let activated = apply_tool_changes([tool("read", ""), placeholder.clone(), tool("grep", ",\"defer_loading\":true")], .Some(by_ref))
+    assert names(activated) == ["read", "__pi_deferred_placeholder__", "grep"]
+    assert activated[2].get_view("defer_loading").is_none()
+    let ordered = json(r#"[{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"subagent"}}},{"type":"tool_removal","tool":{"type":"tool_reference","name":"subagents_enable"}}]},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"subagent","description":"v2"}}}]}]"#)
+    let changed = apply_tool_changes([tool("read", ""), tool("subagents_enable", ""), placeholder.clone()], .Some(ordered))
+    assert names(changed) == ["read", "__pi_deferred_placeholder__", "subagent"] && str_of(changed[2], "description") == "v2"
+    let plain = [tool("read", ""), placeholder.clone()]
+    assert apply_tool_changes(plain, .Some(json(r#"[{"role":"user","content":"hi"}]"#))) == plain.to_vec()
+}
+
+test "the advisor tool is stripped and its model kept; server tools are refused" {
+    let tools = [tool("read", ""), json(r#"{"type":"advisor_20260301","name":"advisor","model":"claude-opus-5-5"}"#)]
+    assert advisor_model(tools) == Option<str>.Some("claude-opus-5-5")
+    assert names(strip_advisor(tools)) == ["read"]
+    assert server_tool_types([json(r#"{"type":"web_search_20250305","name":"web_search"}"#), json(r#"{"type":"web_fetch_x"}"#)]) == ["web_search_20250305"]
+}
+
+test "OpenCode defers all but its core tools past the threshold; a client's own deferral wins" {
+    let many: Vec<std.json.Value> = []
+    for n in ["read", "write", "bash", "a", "b", "c"] { many.push(tool(n, "")) }
+    let auto = tool_defs(.OpenCode, many, 5)
+    assert auto.deferred == ["a", "b", "c"]
+    assert auto.defs.filter { d => d.always_load }.len() == 3
+    assert tool_defs(.Pi, many, 5).deferred.is_empty()
+    assert tool_defs(.OpenCode, many, 0).deferred.is_empty()
+    let client = tool_defs(.Pi, [tool("x", ",\"defer_loading\":true"), tool("y", "")], 5)
+    assert client.deferred == ["x"] && client.defs[1].always_load && !client.defs[0].always_load
+    assert deferred_tools_note(auto.deferred).contains("\nmcp__oc__a\nmcp__oc__b\nmcp__oc__c\n</meridian-note>")
+}
+
+test "the system prompt is the scrubbed client text plus Meridian's notes" {
+    let sys = json(r#"[{"type":"text","text":"x-anthropic-billing-header: cc"},{"type":"text","text":"You are OpenCode, the best coding agent on the planet.\nUse session_search."},{"type":"text","text":"<env>\n  Working directory: /home/u/p\n</env>"}]"#)
+    let text = system_text(.Some(sys))
+    assert !text.contains("billing") && text.starts_with("You are OpenCode")
+    assert client_cwd(.OpenCode, text) == Option<str>.Some("/home/u/p")
+    assert client_cwd(.Pi, "Current working directory: /w/x \nmore") == Option<str>.Some("/w/x")
+    let scrubbed = scrubbed_system(.OpenCode, text, false)
+    assert scrubbed.starts_with(OPENCODE_GENERIC_IDENTITY) && scrubbed.contains("Use session search.")
+    assert scrubbed_system(.Pi, "OpenCode stays for Pi", false) == "OpenCode stays for Pi"
+    assert cwd_note("/app", .Some("/home/u/p")).contains("The client reports its working directory as \"/home/u/p\"")
+    assert cwd_note("/app", .None).contains("The client did not declare a working directory")
+    assert escape_prompt_path("a<b>&\"\n") == "a&lt;b&gt;&amp;&quot;\\u000a"
+}
+
+priv fn settings() -> blood_meridian.config.Settings {
+    blood_meridian.config.Settings { profiles: [blood_meridian.config.Profile { id: "claude", oauth_token: "t" }], proxy_cwd: "/app" }
+}
+
+priv fn plan_of(h: Headers, body: str) -> Plan fails { Invalid } {
+    let v = json(body)
+    plan(settings(), h, Request { model: str_of(v, "model"), body: v })?
+}
+
+test "a plan carries the launch spec Meridian would have run" {
+    let h = hdrs([("x-opencode-session", "ses_1"), ("x-opencode-agent-mode", "subagent"), ("x-opencode-agent-name", "explore"), ("x-opencode-thinking", r#"{"type":"adaptive","display":"summarized"}"#)])
+    let body = r#"{"model":"claude-opus-4-7","messages":[{"role":"user","content":"hi"}],"tools":[{"name":"read","input_schema":{"type":"object"}},{"type":"advisor_20260301","name":"advisor","model":"claude-opus-5-5"}],"output_config":{"effort":"high"},"system":"sys"}"#
+    let p = plan_of(h, body)?
+    assert p.adapter == Adapter.OpenCode && p.session.key == "ses_1#explore" && p.kind == Kind.Subagent
+    assert p.spec.model == "opus" && p.spec.cache_kind == blood_meridian.cc.CacheKind.Subagent
+    assert p.spec.model_pin == Option<blood_meridian.cc.ModelPin>.Some(blood_meridian.cc.ModelPin { tier: "OPUS", id: "claude-opus-4-7" })
+    assert p.spec.thinking == "adaptive" && p.spec.thinking_display == Option<str>.Some("summarized")
+    assert p.spec.effort == Option<str>.Some("high") && p.spec.advisor_model == Option<str>.Some("claude-opus-5-5")
+    assert p.spec.tools.len() == 1 && p.spec.profile_id == "claude" && p.spec.preset
+    assert p.spec.system_prompt.starts_with("sys\n\n<meridian-note>") && p.spec.system_prompt.contains(REPLAY_PROVENANCE_NOTE)
+    assert p.replay_budget == 160_000
+    let primary = plan_of(hdrs([("x-opencode-session", "s")]), r#"{"model":"opus","messages":[]}"#)?
+    assert primary.spec.model == "opus[1m]" && primary.spec.cache_kind == blood_meridian.cc.CacheKind.Default && primary.spec.thinking == ""
+    assert primary.replay_budget == 836_000
+    let compaction = plan_of(hdrs([("x-opencode-session", "s"), ("x-meridian-source", "fork-compaction")]), r#"{"model":"opus","messages":[]}"#)?
+    assert compaction.spec.model == "opus[1m]" && compaction.spec.cache_kind == blood_meridian.cc.CacheKind.ForkCompaction
+    let title = plan_of(hdrs([("x-opencode-session", "s"), ("x-meridian-source", "subagent-title")]), r#"{"model":"haiku","messages":[]}"#)?
+    assert !title.spec.preset && title.spec.cache_kind == blood_meridian.cc.CacheKind.Subagent
+    // Only subagents and compaction get the 5m TTL; the header and side calls don't.
+    let ttl = plan_of(hdrs([("x-opencode-session", "s"), ("x-meridian-cache-ttl", "5m")]), r#"{"messages":[]}"#)?
+    assert ttl.spec.cache_kind == blood_meridian.cc.CacheKind.Default && ttl.spec.model == "sonnet"
+    let side = plan_of(hdrs([("x-meridian-agent", "pi"), ("x-session-affinity", "s"), ("x-claude-code-session-id", "s:side:1")]), r#"{"messages":[]}"#)?
+    assert side.spec.cache_kind == blood_meridian.cc.CacheKind.Default
+}
+
+test "plans refuse what Meridian refuses" {
+    let bad: Vec<(Headers, str, str)> = [
+        (hdrs([]), r#"{"messages":[]}"#, MISSING_SESSION),
+        (hdrs([("x-session-id", "s"), ("x-meridian-cache-ttl", "1h")]), r#"{"messages":[]}"#, "x-meridian-cache-ttl accepts only"),
+        (hdrs([("x-session-id", "s")]), r#"{"tools":[{"type":"web_search_20250305","name":"web_search"}]}"#, "Anthropic server tools (web_search_20250305)"),
+        (hdrs([("x-session-id", "s")]), r#"{"model":"claude-opus-5-6","thinking":{"type":"disabled"}}"#, "claude-opus-5-6 requires adaptive thinking"),
+    ]
+    for (h, body, want) in bad {
+        let got = try { plan_of(h, body)?.session.key } catch { Invalid { message } => message }
+        assert got.contains(want)
+    }
+}
+
+test "a subagent one-shot with no session id is detached; anything else without one is refused" {
+    let title = plan_of(hdrs([("user-agent", "opencode/1.2"), ("x-meridian-source", "subagent-title"), ("x-opencode-agent-mode", "subagent")]), r#"{"model":"haiku","messages":[]}"#)?
+    assert title.session == SessionKey { key: "", detached: true } && title.spec.cache_kind == blood_meridian.cc.CacheKind.Subagent
+    let child = plan_of(hdrs([("x-meridian-agent", "pi"), ("x-meridian-source", "subagent-child")]), r#"{"messages":[]}"#)?
+    assert child.adapter == Adapter.Pi && child.session.detached && child.session.key.is_empty()
+    let plain = try { plan_of(hdrs([("x-meridian-source", "fork-compaction")]), r#"{"messages":[]}"#)?.session.key } catch { Invalid { message } => message }
+    assert plain == MISSING_SESSION
+    let keyed = plan_of(hdrs([("x-session-id", "h"), ("x-meridian-source", "subagent-title")]), r#"{"messages":[]}"#)?
+    assert !keyed.session.detached && keyed.session.key == "h#subagent-title"
+}
+
+test "an invalid effort falls through to Pi's system entries" {
+    let body = json(r#"{"effort":"turbo","messages":[{"role":"system","content":[],"output_config":{"effort":"low"}},{"role":"user","content":"x"}]}"#)
+    assert effort(hdrs([]), body) == Option<str>.Some("low")
+    assert effort(hdrs([("x-opencode-effort", "nope")]), body) == Option<str>.Some("low")
+}
+
+test "Haiku 5.5 refuses disabled thinking and an omitted display, as Meridian does" {
+    let disabled = thinking(hdrs([]), .Some(json(r#"{"type":"disabled"}"#)))
+    let omitted = thinking(hdrs([]), .Some(json(r#"{"type":"adaptive","display":"omitted"}"#)))
+    assert (thinking_error("claude-haiku-5-5", disabled) ?? "").starts_with("Claude Haiku 5.5 through the Claude Code SDK cannot reliably honor thinking: disabled.")
+    assert (thinking_error("claude-haiku-5-5", omitted) ?? "").contains("thinking.display: omitted")
+    assert thinking_error("claude-haiku-4-5", disabled).is_none()
+    assert thinking_error("claude-haiku-5-5", thinking(hdrs([]), .None)).is_none()
+    // The 5.6 rule is exact: another model that merely starts the same way isn't covered.
+    assert thinking_error("claude-opus-5-6-20270101", disabled).is_some() && thinking_error("claude-opus-5-60", disabled).is_none()
+    assert thinking_error("claude-sonnet-5-6", thinking(hdrs([]), .Some(json(r#"{"type":"weird"}"#)))).is_some()
+}
+
+test "a tool named twice keeps its last definition in its first place" {
+    let tools = [tool("read", ""), tool("bash", ""), json(r#"{"name":"read","description":"second","input_schema":{"type":"object","required":["p"]}}"#)]
+    let defs = tool_defs(.OpenCode, tools, 15)
+    assert defs.defs.len() == 2 && defs.defs[0].name == "read" && defs.defs[1].name == "bash"
+    assert defs.defs[0].description == "second" && defs.defs[0].input_schema.contains("required")
+    let changed = apply_tool_changes(tools, .Some(json(r#"[{"role":"system","content":[{"type":"tool_removal","tool":{"name":"bash"}}]}]"#)))
+    assert names(changed) == ["read"] && str_of(changed[0], "description") == "second"
+}

@@ -89,7 +89,7 @@ pub struct LaunchSpec {
     pub deferred_tools: bool = false,
     /// `initialize.agents` as JSON, or empty.
     pub agents: str = "",
-    /// `adaptive` or `disabled`.
+    /// `adaptive`, `disabled`, or empty for the CLI's default (no `--thinking` flag).
     pub thinking: str = "adaptive",
     pub thinking_display: Option<str> = .None,
     /// The working directory; empty inherits ours. It names the transcript directory, so it must
@@ -97,6 +97,9 @@ pub struct LaunchSpec {
     pub cwd: str = "",
     /// Effort at launch. Not part of the key: it changes live.
     pub effort: Option<str> = .None,
+    /// The server-side advisor tool's model, from the client's `advisor_*` tool: the CLI's
+    /// `advisorModel` setting.
+    pub advisor_model: Option<str> = .None,
 }
 
 /// Identifies processes that can serve each other's sessions: the spec without `effort`.
@@ -128,12 +131,9 @@ pub fn profile_config_dir(config_root: str, profile_id: str) -> str {
 /// The CLI's arguments after the program name. No `--max-turns`: tool calls park instead.
 pub fn argv(spec: LaunchSpec, start: Start) -> Vec<str> {
     let a: Vec<str> = ["--output-format", "stream-json", "--verbose", "--input-format", "stream-json"]
-    if spec.thinking == "disabled" {
+    if spec.thinking == "disabled" || spec.thinking == "adaptive" {
         a.push("--thinking")
-        a.push("disabled")
-    } else {
-        a.push("--thinking")
-        a.push("adaptive")
+        a.push(spec.thinking.clone())
     }
     if spec.thinking_display is .Some(d) {
         a.push("--thinking-display")
@@ -178,8 +178,15 @@ pub fn argv(spec: LaunchSpec, start: Start) -> Vec<str> {
         },
     }
     a.push("--settings")
-    a.push(SETTINGS_JSON.clone())
+    a.push(settings_json(spec))
     a
+}
+
+/// Meridian's `--settings`, plus `advisorModel` when the client sent an advisor tool.
+pub fn settings_json(spec: LaunchSpec) -> str {
+    let .Some(m) = spec.advisor_model else { return SETTINGS_JSON.clone() }
+    let base: str = SETTINGS_JSON[0..SETTINGS_JSON.len() - 1].clone()
+    "$base,\"advisorModel\":${std.json.encode(m.clone())}}"
 }
 
 /// The allowlisted variables of our own environment.

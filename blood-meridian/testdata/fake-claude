@@ -16,6 +16,11 @@
 #   spawnchild   start a background `sleep` (its pid in fake-<pid>.grandchild), reply "ok"
 #   hang         write nothing
 #   die          exit 3
+#   ratelimit    a synthetic rate-limit message, a rejected rate_limit_event, an error result
+#   authfail     an error result saying it is not logged in
+#   search:W     a ToolSearch call (an internal tool) in one API message, then reply W
+#   think:W      a thinking block, then reply W
+# Every control request it receives is appended to fake-<pid>.control.
 # A model named hang-init never gets its initialize answered.
 # Assistant messages come one per content block; the last block's comes after message_stop.
 # An interrupt ends a running tool wait with an error result, and does nothing otherwise.
@@ -78,7 +83,7 @@ result() {
 say() {
 	turn=$((turn + 1))
 	mid="msg_$$_$turn"
-	ev '{"type":"message_start","message":{"id":"'"$mid"'","model":"claude-test","usage":{"input_tokens":3,"cache_read_input_tokens":100}}}'
+	ev '{"type":"message_start","message":{"id":"'"$mid"'","model":"claude-test","usage":{"input_tokens":3,"cache_read_input_tokens":100,"cache_creation_input_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":20}}}}'
 	ev '{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}'
 	ev '{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"'"$1"'"}}'
 	ev '{"type":"content_block_stop","index":0}'
@@ -136,8 +141,16 @@ calls() {
 	got=
 }
 
+error_result() {
+	uuid
+	printf '{"type":"result","subtype":"success","is_error":true,"result":"%s","session_id":"%s","uuid":"%s"}\n' "$1" "$sid" "$u"
+}
+
 while IFS= read -r line; do
 	rid=$(field "$line" request_id)
+	case "$line" in
+	*'"type":"control_request"'*) printf '%s\n' "$line" >>"$out/fake-$$.control" ;;
+	esac
 	case "$line" in
 	*'"subtype":"initialize"'*)
 		# A model named hang-init never gets its initialize answered.
@@ -235,6 +248,41 @@ while IFS= read -r line; do
 			;;
 		hang) ;;
 		die) exit 3 ;;
+		ratelimit)
+			uuid
+			printf '{"type":"assistant","uuid":"%s","session_id":"%s","parent_tool_use_id":null,"message":{"id":"syn","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"API Error: Rate limit reached"}]}}\n' "$u" "$sid"
+			printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":%d,"rateLimitType":"five_hour"}}\n' "$(($(date +%s) + 120))"
+			error_result "API Error: Rate limit reached"
+			;;
+		authfail) error_result "Not logged in · Please run /login" ;;
+		search:*)
+			turn=$((turn + 1))
+			mid="msg_$$_s$turn"
+			ev '{"type":"message_start","message":{"id":"'"$mid"'","model":"claude-test","usage":{"input_tokens":3}}}'
+			ev '{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_search","name":"ToolSearch","input":{}}}'
+			ev '{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"x\"}"}}'
+			ev '{"type":"content_block_stop","index":0}'
+			ev '{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}'
+			ev '{"type":"message_stop"}'
+			assistant "$mid" '{"type":"tool_use","id":"toolu_search","name":"ToolSearch","input":{"query":"x"}}' '"tool_use"'
+			say "${text#search:}"
+			;;
+		think:*)
+			turn=$((turn + 1))
+			mid="msg_$$_$turn"
+			ev '{"type":"message_start","message":{"id":"'"$mid"'","model":"claude-test","usage":{"input_tokens":3}}}'
+			ev '{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}'
+			ev '{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}'
+			ev '{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}'
+			ev '{"type":"content_block_stop","index":0}'
+			ev '{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}'
+			ev '{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"'"${text#think:}"'"}}'
+			ev '{"type":"content_block_stop","index":1}'
+			ev '{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}'
+			ev '{"type":"message_stop"}'
+			assistant "$mid" '{"type":"text","text":"'"${text#think:}"'"}' '"end_turn"'
+			result "${text#think:}"
+			;;
 		*) say "unknown" ;;
 		esac
 		;;

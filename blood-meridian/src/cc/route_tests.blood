@@ -78,3 +78,66 @@ test "replay renders history in Meridian's frame" {
     let only_user = r#"[{"role":"user","content":"first"}]"#
     assert render_replay(msgs_of(only_user), only_user) == "first"
 }
+
+priv fn u(text: str) -> str {
+    "{\"role\":\"user\",\"content\":${std.json.encode(text.clone())}}"
+}
+
+priv fn a(text: str) -> str {
+    "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text.clone())}}]}"
+}
+
+priv fn list(msgs: [str]) -> str {
+    "[${std.text.join(msgs.to_vec(), ",")}]"
+}
+
+test "a replay past the budget keeps the first message, the newest turns and a note" {
+    let big = "w ".repeat(2000)
+    let msgs = list([u("first"), a(big), u("old"), a(big), u("mid"), a("short"), u("now")])
+    assert trim_replay(msgs, 1_000_000) == msgs
+    let cut = trim_replay(msgs, 700)
+    assert cut.starts_with("[{\"role\":\"user\",\"content\":\"first\"}")
+    assert cut.contains("[Meridian: 3 earlier messages (~")
+    assert cut.contains("\"mid\"") && cut.contains("\"now\"") && !cut.contains("\"old\"")
+    assert normalize(cut) is .Some(kept) && kept.len() == 5
+}
+
+test "a tail larger than the budget is kept whole" {
+    let big = "w ".repeat(4000)
+    // Only the tail: nothing is omitted, so there is no note.
+    let alone = list([u(big)])
+    assert trim_replay(alone, 100) == alone
+    // A tail too big to fit is still sent; everything before it goes, with a note.
+    let msgs = list([u("first"), a("reply"), u(big)])
+    let cut = trim_replay(msgs, 100)
+    assert !cut.is_empty() && cut.contains(big) && cut.contains("[Meridian: 2 earlier messages (~")
+    let kept = normalize(cut) ?? []
+    assert kept.len() == 2 && kept[0].role == "user" && kept[1].role == "user"
+}
+
+test "token estimates and budgets follow Meridian's formulas" {
+    assert text_tokens("") == 0
+    assert text_tokens("abcdefg") == 2
+    assert text_tokens("ab\u{e9}") == 2
+    assert text_tokens("\u{1F600}") == 2
+    assert replay_budget(200_000) == 160_000 && replay_budget(1_000_000) == 836_000
+    assert replay_budget(1_005) == 804
+}
+
+test "tool changes are text, in routing and in replays" {
+    let by_value = r#"{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"subagent"}}}"#
+    let by_ref = r#"{"type":"tool_removal","tool":{"type":"tool_reference","name":"bash"}}"#
+    let v1 = (try std.json.Value.parse(by_value)).ok() ?? std.json.Value.Null
+    let v2 = (try std.json.Value.parse(by_ref)).ok() ?? std.json.Value.Null
+    assert tool_change_text(v1) == "[Client added tool: subagent]"
+    assert tool_change_text(v2) == "[Client removed tool: bash]"
+    let raw = "[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"system\",\"content\":[$by_value]},{\"role\":\"system\"},{\"role\":\"user\",\"content\":\"y\"}]"
+    let msgs = normalize(raw) ?? []
+    assert msgs.len() == 4
+    assert msgs[1].blocks == [r#"{"type":"text","text":"[Client added tool: subagent]"}"#]
+    assert msgs[2].canon == "{\"content\":[],\"role\":\"system\"}" && msgs[2].blocks.is_empty()
+    // A user message without content is still refused.
+    assert normalize("[{\"role\":\"user\"}]").is_none()
+    let replay = render_replay(msgs, "[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\",\"content\":\"ok\"},{\"role\":\"system\",\"content\":[$by_value]},{\"role\":\"user\",\"content\":\"y\"}]")
+    assert replay.contains("[Client added tool: subagent]\n\ny")
+}

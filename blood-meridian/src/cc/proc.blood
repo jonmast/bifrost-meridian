@@ -225,7 +225,7 @@ priv fn drive(slot: u64, job: SpawnJob, cfg: PoolConfig, mut p: std.sys.Poller, 
             match cmd {
                 .Spawn { job: queued } => {
                     next = .Some(queued.clone())
-                    ctx.end(.Replaced, "the process was given to another conversation")
+                    ctx.end(.Replaced, "the slot was given to another process")
                 },
                 .Send { turn, input } => start_turn(mut ctx, turn, input),
                 .Interrupt { turn } => interrupt(mut ctx, turn),

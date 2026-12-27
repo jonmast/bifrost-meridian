@@ -38,6 +38,8 @@ pub struct RequestMetric {
     @std.Json(omit_empty: true)
     pub lineage_type: Option<str> = .None,
     @std.Json(omit_empty: true)
+    pub has_deferred_tools: Option<bool> = .None,
+    @std.Json(omit_empty: true)
     pub tool_count: Option<u64> = .None,
     @std.Json(omit_empty: true)
     pub message_count: Option<u64> = .None,
@@ -174,6 +176,8 @@ pub shareable service Telemetry {
     fn log(move entry: LogEntry)
     fn requests(q: Query) -> Vec<RequestMetric>
     fn logs(q: Query) -> Vec<LogEntry>
+    /// The newest successful row of a CLI session, for the token-health rules.
+    fn last_for_session(sdk_session_id: str) -> Option<RequestMetric>
 }
 
 pub layer Telemetry.Memory: Telemetry {
@@ -198,6 +202,20 @@ pub layer Telemetry.Memory: Telemetry {
             select(r.logs, q, { e => e.timestamp }, { e => if q.filter is .Some(category) { e.category == category } else { true } })
         }
     }
+
+    fn last_for_session(sdk_session_id: str) -> Option<RequestMetric> {
+        rings.with { mut r => last_ok_for(r.requests, sdk_session_id) }
+    }
+}
+
+/// The newest row of `sid` with no error.
+pub fn last_ok_for(r: Ring<RequestMetric>, sid: str) -> Option<RequestMetric> {
+    for i in 0..r.len() {
+        let .Some(slot) = r.newest_slot(i) else { break }
+        let m = r.items[slot]
+        if m.error.is_none() && m.sdk_session_id == Option<str>.Some(sid.clone()) { return .Some(m.clone()) }
+    }
+    .None
 }
 
 pub fn now_ms() -> u64 needs { std.sys.Clock } {
@@ -228,4 +246,84 @@ pub fn cache_miss_alert(request_id: str, detail: str, critical: bool) needs { Te
 
 pub fn cache_miss_message(request_id: str, detail: str) -> str {
     "$request_id cache_miss: $detail"
+}
+
+/// Meridian's `computeCacheHitRate`: `read / (input + read + creation)`, `None` when that is 0.
+pub fn cache_hit_rate(input: u64, read: u64, creation: u64) -> Option<f64> {
+    let total = input + read + creation
+    if total == 0 { return .None }
+    .Some(read.to_f64() / total.to_f64())
+}
+
+priv fn round_u64(x: f64) -> u64 {
+    if x <= 0.0 { return 0 }
+    std.f64.floor(x + 0.5).to_u64()
+}
+
+/// Meridian's token count format: `Nk` above 1000.
+pub fn fmt_tokens(n: u64) -> str {
+    if n > 1000 { "${round_u64(n.to_f64() / 1000.0)}k" } else { "$n" }
+}
+
+/// `input=… output=…[ cache_read=…][ cache_write=…][ cache=N%]`, as `[PROXY] <id> usage:` prints.
+pub fn usage_summary(input: u64, output: u64, read: u64, creation: u64) -> str {
+    let s = "input=${fmt_tokens(input)} output=${fmt_tokens(output)}"
+    if read > 0 { s.push(" cache_read=${fmt_tokens(read)}") }
+    if creation > 0 { s.push(" cache_write=${fmt_tokens(creation)}") }
+    if cache_hit_rate(input, read, creation) is .Some(r) { s.push(" cache=${round_u64(r * 100.0)}%") }
+    s
+}
+
+/// One of Meridian's token-health anomalies.
+@derive(Eq, Show)
+pub struct Anomaly {
+    pub kind: str,
+    pub critical: bool,
+    pub detail: str,
+}
+
+/// Meridian's `detectTokenAnomalies`: `context_spike`, `cache_miss` and `output_explosion` for a
+/// finished turn against the previous successful row of the same CLI session.
+pub fn token_anomalies(cur: RequestMetric, prev: Option<RequestMetric>) -> Vec<Anomaly> {
+    let out: Vec<Anomaly> = []
+    let input = cur.input_tokens ?? 0
+    let output = cur.output_tokens ?? 0
+    if prev is .Some(p) {
+        let before = p.input_tokens ?? 0
+        if before >= 1000 && input > before {
+            let growth = (input - before).to_f64() / before.to_f64()
+            if growth > 0.6 {
+                out.push(Anomaly { kind: "context_spike", critical: growth > 2.0, detail: "Input tokens grew ${round_u64(growth * 100.0)}% in one turn (${fmt_tokens(before)} -> ${fmt_tokens(input)}). Possible context leak or full replay." })
+            }
+        }
+    }
+    let rate = cur.cache_hit_rate ?? 0.0
+    if cur.is_resume && rate <= 0.05 && input > 0 {
+        let pct = round_u64(rate * 100.0)
+        if prev.is_none() {
+            out.push(Anomaly { kind: "cache_miss", critical: false, detail: "Cache hit rate $pct% on resume — normal after proxy restart, cache will re-prime on next turn." })
+        } else {
+            out.push(Anomaly { kind: "cache_miss", critical: true, detail: "Cache hit rate $pct% on resume (expected >50%). Prompt caching likely invalidated — check tool ordering or system prompt changes." })
+        }
+    }
+    if prev is .Some(p) {
+        let before = p.output_tokens ?? 0
+        if before > 0 && output > 0 {
+            let ratio = output.to_f64() / before.to_f64()
+            if ratio > 2.0 && output > 2000 {
+                let tenths = round_u64(ratio * 10.0)
+                out.push(Anomaly { kind: "output_explosion", critical: false, detail: "Output tokens ${fmt_tokens(output)} are ${tenths / 10}.${tenths % 10}x the previous turn (${fmt_tokens(before)})." })
+            }
+        }
+    }
+    out
+}
+
+/// Writes each anomaly as Meridian does: `[PROXY] <id> TOKEN ALERT|TOKEN WARN: <detail>` on stderr
+/// and a `token` log entry `<id> <type>: <detail>`.
+pub fn token_alert(request_id: str, a: Anomaly) needs { Telemetry, std.sys.Clock, std.sys.Stdio } {
+    let label = if a.critical { "TOKEN ALERT" } else { "TOKEN WARN" }
+    std.sys.Stdio.eprintln("[PROXY] $request_id $label: ${a.detail}")
+    let level = if a.critical { Level.Error } else { Level.Warn }
+    log(level, .Token, .Some(request_id.clone()), "$request_id ${a.kind}: ${a.detail}")
 }
