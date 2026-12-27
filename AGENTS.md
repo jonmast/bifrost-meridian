@@ -16,6 +16,10 @@ Use annotated tags with `-m` (`git tag -s vX.Y.Z -m vX.Y.Z`), or git hangs in an
 
 ## Agent skills
 
+### Blood
+
+`.opencode/skills/blood/` is Blood's own skill, copied from anomalyco/blood at `v0.0.25` (MIT, its `LICENSE` alongside). Load it before touching `blood-meridian/`. When the pinned Blood version in `blood-meridian/scripts/blood` changes, copy the skill from the matching tag.
+
 ### Issue tracker
 
 Issues live in GitHub Issues on `jonmast/bifrost-meridian`, via the `gh` CLI. See `docs/agents/issue-tracker.md`.
