@@ -1,0 +1,697 @@
+/// A slot's actor: the task that owns one Claude Code process at a time, writes its stdin, reads
+/// its stdout, answers its control requests, parks its tool calls and reports to the pool.
+///
+/// The actor sleeps in its own `std.sys.Poller` until the process writes, a deadline (stall,
+/// initialize, idle) passes, or the pool rings the slot's `Waker` with a command. An idle or
+/// empty slot costs no CPU. `std.sys.IoChild` keeps its stdout and stderr pipes to itself, so the
+/// child writes them into two FIFOs we hold open instead, and only stdin is an `IoChild` pipe.
+namespace blood_meridian.cc
+
+pub const OUT_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+pub const ERR_TOKEN: std.sys.Token = std.sys.Token { raw: 2 }
+/// stderr kept for failure messages.
+pub const STDERR_TAIL_BYTES: u64 = 2048
+/// How often a stdin write that would block is retried.
+pub const WRITE_RETRY_NS: u64 = 10_000_000
+/// A process that reads none of its stdin for this long is taken as wedged.
+pub const WRITE_TIMEOUT_NS: u64 = 30_000_000_000
+/// Most stdout bytes read before the lines are handled.
+pub const READ_BURST_BYTES: u64 = 1024 * 1024
+/// API message ids remembered per process.
+pub const SEEN_MESSAGES: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Init, Busy, Parked, Idle }
+
+/// What the process has produced for the running turn.
+pub struct ReplyState {
+    /// Text and client tool_use ids of the turn's finished API messages.
+    pub text: str = "",
+    pub ids: Vec<str> = [],
+    /// The API message being streamed.
+    pub msg_id: str = "",
+    pub msg_text: str = "",
+    pub msg_ids: Vec<str> = [],
+    pub stop_reason: str = "",
+    /// The last top-level assistant transcript entry and its API message id.
+    pub uuid: str = "",
+    pub uuid_msg: str = "",
+}
+
+pub struct ProcCtx {
+    pub slot: u64,
+    pub gen: u64,
+    pub tools: Vec<ToolDef>,
+    pub lines: LineBuffer = LineBuffer {},
+    pub phase: Phase = .Init,
+    pub turn: u64 = 0,
+    pub out: Vec<Event> = [],
+    pub reply: ReplyState = ReplyState {},
+    pub init_id: str = "init",
+    pub pending_input: Option<TurnInput> = .None,
+    /// Parked `tools/call`s: tool_use id, control request id, JSON-RPC id.
+    pub parked: Vec<(str, str, str)> = [],
+    /// Results that arrived before their `tools/call`.
+    pub early: Vec<(str, str, bool)> = [],
+    pub effort: Option<str> = .None,
+    /// API message ids seen in stream events or handled whole, newest last.
+    pub seen: Vec<str> = [],
+    /// An unstreamed API message being gathered from its `assistant` messages.
+    pub gather_id: str = "",
+    pub gather_ids: Vec<str> = [],
+    pub gather_stop: str = "",
+    /// The API message whose saved point still takes later transcript entries.
+    pub uuid_wanted: str = "",
+    pub interrupted: bool = false,
+    /// Whether the process produced an assistant message or a result.
+    pub produced: bool = false,
+    pub saw_result: bool = false,
+    pub last_output_ns: u64 = 0,
+    pub next_request: u64 = 0,
+    pub malformed: u64 = 0,
+    pub stderr_tail: str = "",
+    pub err_open: bool = true,
+    /// stdin bytes not yet accepted, and since when they wait.
+    pub pending_out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub out_since_ns: u64 = 0,
+    /// Why the process must end; empty while it runs.
+    pub ending: str = "",
+    pub end_kind: FailKind = .Crashed,
+}
+
+/// Runs slot `slot` until the pool shuts down.
+pub fn slot_actor(slot: u64) needs { Pool, Wake, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+    let p = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, .. } => {
+            refuse_jobs(slot, "no poller: $kind")
+            return
+        },
+    }
+    let bell = p.waker(std.sys.WAKE_TOKEN) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Poll.close(mut p) ?? ()
+            refuse_jobs(slot, "no waker: $kind")
+            return
+        },
+    }
+    Pool.attach(slot, move bell)
+    let evs: Vec<std.sys.PollEvent> = []
+    let next: Option<SpawnJob> = .None
+    loop {
+        if next.is_none() {
+            for cmd in move Pool.take_commands(slot) {
+                if cmd is .Spawn { job } { next = .Some(job.clone()) }
+            }
+        }
+        let .Some(job) = std.mem.replace(mut next, .None) else {
+            if Pool.closing() { break }
+            let _ = try std.sys.Poll.wait(mut p, mut evs, .None)
+            continue
+        }
+        if Pool.closing() {
+            Pool.report(slot, job.gen, .Exited { kind: .Shutdown, reason: "shutting down" })
+            continue
+        }
+        next = run_process(slot, job, mut p, mut evs)
+    }
+    Pool.detach(slot)
+    std.sys.Poll.close(mut p) ?? ()
+}
+
+/// A slot without a poller can't run a process: it fails every job until shutdown.
+priv fn refuse_jobs(slot: u64, why: str) needs { Pool, std.sys.Clock } {
+    while !Pool.closing() {
+        for cmd in move Pool.take_commands(slot) {
+            if cmd is .Spawn { job } {
+                Pool.report(slot, job.gen, .Exited { kind: .SpawnFailed, reason: why.clone() })
+            }
+        }
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+}
+
+/// Starts `job`'s process and drives it until it ends. Returns a spawn queued behind its stop.
+pub fn run_process(slot: u64, job: SpawnJob, mut p: std.sys.Poller, mut evs: Vec<std.sys.PollEvent>) -> Option<SpawnJob> needs { Pool, Wake, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+    let cfg = Pool.config()
+    let base = std.path.join(cfg.run_dir, "${job.start.session_id()}-${job.gen}")
+    let out_path = "$base.out"
+    let err_path = "$base.err"
+    if make_fifos(cfg.run_dir, out_path, err_path) is .Some(why) {
+        Pool.report(slot, job.gen, .Exited { kind: .SpawnFailed, reason: why })
+        return .None
+    }
+    let rfd = std.sys.Fs.open(out_path, .ReadNonBlock) catch {
+        std.sys.IoError { kind, path } => {
+            remove_fifos(out_path, err_path)
+            Pool.report(slot, job.gen, .Exited { kind: .SpawnFailed, reason: "$path: $kind" })
+            return .None
+        },
+    }
+    let efd = std.sys.Fs.open(err_path, .ReadNonBlock) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Fs.close(move rfd) ?? ()
+            remove_fifos(out_path, err_path)
+            Pool.report(slot, job.gen, .Exited { kind: .SpawnFailed, reason: "$path: $kind" })
+            return .None
+        },
+    }
+    let next = drive(slot, job, cfg, mut p, mut evs, rfd, efd, out_path, err_path)
+    std.sys.Poll.deregister_fd(mut p, rfd.borrow()) ?? ()
+    std.sys.Poll.deregister_fd(mut p, efd.borrow()) ?? ()
+    std.sys.Fs.close(move rfd) ?? ()
+    std.sys.Fs.close(move efd) ?? ()
+    next
+}
+
+/// Makes the two FIFOs the child writes its stdout and stderr into, or says why it can't.
+priv fn make_fifos(dir: str, out_path: str, err_path: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return .Some("cannot make $dir") }
+    let cmd = std.sys.command("mkfifo")
+    for a in ["-m", "600", out_path.clone(), err_path.clone()] {
+        std.sys.arg(mut cmd, a)
+    }
+    let r: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if r.is_none() { return .Some("mkfifo failed in $dir") }
+    .None
+}
+
+priv fn remove_fifos(out_path: str, err_path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(out_path) ?? ()
+    std.sys.Fs.remove(err_path) ?? ()
+}
+
+priv fn drive(slot: u64, job: SpawnJob, cfg: PoolConfig, mut p: std.sys.Poller, mut evs: Vec<std.sys.PollEvent>, rfd: std.os.Fd, efd: std.os.Fd, out_path: str, err_path: str) -> Option<SpawnJob> needs { Pool, Wake, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+    let cmd = std.sys.command(cfg.claude_path)
+    for a in argv(job.spec, job.start) {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.cwd = job.spec.cwd.clone()
+    cmd.env = .Some(child_env(job.spec, cfg.host_env, job.oauth_token.expose(), job.config_dir))
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .File { path: out_path.clone() }, stderr: .File { path: err_path.clone() }, own_group: true, reset_sigpipe: true }
+    let ctx = ProcCtx { slot, gen: job.gen, tools: job.spec.tools.clone(), turn: job.turn, effort: job.spec.effort.clone() }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => {
+            remove_fifos(out_path, err_path)
+            fail_turn(mut ctx, .SpawnFailed, "cannot start claude ($path): $kind")
+            Pool.report(slot, job.gen, .Exited { kind: .SpawnFailed, reason: "cannot start claude" })
+            return .None
+        },
+    }
+    // Both ends are open now; the names aren't needed.
+    remove_fifos(out_path, err_path)
+    Pool.report(slot, job.gen, .Spawned { pid: child.pid().to_u64() })
+    let interest = std.sys.Interest.of(.Readable)
+    let registered = try {
+        std.sys.Poll.register_fd(mut p, rfd.borrow(), OUT_TOKEN, interest)?
+        std.sys.Poll.register_fd(mut p, efd.borrow(), ERR_TOKEN, interest)?
+    }
+    if registered.is_err() { ctx.end(.SpawnFailed, "cannot watch claude's output") }
+    ctx.last_output_ns = std.sys.Clock.now()
+    ctx.pending_input = .Some(job.input.clone())
+    send(mut ctx, encode_initialize(ctx.init_id, initialize_for(job.spec)))
+
+    let next: Option<SpawnJob> = .None
+    while ctx.ending.is_empty() {
+        for cmd in move Pool.take_commands(slot) {
+            match cmd {
+                .Spawn { job: queued } => {
+                    next = .Some(queued.clone())
+                    ctx.end(.Replaced, "the process was given to another conversation")
+                },
+                .Send { turn, input } => start_turn(mut ctx, turn, input),
+                .Interrupt { turn } => interrupt(mut ctx, turn),
+                .Stop => ctx.end(.Replaced, "stopped"),
+            }
+        }
+        if Pool.closing() { ctx.end(.Shutdown, "shutting down") }
+        if !ctx.ending.is_empty() { break }
+        read_out(mut ctx, rfd)
+        read_err(mut ctx, mut p, efd)
+        write_pending(mut ctx, mut child)
+        check_timeouts(mut ctx, cfg)
+        flush(mut ctx)
+        if !ctx.ending.is_empty() { break }
+        let timeout = next_timeout(ctx, cfg, Pool.idle_deadline(slot))
+        let _ = try std.sys.Poll.wait(mut p, mut evs, timeout)
+    }
+    finish(mut ctx, move child, rfd, efd, mut p, mut evs, cfg.stop_grace_ns, job.start)
+    next
+}
+
+/// The time until the nearest deadline: initialize, stall, idle expiry, a stdin retry.
+priv fn next_timeout(ctx: ProcCtx, cfg: PoolConfig, idle_at: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let at: u64 = std.u64.MAX
+    if ctx.phase is .Init { at = std.num.min(at, ctx.last_output_ns.checked_add(cfg.init_timeout_ns) ?? std.u64.MAX) }
+    if ctx.phase is .Busy && ctx.turn != 0 { at = std.num.min(at, ctx.last_output_ns.checked_add(cfg.stall_timeout_ns) ?? std.u64.MAX) }
+    if idle_at is .Some(t) { at = std.num.min(at, t.checked_add(1) ?? std.u64.MAX) }
+    if !ctx.pending_out.is_empty() { at = std.num.min(at, now + WRITE_RETRY_NS) }
+    if at == std.u64.MAX { return .None }
+    .Some(if at > now { at - now } else { 0 })
+}
+
+priv fn ProcCtx.end(mut ctx: ProcCtx, kind: FailKind, reason: str) {
+    if ctx.ending.is_empty() {
+        ctx.ending = reason.clone()
+        ctx.end_kind = kind
+    }
+}
+
+/// Reads what the process wrote and handles each complete line.
+priv fn read_out(mut ctx: ProcCtx, rfd: std.os.Fd) needs { Pool, Wake, std.sys.Clock, std.sys.Fs } {
+    let got: u64 = 0
+    while got < READ_BURST_BYTES {
+        let r = try std.sys.Fs.read_some(rfd, mut ctx.lines.buf)
+        match r {
+            .Ok(n) => {
+                if n == 0 {
+                    let kind: FailKind = if ctx.phase is .Init { .InitFailed } else { .Crashed }
+                    let tail = ctx.stderr_tail.trim()
+                    ctx.end(kind, if tail.is_empty() { "claude exited" } else { "claude exited: $tail" })
+                    break
+                }
+                got += n
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { ctx.end(.Crashed, "reading claude's output: $e") }
+                break
+            },
+        }
+    }
+    while ctx.lines.next() is .Some(line) {
+        handle_line(mut ctx, line)
+    }
+}
+
+priv fn read_err(mut ctx: ProcCtx, mut p: std.sys.Poller, efd: std.os.Fd) needs { std.sys.Poll, std.sys.Fs } {
+    if !ctx.err_open { return }
+    let buf = std.bytes.Bytes.new()
+    let r = try std.sys.Fs.read_some(efd, mut buf)
+    let closed = match r {
+        .Ok(n) => n == 0,
+        .Err(e) => !(e.kind is .WouldBlock),
+    }
+    if closed {
+        // A closed FIFO stays readable: stop watching it.
+        ctx.err_open = false
+        std.sys.Poll.deregister_fd(mut p, efd.borrow()) ?? ()
+    }
+    if buf.is_empty() { return }
+    ctx.stderr_tail.push(std.text.from_utf8_lossy(buf.view_of()))
+    let n = ctx.stderr_tail.len()
+    if n > STDERR_TAIL_BYTES {
+        let cut = ctx.stderr_tail.floor_char_boundary(n - STDERR_TAIL_BYTES)
+        ctx.stderr_tail = ctx.stderr_tail[cut..].clone()
+    }
+}
+
+/// Writes queued stdin bytes without blocking. A child that takes none for `WRITE_TIMEOUT_NS`
+/// is wedged.
+priv fn write_pending(mut ctx: ProcCtx, mut child: std.sys.IoChild) needs { std.sys.Clock } {
+    while !ctx.pending_out.is_empty() {
+        let r = try child.write_some(ctx.pending_out.view_of())
+        match r {
+            .Ok(n) => {
+                if n == 0 { break }
+                ctx.pending_out.consume(n)
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { ctx.end(.Crashed, "claude closed its input") }
+                break
+            },
+        }
+    }
+    let now = std.sys.Clock.now()
+    if ctx.pending_out.is_empty() {
+        ctx.out_since_ns = 0
+    } else if ctx.out_since_ns == 0 {
+        ctx.out_since_ns = now
+    } else if now - ctx.out_since_ns > WRITE_TIMEOUT_NS {
+        ctx.end(.Crashed, "claude stopped reading its input")
+    }
+}
+
+priv fn check_timeouts(mut ctx: ProcCtx, cfg: PoolConfig) needs { Pool, Wake, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let quiet = if now > ctx.last_output_ns { now - ctx.last_output_ns } else { 0 }
+    if ctx.phase is .Init && quiet > cfg.init_timeout_ns {
+        fail_turn(mut ctx, .InitFailed, "claude did not answer initialize")
+        ctx.end(.InitFailed, "initialize timed out")
+    } else if ctx.phase is .Busy && ctx.turn != 0 && quiet > cfg.stall_timeout_ns {
+        fail_turn(mut ctx, .Stalled, "claude produced no output for ${quiet / 1_000_000_000} s")
+        ctx.end(.Stalled, "stalled")
+    }
+}
+
+priv fn ProcCtx.request_id(mut ctx: ProcCtx, what: str) -> str {
+    ctx.next_request += 1
+    "bm-$what-${ctx.next_request}"
+}
+
+/// Queues a line for the child's stdin; `write_pending` writes it.
+priv fn send(mut ctx: ProcCtx, line: str) {
+    ctx.pending_out.push_str(line)
+    ctx.pending_out.push_byte('\n')
+}
+
+/// Hands this turn's events to the pool.
+priv fn flush(mut ctx: ProcCtx) needs { Pool, Wake } {
+    if ctx.out.is_empty() { return }
+    let events = std.mem.take(mut ctx.out)
+    if ctx.turn != 0 {
+        Pool.publish(ctx.turn, events)
+        Wake.wake()
+    }
+}
+
+priv fn emit(mut ctx: ProcCtx, move e: Event) {
+    if ctx.turn != 0 { ctx.out.push(e) }
+}
+
+/// Ends the running turn with `Failed`.
+priv fn fail_turn(mut ctx: ProcCtx, kind: FailKind, reason: str) needs { Pool, Wake } {
+    if ctx.turn == 0 { return }
+    emit(mut ctx, .Failed { kind, reason: reason.clone() })
+    flush(mut ctx)
+    ctx.turn = 0
+}
+
+priv fn start_turn(mut ctx: ProcCtx, turn: u64, input: TurnInput) needs { std.sys.Clock } {
+    ctx.turn = turn
+    ctx.reply = ReplyState {}
+    ctx.interrupted = false
+    ctx.last_output_ns = std.sys.Clock.now()
+    if ctx.phase is .Init {
+        ctx.pending_input = .Some(input.clone())
+        return
+    }
+    ctx.phase = .Busy
+    write_input(mut ctx, input)
+}
+
+priv fn interrupt(mut ctx: ProcCtx, turn: u64) needs { Pool, Wake } {
+    if ctx.turn != turn || ctx.interrupted { return }
+    if ctx.phase is .Init {
+        // Nothing reached the API yet: drop the turn and the process.
+        ctx.pending_input = .None
+        fail_turn(mut ctx, .Interrupted, "interrupted")
+        ctx.end(.Interrupted, "interrupted before initialize")
+        return
+    }
+    ctx.interrupted = true
+    send(mut ctx, encode_interrupt(ctx.request_id("interrupt")))
+}
+
+priv fn write_input(mut ctx: ProcCtx, input: TurnInput) {
+    if input.effort is .Some(e) && ctx.effort != input.effort {
+        send(mut ctx, encode_set_effort(ctx.request_id("effort"), e))
+        ctx.effort = input.effort.clone()
+    }
+    if !input.steer.is_empty() {
+        let next: Option<str> = .Some("next")
+        send(mut ctx, encode_user(input.steer, next, .None))
+    }
+    for (id, content, is_error) in input.results {
+        deliver(mut ctx, id, content, is_error)
+    }
+    if !input.user.is_empty() {
+        send(mut ctx, encode_user(input.user, .None, .None))
+    }
+}
+
+/// Answers the parked call for `id`, or keeps the result until the call arrives.
+priv fn deliver(mut ctx: ProcCtx, id: str, content: str, is_error: bool) {
+    for k in 0..ctx.parked.len() {
+        if ctx.parked[k].0 == id {
+            let (_, request_id, rpc_id) = ctx.parked.remove(k) ?? return
+            send(mut ctx, encode_control_success(request_id, call_result(rpc_id, content, is_error)))
+            return
+        }
+    }
+    ctx.early.push((id.clone(), content.clone(), is_error))
+}
+
+priv fn handle_line(mut ctx: ProcCtx, line: Vec<u8>) needs { Pool, Wake, std.sys.Clock } {
+    let msg = decode_line(line)
+    if !(msg is .KeepAlive) { ctx.last_output_ns = std.sys.Clock.now() }
+    // An unstreamed message is complete once something other than its assistant entries follows.
+    if !ctx.gather_id.is_empty() {
+        let same = msg is .Assistant { msg: a, .. } && a.message.id == ctx.gather_id
+        if !same { end_gather(mut ctx) }
+    }
+    match msg {
+        .ControlResponse { request_id, ok, error, .. } => {
+            if request_id == ctx.init_id && ctx.phase is .Init {
+                if !ok {
+                    fail_turn(mut ctx, .InitFailed, "claude refused initialize: $error")
+                    ctx.end(.InitFailed, "initialize failed")
+                    return
+                }
+                ctx.phase = .Busy
+                if move std.mem.replace(mut ctx.pending_input, .None) is .Some(input) {
+                    write_input(mut ctx, input)
+                }
+            }
+        },
+        .ControlRequest { request_id, subtype, request } => answer_control(mut ctx, request_id, subtype, request),
+        .ControlCancel { request_id } => ctx.parked.retain { p => p.1 != request_id },
+        .Stream { parent_tool_use_id, head, event } => {
+            if parent_tool_use_id.is_some() { return }
+            if head.r#type == "message_start" {
+                let id = if head.message is .Some(m) { m.id.clone() } else { "" }
+                remember(mut ctx, id)
+            }
+            on_stream(mut ctx.reply, head)
+            emit(mut ctx, .Stream { event: event.clone() })
+            if head.r#type == "message_stop" { after_message_stop(mut ctx) }
+        },
+        .Assistant { msg, raw } => {
+            if msg.parent_tool_use_id.is_some() { return }
+            if msg.message.model == "<synthetic>" {
+                emit(mut ctx, .Notice { r#type: "assistant", raw: raw.clone() })
+                return
+            }
+            ctx.produced = true
+            on_assistant(mut ctx, msg)
+            emit(mut ctx, .Assistant { msg: msg.clone() })
+        },
+        .Result { msg, raw } => on_result(mut ctx, msg, raw),
+        .BadResult { raw } => on_result(mut ctx, ResultMsg {}, raw),
+        .System { subtype, raw } => emit(mut ctx, .Notice { r#type: "system/$subtype", raw: raw.clone() }),
+        .Other { r#type, raw } => emit(mut ctx, .Notice { r#type: r#type.clone(), raw: raw.clone() }),
+        .Malformed { .. } => ctx.malformed += 1,
+        .Init { .. } | .User { .. } | .KeepAlive => {},
+    }
+}
+
+priv fn remember(mut ctx: ProcCtx, id: str) {
+    if id.is_empty() || ctx.seen.contains(id) { return }
+    if ctx.seen.len() >= SEEN_MESSAGES {
+        let _ = try ctx.seen.remove(0)
+    }
+    ctx.seen.push(id.clone())
+}
+
+@derive(std.Json)
+priv struct CanUseToolIn {
+    @std.Json(raw: true)
+    input: str = "{}",
+}
+
+priv fn answer_control(mut ctx: ProcCtx, request_id: str, subtype: str, request: str) {
+    match subtype {
+        "mcp_message" => {
+            match handle_mcp(request, ctx.tools) {
+                .Reply { response } => send(mut ctx, encode_control_success(request_id, response)),
+                .Call { tool_use_id, jsonrpc_id, .. } => {
+                    for k in 0..ctx.early.len() {
+                        if ctx.early[k].0 == tool_use_id {
+                            let (_, content, is_error) = ctx.early.remove(k) ?? return
+                            send(mut ctx, encode_control_success(request_id, call_result(jsonrpc_id, content, is_error)))
+                            return
+                        }
+                    }
+                    ctx.parked.push((tool_use_id.clone(), request_id.clone(), jsonrpc_id.clone()))
+                },
+            }
+        },
+        "can_use_tool" => {
+            let input = ((try std.json.decode<CanUseToolIn>(request)).ok() ?? CanUseToolIn {}).input
+            send(mut ctx, encode_control_success(request_id, "{\"behavior\":\"allow\",\"updatedInput\":$input}"))
+        },
+        "hook_callback" => send(mut ctx, encode_control_success(request_id, "{}")),
+        "elicitation" => send(mut ctx, encode_control_success(request_id, "{\"action\":\"decline\"}")),
+        _ => send(mut ctx, encode_control_error(request_id, "unsupported control request: $subtype")),
+    }
+}
+
+priv fn on_stream(mut r: ReplyState, head: EventHead) {
+    match head.r#type {
+        "message_start" => {
+            // A second start while a message is open is a retry: its partial content is dropped.
+            r.msg_id = if head.message is .Some(m) { m.id.clone() } else { "" }
+            r.msg_text = ""
+            r.msg_ids = []
+            r.stop_reason = ""
+        },
+        "content_block_start" => {
+            if head.content_block is .Some(b) && b.r#type == "tool_use" && b.name.starts_with(MCP_PREFIX) {
+                r.msg_ids.push(b.id.clone())
+            }
+        },
+        "content_block_delta" => {
+            if head.delta is .Some(d) && d.r#type == "text_delta" { r.msg_text.push(d.text) }
+        },
+        "message_delta" => {
+            if head.delta is .Some(d) && d.stop_reason is .Some(sr) { r.stop_reason = sr.clone() }
+        },
+        "message_stop" => {
+            r.text.push(r.msg_text)
+            for id in r.msg_ids {
+                r.ids.push(id.clone())
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn after_message_stop(mut ctx: ProcCtx) needs { Pool, Wake } {
+    if ctx.reply.stop_reason == "tool_use" && !ctx.reply.msg_ids.is_empty() {
+        let ids = ctx.reply.msg_ids.clone()
+        park(mut ctx, ids, ctx.reply.msg_id.clone())
+    }
+}
+
+/// Tracks transcript uuids, and gathers an API message that wasn't streamed from its assistant
+/// entries (one per content block).
+priv fn on_assistant(mut ctx: ProcCtx, msg: AssistantMsg) needs { Pool } {
+    ctx.reply.uuid = msg.uuid.clone()
+    ctx.reply.uuid_msg = msg.message.id.clone()
+    if !ctx.uuid_wanted.is_empty() && ctx.uuid_wanted == msg.message.id {
+        Pool.report(ctx.slot, ctx.gen, .Uuid { msg_id: msg.message.id.clone(), uuid: msg.uuid.clone() })
+    }
+    if ctx.seen.contains(msg.message.id) || ctx.turn == 0 { return }
+    if ctx.gather_id != msg.message.id {
+        ctx.gather_id = msg.message.id.clone()
+        ctx.gather_ids = []
+        ctx.gather_stop = ""
+    }
+    gather_blocks(mut ctx.reply, mut ctx.gather_ids, msg)
+    if msg.message.stop_reason is .Some(sr) { ctx.gather_stop = sr.clone() }
+}
+
+priv fn gather_blocks(mut r: ReplyState, mut ids: Vec<str>, msg: AssistantMsg) {
+    for b in msg.message.content {
+        if b.r#type == "text" { r.text.push(b.text) }
+        if b.r#type == "tool_use" && b.name.starts_with(MCP_PREFIX) && !r.ids.contains(b.id) {
+            r.ids.push(b.id.clone())
+            ids.push(b.id.clone())
+        }
+    }
+}
+
+/// The gathered unstreamed message is complete: park on its tool calls if it stopped for them.
+priv fn end_gather(mut ctx: ProcCtx) needs { Pool, Wake } {
+    let id = std.mem.take(mut ctx.gather_id)
+    let ids = std.mem.take(mut ctx.gather_ids)
+    let stop = std.mem.take(mut ctx.gather_stop)
+    remember(mut ctx, id)
+    if stop == "tool_use" && !ids.is_empty() { park(mut ctx, ids, id) }
+}
+
+/// The reply ended on client tool calls: the turn ends and the process holds them.
+priv fn park(mut ctx: ProcCtx, ids: Vec<str>, msg_id: str) needs { Pool, Wake } {
+    if ctx.turn == 0 || ctx.interrupted { return }
+    let digest = reply_digest(ctx.reply.text, ctx.reply.ids)
+    let uuid: str = if ctx.reply.uuid_msg == msg_id { ctx.reply.uuid.clone() } else { "" }
+    ctx.uuid_wanted = msg_id.clone()
+    ctx.early = []
+    ctx.phase = .Parked
+    emit(mut ctx, .Parked { tool_use_ids: ids.clone() })
+    flush(mut ctx)
+    ctx.turn = 0
+    Pool.report(ctx.slot, ctx.gen, .Parked { digest, msg_id: msg_id.clone(), uuid, pending: ids.clone() })
+}
+
+priv fn on_result(mut ctx: ProcCtx, msg: ResultMsg, raw: str) needs { Pool, Wake } {
+    ctx.produced = true
+    ctx.saw_result = true
+    if ctx.turn == 0 {
+        if ctx.phase is .Parked {
+            // The CLI finished without our results: its view no longer matches the client's.
+            ctx.end(.Crashed, "claude ended a turn holding parked calls")
+        }
+        ctx.phase = .Idle
+        return
+    }
+    if ctx.interrupted {
+        fail_turn(mut ctx, .Interrupted, "interrupted")
+        ctx.end(.Interrupted, "interrupted")
+        return
+    }
+    let digest = reply_digest(ctx.reply.text, ctx.reply.ids)
+    let uuid = ctx.reply.uuid.clone()
+    let msg_id = ctx.reply.uuid_msg.clone()
+    ctx.uuid_wanted = msg_id.clone()
+    ctx.phase = .Idle
+    ctx.parked = []
+    ctx.early = []
+    emit(mut ctx, .Done { result: msg.clone(), raw: raw.clone() })
+    flush(mut ctx)
+    ctx.turn = 0
+    Pool.report(ctx.slot, ctx.gen, .Idle { digest, msg_id, uuid })
+}
+
+/// Stops the process. Any turn on it fails with the ending's kind; a process holding a turn or
+/// parked calls is interrupted; stdin is closed; then it gets up to `grace_ns` to exit before its
+/// process group is killed. The child is always reaped.
+priv fn finish(mut ctx: ProcCtx, move child: std.sys.IoChild, rfd: std.os.Fd, efd: std.os.Fd, mut p: std.sys.Poller, mut evs: Vec<std.sys.PollEvent>, grace_ns: u64, start: Start) needs { Pool, Wake, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+    let kind = ctx.end_kind
+    let reason = ctx.ending.clone()
+    Pool.report(ctx.slot, ctx.gen, .Ending { kind, reason: reason.clone() })
+    fail_turn(mut ctx, kind, reason)
+    let deadline = std.sys.Clock.now() + grace_ns
+    let alive = !(kind is .Crashed | .InitFailed | .SpawnFailed)
+    if alive && (ctx.phase is .Busy | .Parked) {
+        ctx.saw_result = false
+        send(mut ctx, encode_interrupt(ctx.request_id("interrupt")))
+        write_pending(mut ctx, mut child)
+        let waiting = ctx.ending.clone()
+        while std.sys.Clock.now() < deadline && !ctx.saw_result && ctx.ending == waiting {
+            let _ = try std.sys.Poll.wait(mut p, mut evs, .Some(deadline - std.sys.Clock.now()))
+            read_out(mut ctx, rfd)
+            read_err(mut ctx, mut p, efd)
+        }
+    }
+    ctx.pending_out.clear()
+    child.close_stdin()
+    // Keep draining its output so a child blocked writing can still exit.
+    let exited = false
+    while !exited && std.sys.Clock.now() < deadline {
+        let quiet = std.bytes.Bytes.new()
+        let _ = try std.sys.Fs.read_some(rfd, mut quiet)
+        exited = ((try child.wait_within(20_000_000)).ok() ?? .None).is_some()
+    }
+    child.abort()
+    if start is .Fork { from, at, .. } && !ctx.produced {
+        let at_uuid: str = if at is .Some(u) { u.clone() } else { "" }
+        Pool.report(ctx.slot, ctx.gen, .ForkFailed { from: from.clone(), at: at_uuid })
+    }
+    Pool.report(ctx.slot, ctx.gen, .Exited { kind, reason: ctx.ending.clone() })
+}
+
+/// For tests: runs `body` with one actor task per slot, then shuts the pool down and joins them.
+/// `@inline` keeps `body` on the calling task, so it may assert.
+@inline
+priv fn with_slots<R>(body: () -> R) -> R needs { Pool, Wake, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let actors = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..Pool.slot_count() {
+            actors.push_linear(fork { slot_actor(i) })
+        }
+        let r = body()
+        Pool.shutdown()
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move actors) { move t => std.tasks.Task.join_ok(move t) }
+        r
+    }
+}

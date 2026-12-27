@@ -33,7 +33,7 @@ pub fn server_config(s: blood_meridian.config.Settings) -> http.ServerConfig {
     }
 }
 
-pub layer Exchange.Meridian(settings: blood_meridian.config.Settings): http.Exchange needs { blood_meridian.telemetry.Telemetry, std.sys.Clock } {
+pub layer Exchange.Meridian(settings: blood_meridian.config.Settings): http.Exchange needs { blood_meridian.telemetry.Telemetry, blood_meridian.cc.Pool, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ROUTE_ROOT)?
         b.add(.Get, "/health", ROUTE_HEALTH)?
@@ -58,7 +58,7 @@ pub layer Exchange.Meridian(settings: blood_meridian.config.Settings): http.Exch
 }
 
 pub fn respond(settings: blood_meridian.config.Settings, meta: http.RequestMeta, req: http.Request) -> http.Response
-    needs { blood_meridian.telemetry.Telemetry, std.sys.Clock }
+    needs { blood_meridian.telemetry.Telemetry, blood_meridian.cc.Pool, std.sys.Clock }
 {
     if needs_auth(meta, req) && !authorized(settings.api_key, req) {
         return blood_meridian.api.unauthorized()
@@ -68,7 +68,7 @@ pub fn respond(settings: blood_meridian.config.Settings, meta: http.RequestMeta,
     }
     match meta.route_id {
         ROUTE_ROOT => http.Response.json(200, Root {}),
-        ROUTE_HEALTH => health(settings),
+        ROUTE_HEALTH => health(settings, blood_meridian.cc.Pool.counts()),
         ROUTE_MODELS => models(settings, req),
         ROUTE_MESSAGES | ROUTE_MESSAGES_ALIAS => messages(req),
         ROUTE_TELEMETRY_REQUESTS => telemetry_requests(req),
@@ -115,10 +115,12 @@ pub struct Health {
     pub backend: str = "claude",
     pub mode: str = "passthrough",
     pub claude_executable: blood_meridian.cc.Executable,
+    /// Claude Code processes: warm (alive), busy, parked, idle, and the warm cap (`slots`).
+    pub processes: blood_meridian.cc.Counts,
 }
 
-pub fn health(settings: blood_meridian.config.Settings) -> http.Response {
-    let body = Health { claude_executable: blood_meridian.cc.Executable.from_settings(settings) }
+pub fn health(settings: blood_meridian.config.Settings, processes: blood_meridian.cc.Counts) -> http.Response {
+    let body = Health { claude_executable: blood_meridian.cc.Executable.from_settings(settings), processes }
     http.Response.json(200, body).with_header("Cache-Control", "no-store")
 }
 

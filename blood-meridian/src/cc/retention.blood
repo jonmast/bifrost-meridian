@@ -1,0 +1,189 @@
+/// Retention: deletes Claude Code transcripts and saved fork points nobody used for
+/// `MERIDIAN_RETENTION_DAYS`, as the chart's `meridian-retention.mjs` sidecar did for Meridian.
+/// Transcripts live under `$HOME/.claude/projects` and `<config root>/profiles/*/projects`.
+/// Files of live sessions are kept whatever their age, symlinks are never followed or deleted,
+/// and directories a sweep empties are removed (never a root).
+namespace blood_meridian.cc
+
+pub const DAY_MS: u64 = 86_400_000
+pub const DEFAULT_RETENTION_DAYS: u64 = 30
+pub const DEFAULT_RETENTION_INTERVAL_HOURS: u64 = 24
+/// Deeper directories are left alone.
+pub const MAX_TREE_DEPTH: u64 = 32
+
+@derive(Eq, Show)
+pub struct SweepStats {
+    pub files: u64 = 0,
+    /// Saved fork points (our session state) dropped.
+    pub entries: u64 = 0,
+    pub errors: u64 = 0,
+    pub first_error: str = "",
+}
+
+priv fn SweepStats.error(mut s: SweepStats, what: str) {
+    s.errors += 1
+    if s.first_error.is_empty() { s.first_error = what.clone() }
+}
+
+/// Whether `path` itself (not a link to one) is a directory.
+priv fn is_real_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return false
+    st.kind is .Dir
+}
+
+/// Whether every step from `base` through `parts` is a real directory.
+priv fn real_dir_chain(base: str, parts: [str]) -> bool needs { std.sys.Fs } {
+    let path = base.clone()
+    for p in parts {
+        path = std.path.join(path, p)
+        if !is_real_dir(path) { return false }
+    }
+    true
+}
+
+/// The transcript roots that exist as real directories, reached without symlinks.
+pub fn transcript_roots(home: str, config_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    if !home.is_empty() && real_dir_chain(home, [".claude", "projects"]) {
+        roots.push(std.path.join(std.path.join(home, ".claude"), "projects"))
+    }
+    if config_root.is_empty() { return roots }
+    let prefix: str = if home.ends_with("/") { home.clone() } else { "$home/" }
+    let under_home = !home.is_empty() && config_root.starts_with(prefix)
+    let config_ok = if under_home {
+        let tail: str = config_root[prefix.len()..].clone()
+        let rel: Vec<str> = tail.split("/").filter { p => !p.is_empty() }
+        real_dir_chain(home, rel)
+    } else {
+        is_real_dir(config_root)
+    }
+    let profiles = std.path.join(config_root, "profiles")
+    if !config_ok || !is_real_dir(profiles) { return roots }
+    let entries = std.sys.Fs.list(profiles) ?? []
+    for e in entries {
+        if real_dir_chain(profiles, [e.name.clone(), "projects"]) {
+            roots.push(std.path.join(std.path.join(profiles, e.name), "projects"))
+        }
+    }
+    roots
+}
+
+/// Deletes transcript files older than `cutoff_ms` (epoch ms) under the roots, except those of
+/// `live` sessions (`<session>.jsonl` and anything under a `<session>/` directory).
+pub fn sweep_files(home: str, config_root: str, cutoff_ms: u64, live: [str]) -> SweepStats needs { std.sys.Fs } {
+    let stats = SweepStats {}
+    for root in transcript_roots(home, config_root) {
+        prune_tree(root, cutoff_ms, live, 0, mut stats)
+    }
+    stats
+}
+
+priv fn prune_tree(dir: str, cutoff_ms: u64, live: [str], depth: u64, mut stats: SweepStats) needs { std.sys.Fs } {
+    if depth > MAX_TREE_DEPTH { return }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, path } => {
+            if !(kind is .NotFound | .NotDir) { stats.error("$path: $kind") }
+            return
+        },
+    }
+    for e in entries {
+        let path = std.path.join(dir, e.name)
+        let st = std.sys.Fs.stat(path) catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .NotFound) { stats.error("$path: $kind") }
+                continue
+            },
+        }
+        if st.kind is .Dir {
+            if !has(live, e.name) { prune_tree(path, cutoff_ms, live, depth + 1, mut stats) }
+            continue
+        }
+        if !(st.kind is .File) { continue }
+        let stem: str = if e.name.ends_with(".jsonl") { e.name[0..e.name.len() - 6].clone() } else { e.name.clone() }
+        if has(live, stem) { continue }
+        let mtime_ms: u64 = if st.modified.ns <= 0 { 0 } else { st.modified.ns.to_u64() / 1_000_000 }
+        if mtime_ms >= cutoff_ms { continue }
+        let removed = try std.sys.Fs.remove(path)
+        if removed is .Err(err) {
+            stats.error("$err")
+        } else {
+            stats.files += 1
+        }
+    }
+    if depth > 0 {
+        let left = std.sys.Fs.list(dir) ?? [std.sys.DirEntry { name: "?", kind: .Other }]
+        if left.is_empty() {
+            let _ = try std.sys.Fs.remove(dir)
+        }
+    }
+}
+
+priv fn has(xs: [str], x: str) -> bool {
+    for y in xs {
+        if y == x { return true }
+    }
+    false
+}
+
+/// The cutoff for `days` before `now_ms`.
+pub fn cutoff_ms(now_ms: u64, days: u64) -> u64 {
+    let span = days.checked_mul(DAY_MS) ?? now_ms
+    if span >= now_ms { 0 } else { now_ms - span }
+}
+
+/// The summary line the sidecar printed.
+pub fn sweep_summary(stats: SweepStats, days: u64) -> str {
+    "[retention] removed ${stats.files} transcript file(s) and ${stats.entries} session-map entr(y/ies) older than ${days}d"
+}
+
+/// One sweep: transcripts, then saved fork points. Logged on stderr and in telemetry; it never
+/// fails.
+pub fn run_sweep(home: str, config_root: str, days: u64) -> SweepStats needs { Pool, blood_meridian.telemetry.Telemetry, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let cutoff = cutoff_ms(blood_meridian.telemetry.now_ms(), days)
+    let stats = sweep_files(home, config_root, cutoff, Pool.protected_sessions(cutoff))
+    stats.entries = Pool.prune_checkpoints(cutoff)
+    let line = sweep_summary(stats, days)
+    std.sys.Stdio.eprintln(line)
+    blood_meridian.telemetry.log(.Info, .Lifecycle, .None, line)
+    if stats.errors > 0 {
+        let failed = "[retention] sweep failed: ${stats.first_error} (${stats.errors} error(s))"
+        std.sys.Stdio.eprintln(failed)
+        blood_meridian.telemetry.log(.Error, .Lifecycle, .None, failed)
+    }
+    stats
+}
+
+/// Sweeps now, then every `interval_hours`, until the pool shuts down. Between sweeps it sleeps
+/// in a poller the pool rings at shutdown.
+pub fn retention_loop(home: str, config_root: str, days: u64, interval_hours: u64) needs { Pool, blood_meridian.telemetry.Telemetry, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+    let interval_ns = interval_hours.checked_mul(3_600_000_000_000) ?? std.u64.MAX
+    let bell_slot = Pool.slot_count()
+    let p = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("[retention] no poller ($kind): one sweep only")
+            let _ = run_sweep(home, config_root, days)
+            return
+        },
+    }
+    let bell = p.waker(std.sys.WAKE_TOKEN) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Poll.close(mut p) ?? ()
+            std.sys.Stdio.eprintln("[retention] no waker ($kind): one sweep only")
+            let _ = run_sweep(home, config_root, days)
+            return
+        },
+    }
+    Pool.attach(bell_slot, move bell)
+    let evs: Vec<std.sys.PollEvent> = []
+    while !Pool.closing() {
+        let _ = run_sweep(home, config_root, days)
+        let next = std.sys.Clock.now().checked_add(interval_ns) ?? std.u64.MAX
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= next || Pool.closing() { break }
+            let _ = try std.sys.Poll.wait(mut p, mut evs, .Some(next - now))
+        }
+    }
+    Pool.detach(bell_slot)
+    std.sys.Poll.close(mut p) ?? ()
+}

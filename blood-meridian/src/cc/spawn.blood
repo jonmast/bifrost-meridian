@@ -1,0 +1,274 @@
+/// How a Claude Code process is started: its launch spec, argv and environment. Everything here is
+/// fixed for the life of a process, so it all feeds the launch key.
+namespace blood_meridian.cc
+
+/// The SDK MCP server that carries the client's tools. The model sees them as `mcp__oc__<name>`,
+/// as with Meridian.
+pub const MCP_SERVER: str = "oc"
+pub const MCP_PREFIX: str = "mcp__oc__"
+/// Meridian's child entrypoint (the Agent SDK's default).
+pub const ENTRYPOINT: str = "sdk-ts"
+/// The Agent SDK version Meridian's children see in `CLAUDE_AGENT_SDK_VERSION`.
+pub const AGENT_SDK_VERSION: str = "0.2.141"
+pub const SETTINGS_JSON: str = r#"{"autoMemoryEnabled":false,"autoDreamEnabled":false,"skipWebFetchPreflight":false}"#
+pub const BLOCKED_BUILTIN_TOOLS: str = "Read,Write,Edit,Bash,Glob,Grep,NotebookEdit,WebFetch,WebSearch,TodoWrite"
+pub const CLAUDE_CODE_ONLY_TOOLS: str = "CronCreate,CronDelete,CronList,EnterPlanMode,ExitPlanMode,EnterWorktree,ExitWorktree,Monitor,NotebookEdit,PushNotification,RemoteTrigger,ScheduleWakeup,TodoWrite,AskUserQuestion,Skill,Agent,TaskOutput,TaskStop,WebSearch"
+
+/// Host variables a child may inherit. Everything else, `MERIDIAN_*` and API keys included, is
+/// left out.
+pub const HOST_ENV_ALLOWLIST: [str; 19] = [
+    "PATH", "HOME", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "USER", "LOGNAME",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
+    "https_proxy", "http_proxy", "no_proxy",
+]
+
+/// A login token. It has no `Show`, so no log line or assertion message can print it.
+@derive(Eq)
+pub struct Secret {
+    priv value: str,
+}
+
+pub fn Secret.new(value: str) -> Secret {
+    Secret { value: value.clone() }
+}
+
+pub fn Secret.expose(s: Secret) -> str {
+    s.value.clone()
+}
+
+/// Which prompt-cache lifetime a session's process gets. The TTL is read at spawn, so it is part of
+/// the launch key (ADR 0003).
+@derive(Copy, Eq, Show, std.Json)
+pub enum CacheKind {
+    /// The CLI's default (1h on a subscription within plan).
+    Default,
+    /// An OpenCode subagent: `CLAUDE_CODE_PROMPT_CACHE_TTL=5m`.
+    Subagent,
+    /// OpenCode's compaction fork: `CLAUDE_CODE_PROMPT_CACHE_TTL=5m`.
+    ForkCompaction,
+    /// Auxiliary requests and `x-meridian-cache-ttl: 5m`: `FORCE_PROMPT_CACHING_5M=1`.
+    Forced5m,
+}
+
+/// A client tool, registered on the SDK MCP server under its client name.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ToolDef {
+    pub name: str,
+    @std.Json(omit_empty: true)
+    pub description: str = "",
+    /// The client's JSON Schema, verbatim.
+    @std.Json(raw: true)
+    pub input_schema: str = r#"{"type":"object"}"#,
+    /// Exempt from ToolSearch deferral (`_meta["anthropic/alwaysLoad"]`).
+    pub always_load: bool = false,
+}
+
+/// `ANTHROPIC_DEFAULT_<tier>_MODEL=<id>` for an explicit model id.
+@derive(std.Json, Eq, Show)
+pub struct ModelPin {
+    /// `OPUS`, `SONNET`, `HAIKU` or `FABLE`.
+    pub tier: str,
+    pub id: str,
+}
+
+/// Everything fixed when a process starts.
+@derive(std.Json, Eq, Show)
+pub struct LaunchSpec {
+    pub profile_id: str,
+    pub cache_kind: CacheKind = .Default,
+    /// The CLI's model alias (`opus[1m]`, `sonnet`, ...).
+    pub model: str = "sonnet",
+    pub model_pin: Option<ModelPin> = .None,
+    /// `true`: the `claude_code` preset with `system_prompt` appended (Meridian's default for
+    /// OpenCode and Pi); `false`: `system_prompt` alone.
+    pub preset: bool = true,
+    pub system_prompt: str = "",
+    pub tools: Vec<ToolDef> = [],
+    /// ToolSearch mode: `--tools ToolSearch` and `ENABLE_TOOL_SEARCH=true`.
+    pub deferred_tools: bool = false,
+    /// `initialize.agents` as JSON, or empty.
+    pub agents: str = "",
+    /// `adaptive` or `disabled`.
+    pub thinking: str = "adaptive",
+    pub thinking_display: Option<str> = .None,
+    /// The working directory; empty inherits ours. It names the transcript directory, so it must
+    /// stay the same for a session.
+    pub cwd: str = "",
+    /// Effort at launch. Not part of the key: it changes live.
+    pub effort: Option<str> = .None,
+}
+
+/// Identifies processes that can serve each other's sessions: the spec without `effort`.
+pub fn launch_key(spec: LaunchSpec) -> str {
+    let keyed = LaunchSpec { effort: .None, ..spec.clone() }
+    hash_hex(std.bytes.of_str(std.json.encode(keyed)))
+}
+
+/// How a process starts its session.
+@derive(Eq, Show)
+pub enum Start {
+    Fresh { session_id: str },
+    /// `--resume <from> --fork-session --session-id <session_id> [--resume-session-at <at>]`.
+    Fork { from: str, at: Option<str>, session_id: str },
+}
+
+pub fn Start.session_id(s: Start) -> str {
+    match s {
+        .Fresh { session_id } => session_id.clone(),
+        .Fork { session_id, .. } => session_id.clone(),
+    }
+}
+
+/// `CLAUDE_CONFIG_DIR` for a profile: Meridian's `<config root>/profiles/<id>`.
+pub fn profile_config_dir(config_root: str, profile_id: str) -> str {
+    std.path.join(std.path.join(config_root, "profiles"), profile_id)
+}
+
+/// The CLI's arguments after the program name. No `--max-turns`: tool calls park instead.
+pub fn argv(spec: LaunchSpec, start: Start) -> Vec<str> {
+    let a: Vec<str> = ["--output-format", "stream-json", "--verbose", "--input-format", "stream-json"]
+    if spec.thinking == "disabled" {
+        a.push("--thinking")
+        a.push("disabled")
+    } else {
+        a.push("--thinking")
+        a.push("adaptive")
+    }
+    if spec.thinking_display is .Some(d) {
+        a.push("--thinking-display")
+        a.push(d.clone())
+    }
+    if spec.effort is .Some(e) {
+        a.push("--effort")
+        a.push(e.clone())
+    }
+    a.push("--model")
+    a.push(spec.model.clone())
+    if !spec.tools.is_empty() {
+        let names: Vec<str> = []
+        for t in spec.tools {
+            names.push("$MCP_PREFIX${t.name}")
+        }
+        a.push("--allowedTools")
+        a.push(std.text.join(names, ","))
+    }
+    a.push("--disallowedTools")
+    a.push("$BLOCKED_BUILTIN_TOOLS,$CLAUDE_CODE_ONLY_TOOLS")
+    a.push("--tools")
+    a.push(if spec.deferred_tools { "ToolSearch" } else { "" })
+    for flag in ["--setting-sources=", "--strict-mcp-config", "--permission-mode", "bypassPermissions", "--allow-dangerously-skip-permissions", "--include-partial-messages", "--system-prompt-snapshot", "off"] {
+        a.push(flag.clone())
+    }
+    match start {
+        .Fresh { session_id } => {
+            a.push("--session-id")
+            a.push(session_id.clone())
+        },
+        .Fork { from, at, session_id } => {
+            a.push("--resume")
+            a.push(from.clone())
+            a.push("--fork-session")
+            if at is .Some(uuid) {
+                a.push("--resume-session-at")
+                a.push(uuid.clone())
+            }
+            a.push("--session-id")
+            a.push(session_id.clone())
+        },
+    }
+    a.push("--settings")
+    a.push(SETTINGS_JSON.clone())
+    a
+}
+
+/// The allowlisted variables of our own environment.
+pub fn host_env() -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    for name in HOST_ENV_ALLOWLIST {
+        if std.sys.Env.var(name) is .Some(v) {
+            out.push((name.clone(), v))
+        }
+    }
+    out
+}
+
+/// The child's whole environment as `KEY=VALUE`: `host` (already allowlisted), then Meridian's
+/// fixed variables, the profile login and the spec's. A name never appears twice.
+pub fn child_env(spec: LaunchSpec, host: [(str, str)], oauth_token: str, config_dir: str) -> Vec<str> {
+    let vars: Vec<(str, str)> = []
+    for (k, v) in host {
+        if is_allowed_host_var(k) {
+            vars.push((k.clone(), v.clone()))
+        }
+    }
+    let fixed: Vec<(str, str)> = [
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ("DISABLE_TELEMETRY", "1"),
+        ("DISABLE_ERROR_REPORTING", "1"),
+        ("DISABLE_FEEDBACK_COMMAND", "1"),
+        ("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1"),
+        ("DISABLE_AUTOUPDATER", "1"),
+        ("CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL", "1"),
+        ("CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING", "1"),
+        ("CLAUDE_CODE_DISABLE_ATTACHMENTS", "1"),
+        ("DISABLE_AUTO_COMPACT", "1"),
+        // The non-streaming fallback sends assistant messages without stream events.
+        ("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "1"),
+        ("ENABLE_CLAUDEAI_MCP_SERVERS", "false"),
+        ("CLAUDE_CODE_ENTRYPOINT", ENTRYPOINT),
+        ("CLAUDE_AGENT_SDK_VERSION", AGENT_SDK_VERSION),
+        ("ANTHROPIC_DEFAULT_FABLE_MODEL", "claude-fable-5-1"),
+        ("ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-opus-5-5"),
+        ("ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-sonnet-5-5"),
+        ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "claude-haiku-5-5"),
+    ]
+    for (k, v) in fixed {
+        set_var(mut vars, k, v)
+    }
+    set_var(mut vars, "CLAUDE_CODE_OAUTH_TOKEN", oauth_token)
+    set_var(mut vars, "CLAUDE_CONFIG_DIR", config_dir)
+    set_var(mut vars, "ENABLE_TOOL_SEARCH", if spec.deferred_tools { "true" } else { "false" })
+    match spec.cache_kind {
+        .Default => {},
+        .Subagent | .ForkCompaction => set_var(mut vars, "CLAUDE_CODE_PROMPT_CACHE_TTL", "5m"),
+        .Forced5m => set_var(mut vars, "FORCE_PROMPT_CACHING_5M", "1"),
+    }
+    if spec.model_pin is .Some(pin) {
+        set_var(mut vars, "ANTHROPIC_DEFAULT_${pin.tier}_MODEL", pin.id)
+        set_var(mut vars, "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1")
+    }
+    let out: Vec<str> = []
+    for (k, v) in vars {
+        out.push("$k=$v")
+    }
+    out
+}
+
+pub fn is_allowed_host_var(name: str) -> bool {
+    for allowed in HOST_ENV_ALLOWLIST {
+        if allowed == name { return true }
+    }
+    false
+}
+
+priv fn set_var(mut vars: Vec<(str, str)>, key: str, value: str) {
+    for kv in mut vars {
+        if kv.0 == key {
+            kv.1 = value.clone()
+            return
+        }
+    }
+    vars.push((key.clone(), value.clone()))
+}
+
+/// The `initialize` request for `spec`.
+pub fn initialize_for(spec: LaunchSpec) -> Initialize {
+    let servers: Vec<str> = if spec.tools.is_empty() { [] } else { [MCP_SERVER] }
+    if spec.preset {
+        let append: Option<str> = if spec.system_prompt.is_empty() { .None } else { .Some(spec.system_prompt.clone()) }
+        Initialize { sdk_mcp_servers: servers, append_system_prompt: append, agents: spec.agents.clone() }
+    } else {
+        Initialize { sdk_mcp_servers: servers, system_prompt: .Some([spec.system_prompt.clone()]), agents: spec.agents.clone() }
+    }
+}

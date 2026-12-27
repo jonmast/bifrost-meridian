@@ -1,0 +1,80 @@
+namespace blood_meridian.cc
+
+priv const HISTORY: str = r#"[
+  {"role":"user","content":"list files"},
+  {"role":"assistant","content":[{"type":"thinking","thinking":"hmm","signature":"sig"},{"type":"text","text":"Sure."},{"type":"tool_use","id":"toolu_1","name":"bash","input":{"cmd":"ls"}},{"type":"tool_use","id":"toolu_2","name":"read","input":{"path":"a"}}]},
+  {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"a\nb","cache_control":{"type":"ephemeral"}},{"type":"tool_result","tool_use_id":"toolu_2","content":[{"type":"text","text":"x"}],"is_error":true},{"type":"text","text":"also this"}]}
+]"#
+
+priv fn msgs_of(raw: str) -> Vec<ClientMsg> {
+    normalize(raw) ?? []
+}
+
+test "normalize keeps model-visible content and drops thinking and cache_control" {
+    let msgs = msgs_of(HISTORY)
+    assert msgs.len() == 3
+    assert msgs[0].canon == r#"{"content":[{"text":"list files","type":"text"}],"role":"user"}"#
+    assert msgs[1].text == "Sure." && msgs[1].tool_use_ids == ["toolu_1", "toolu_2"]
+    assert !msgs[1].canon.contains("thinking")
+    assert msgs[2].tool_results == [
+        ToolResult { tool_use_id: "toolu_1", content: r#""a\nb""# },
+        ToolResult { tool_use_id: "toolu_2", content: r#"[{"type":"text","text":"x"}]"#, is_error: true },
+    ]
+    assert msgs[2].blocks == [r#"{"type":"text","text":"also this"}"#]
+    assert !msgs[2].canon.contains("cache_control")
+    // Key order, cache_control and a string-vs-block text don't change the hash.
+    let reordered = msgs_of(r#"[{"content":[{"text":"list files","type":"text","cache_control":{"type":"ephemeral"}}],"role":"user"}]"#)
+    assert reordered[0].canon == msgs[0].canon
+}
+
+test "normalize refuses what isn't a message list" {
+    for bad in ["{}", "[1]", r#"[{"role":"user"}]"#, r#"[{"content":"x"}]"#, r#"[{"role":"user","content":7}]"#, r#"[{"role":"user","content":[3]}]"#, "[", ""] {
+        assert normalize(bad).is_none()
+    }
+    let deep = "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"x\":${"[".repeat(500)}"
+    assert normalize(deep).is_none()
+}
+
+test "the chain hashes prefixes" {
+    let msgs = msgs_of(HISTORY)
+    let c = chain(msgs)
+    assert c.len() == 4
+    let prefix = chain(msgs[0..2])
+    assert prefix[0] == c[0] && prefix[2] == c[2] && prefix[1] != prefix[2]
+    let edited = msgs_of(r#"[{"role":"user","content":"list all files"}]"#)
+    assert chain(edited)[1] != c[1]
+}
+
+test "a reply echoed back plus tool results continues the process" {
+    let msgs = msgs_of(HISTORY)
+    let c = chain(msgs)
+    let digest = reply_digest("Sure.", ["toolu_1", "toolu_2"])
+    let .Some(tail) = split_after(c[1], 1, digest, c, msgs) else {
+        assert false
+        return
+    }
+    assert tail.start == 2 && tail.tool_results.len() == 2 && tail.blocks.len() == 1
+    assert answers_exactly(tail, ["toolu_2", "toolu_1"])
+    assert !answers_exactly(tail, ["toolu_1"])
+    assert !answers_exactly(tail, ["toolu_1", "toolu_3"])
+    // A different reply, a different prefix, or nothing after the reply doesn't match.
+    assert split_after(c[1], 1, reply_digest("Other.", ["toolu_1", "toolu_2"]), c, msgs).is_none()
+    assert split_after(c[0], 1, digest, c, msgs).is_none()
+    let two = msgs[0..2].to_vec()
+    assert split_after(c[1], 1, digest, chain(two), two).is_none()
+}
+
+test "user content puts tool results first" {
+    let msgs = msgs_of(HISTORY)
+    let content = user_content(msgs[2].tool_results, msgs[2].blocks)
+    assert content == r#"[{"type":"tool_result","tool_use_id":"toolu_1","content":"a\nb"},{"type":"tool_result","tool_use_id":"toolu_2","content":[{"type":"text","text":"x"}],"is_error":true},{"type":"text","text":"also this"}]"#
+}
+
+test "replay renders history in Meridian's frame" {
+    let raw = r#"[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"text","text":"Hello"},{"type":"tool_use","id":"t1","name":"bash","input":{"cmd":"ls"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"a"},{"type":"image","source":{}}]}]"#
+    let text = render_replay(msgs_of(raw), raw)
+    assert text.starts_with("<conversation_history>\nhi\n\n[Assistant: Hello\nPreviously called tool: {\"id\":\"t1\",\"name\":\"bash\",\"input\":{\"cmd\":\"ls\"}}]\n</conversation_history>")
+    assert text.ends_with("Respond only as the assistant to the user's message below.\n\nRecorded tool result: {\"tool_use_id\":\"t1\",\"is_error\":false}:\na\n[Image attached]")
+    let only_user = r#"[{"role":"user","content":"first"}]"#
+    assert render_replay(msgs_of(only_user), only_user) == "first"
+}

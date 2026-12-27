@@ -102,3 +102,25 @@ test "IPv4 addresses parse to the big-endian u32 the server binds" {
     assert parse_ipv4("10.1.2.3") == Option<u32>.Some(167838211)
     assert parse_ipv4("1..2.3").is_none() && parse_ipv4("1.2.3.4.5").is_none() && parse_ipv4("0001.2.3.4").is_none()
 }
+
+test "process pool, paths and retention settings" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/claude")
+        let d = from_env()?
+        assert d.home == "/home/claude" && d.config_root == "/home/claude/.config/meridian" && d.workdir == ""
+        assert d.warm_processes == 8 && d.process_idle_ms == 600_000 && d.upstream_idle_ms == 90_000
+        assert d.retention_days == 30 && d.retention_interval_hours == 24
+        std.sys.Env.Test.set("MERIDIAN_CONFIG_DIR", "/cfg")
+        std.sys.Env.Test.set("MERIDIAN_WORKDIR", "/app")
+        std.sys.Env.Test.set("BLOOD_MERIDIAN_WARM_PROCESSES", "3")
+        std.sys.Env.Test.set("BLOOD_MERIDIAN_PROCESS_IDLE_SECONDS", "60")
+        std.sys.Env.Test.set("MERIDIAN_UPSTREAM_IDLE_MS", "1000")
+        std.sys.Env.Test.set("MERIDIAN_RETENTION_DAYS", "7")
+        std.sys.Env.Test.set("MERIDIAN_RETENTION_INTERVAL_HOURS", "nope")
+        let s = from_env()?
+        assert s.config_root == "/cfg" && s.workdir == "/app"
+        assert s.warm_processes == 3 && s.process_idle_ms == 60_000 && s.upstream_idle_ms == 1000
+        assert s.retention_days == 7 && s.retention_interval_hours == 24
+        assert s.warnings.len() == 1 && s.warnings[0].contains("MERIDIAN_RETENTION_INTERVAL_HOURS")
+    }
+}

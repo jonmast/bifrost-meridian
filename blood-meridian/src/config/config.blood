@@ -9,6 +9,11 @@ pub const DEFAULT_SHUTDOWN_GRACE_MS: u64 = 30_000
 pub const DEFAULT_IDLE_TIMEOUT_SECONDS: u64 = 120
 pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 120_000
 pub const DEFAULT_CLAUDE_PATH: str = "/usr/local/bin/claude"
+pub const DEFAULT_WARM_PROCESSES: u64 = 8
+pub const DEFAULT_PROCESS_IDLE_SECONDS: u64 = 600
+pub const DEFAULT_UPSTREAM_IDLE_MS: u64 = 90_000
+pub const DEFAULT_RETENTION_DAYS: u64 = 30
+pub const DEFAULT_RETENTION_INTERVAL_HOURS: u64 = 24
 
 /// A Claude subscription login: Meridian's `oauth-token` profile. The token is a secret, so a
 /// profile has no `Show` and is never logged.
@@ -36,6 +41,21 @@ pub struct Settings {
     pub disable_1m: bool = false,
     pub shutdown_grace_ms: u64 = DEFAULT_SHUTDOWN_GRACE_MS,
     pub idle_timeout_ms: u64 = DEFAULT_IDLE_TIMEOUT_MS,
+    /// `$HOME`; empty when unset (retention then has nothing to sweep under it).
+    pub home: str = "",
+    /// Meridian's config root (`MERIDIAN_CONFIG_DIR`, else `$HOME/.config/meridian`); profiles'
+    /// `CLAUDE_CONFIG_DIR`s are under `<root>/profiles/<id>`.
+    pub config_root: str = "",
+    /// The CLI's working directory (`MERIDIAN_WORKDIR`); empty inherits ours.
+    pub workdir: str = "",
+    /// The most Claude Code processes alive at once.
+    pub warm_processes: u64 = DEFAULT_WARM_PROCESSES,
+    /// An idle or parked process is stopped after this long unused.
+    pub process_idle_ms: u64 = 600_000,
+    /// A running turn fails after this long without output (`MERIDIAN_UPSTREAM_IDLE_MS`).
+    pub upstream_idle_ms: u64 = DEFAULT_UPSTREAM_IDLE_MS,
+    pub retention_days: u64 = DEFAULT_RETENTION_DAYS,
+    pub retention_interval_hours: u64 = DEFAULT_RETENTION_INTERVAL_HOURS,
     /// Values that were ignored for their defaults, to report at startup.
     pub warnings: Vec<str> = [],
 }
@@ -68,7 +88,26 @@ pub fn from_env() -> Settings needs { std.sys.Env } fails { Invalid } {
         s.claude_path_from_env = true
     }
     s.disable_1m = (std.sys.Env.var("CLAUDE_CODE_DISABLE_1M_CONTEXT") ?? "") == "1"
+    s.home = std.sys.Env.var_non_empty("HOME") ?? ""
+    s.config_root = meridian_env("CONFIG_DIR") ?? (if s.home.is_empty() { "" } else { std.path.join(s.home, ".config/meridian") })
+    s.workdir = meridian_env("WORKDIR") ?? ""
+    s.warm_processes = blood_positive(mut s.warnings, "BLOOD_MERIDIAN_WARM_PROCESSES", DEFAULT_WARM_PROCESSES)
+    s.process_idle_ms = blood_positive(mut s.warnings, "BLOOD_MERIDIAN_PROCESS_IDLE_SECONDS", DEFAULT_PROCESS_IDLE_SECONDS) * 1000
+    s.upstream_idle_ms = positive(mut s.warnings, "UPSTREAM_IDLE_MS", DEFAULT_UPSTREAM_IDLE_MS)
+    s.retention_days = positive(mut s.warnings, "RETENTION_DAYS", DEFAULT_RETENTION_DAYS)
+    s.retention_interval_hours = positive(mut s.warnings, "RETENTION_INTERVAL_HOURS", DEFAULT_RETENTION_INTERVAL_HOURS)
     s
+}
+
+/// A positive whole number from the variable `name`, or `fallback` with a warning.
+pub fn blood_positive(mut warnings: Vec<str>, name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var_non_empty(name) else { return fallback }
+    let n = std.num.parse_u64(raw) ?? 0
+    if n == 0 || n > 1_000_000_000 {
+        warnings.push("$name must be a positive whole number, got \"$raw\"; using $fallback")
+        return fallback
+    }
+    n
 }
 
 /// `MERIDIAN_<suffix>`, else `CLAUDE_PROXY_<suffix>`, ignoring empty values.

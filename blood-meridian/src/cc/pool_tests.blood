@@ -1,0 +1,722 @@
+namespace blood_meridian.cc
+
+priv fn test_config(root: str, slots: u64) -> PoolConfig needs { std.sys.Fs, std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    PoolConfig {
+        claude_path: std.sys.Fs.resolve("testdata/fake-claude") ?? "testdata/fake-claude",
+        config_root: root.clone(),
+        run_dir: std.path.join(root, "run"),
+        profiles: [blood_meridian.config.Profile { id: "claude", oauth_token: "tok-test" }],
+        slots,
+        stall_timeout_ns: 10_000_000_000,
+        init_timeout_ns: 10_000_000_000,
+        stop_grace_ns: 1_000_000_000,
+        host_env: [("PATH", path)],
+    }
+}
+
+priv fn spec() -> LaunchSpec {
+    LaunchSpec { profile_id: "claude", system_prompt: "test prompt", tools: [ToolDef { name: "echo", description: "Echo" }] }
+}
+
+priv fn user(text: str) -> str {
+    "{\"role\":\"user\",\"content\":${std.json.encode(text.clone())}}"
+}
+
+priv fn assistant(text: str) -> str {
+    "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text.clone())}}]}"
+}
+
+priv fn tool_calls(ids: [str]) -> str {
+    let blocks: Vec<str> = []
+    for id in ids {
+        blocks.push("{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"echo\",\"input\":{}}")
+    }
+    "{\"role\":\"assistant\",\"content\":[${std.text.join(blocks, ",")}]}"
+}
+
+priv fn tool_results(ids: [str]) -> str {
+    let blocks: Vec<str> = []
+    let k: u64 = 0
+    for id in ids {
+        k += 1
+        blocks.push("{\"type\":\"tool_result\",\"tool_use_id\":\"$id\",\"content\":\"r$k\"}")
+    }
+    "{\"role\":\"user\",\"content\":[${std.text.join(blocks, ",")}]}"
+}
+
+priv fn conv(msgs: [str]) -> str {
+    "[${std.text.join(msgs.to_vec(), ",")}]"
+}
+
+priv fn start_with(s: LaunchSpec, messages: str) -> (u64, u64, Route) needs { Pool } {
+    match Pool.acquire(TurnRequest { spec: s.clone(), messages: messages.clone() }) {
+        .Started { turn, slot, route } => (turn, slot, route),
+        _ => (0, 0, .Fresh),
+    }
+}
+
+priv fn start(messages: str) -> (u64, u64, Route) needs { Pool } {
+    start_with(spec(), messages)
+}
+
+/// Polls `turn` until its final event, for at most `ms`.
+priv fn wait_turn(turn: u64, ms: u64) -> Vec<Event> needs { Pool, std.sys.Clock } {
+    let out: Vec<Event> = []
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < deadline {
+        if Pool.poll(turn, mut out) { return out }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    out
+}
+
+priv fn final_of(events: [Event]) -> str {
+    for e in events {
+        match e {
+            .Done { result, .. } => return "done:${result.result ?? ""}",
+            .Parked { tool_use_ids } => return "parked:${std.text.join(tool_use_ids, ",")}",
+            .Failed { kind, reason } => return "failed:${"$kind".replace("FailKind.", "")}:$reason",
+            _ => {},
+        }
+    }
+    "none"
+}
+
+priv fn parked_ids(events: [Event]) -> Vec<str> {
+    for e in events {
+        if e is .Parked { tool_use_ids } { return tool_use_ids.clone() }
+    }
+    []
+}
+
+priv fn pid_of(slot: u64) -> u64 needs { Pool } {
+    if Pool.slot_info(slot) is .Some(info) { info.pid } else { 0 }
+}
+
+priv fn session_of(slot: u64) -> str needs { Pool } {
+    if Pool.slot_info(slot) is .Some(info) { info.session_id } else { "" }
+}
+
+/// Whether `pid` is still a process named `comm` (a zombie counts), read from /proc so a reused
+/// pid is never mistaken for it.
+priv fn runs(pid: u64, comm: str) -> bool needs { std.sys.Fs } {
+    if pid == 0 { return false }
+    let stat = std.sys.Fs.read_text("/proc/$pid/stat") ?? ""
+    stat.contains("($comm)")
+}
+
+/// Waits up to `ms` for `pid` (named `comm`) to be gone.
+priv fn gone_within(pid: u64, comm: str, ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < deadline {
+        if !runs(pid, comm) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    !runs(pid, comm)
+}
+
+/// Waits up to `ms` for the pool to hold `warm` processes.
+priv fn warm_within(warm: u64, ms: u64) -> bool needs { Pool, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < deadline {
+        if Pool.counts().warm == warm { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    Pool.counts().warm == warm
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+/// The file at `path` once it mentions `want` (or what it holds after `ms`).
+priv fn read_when(path: str, want: str, ms: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < deadline {
+        let text = read_file(path)
+        if text.contains(want) { return text }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    read_file(path)
+}
+
+/// The last transcript uuid the fake `pid` wrote for API message `msg_id`.
+priv fn last_uuid(dir: str, pid: u64, msg_id: str) -> str needs { std.sys.Fs } {
+    let found = ""
+    for line in read_file("$dir/profiles/claude/fake-$pid.uuids").lines() {
+        if line.starts_with("$msg_id ") { found = line[msg_id.len() + 1..].clone() }
+    }
+    found
+}
+
+test "a fresh turn: initialize, the MCP handshake, streamed events and a result" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cc")?
+        defer dir.close_quiet()
+        let cfg = test_config(dir.path(), 2)
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg) } {
+            let ok = with_slots() {
+                let (turn, slot, route) = start(conv([user("say:hello")]))
+                let events = wait_turn(turn, 10_000)
+                let pid = pid_of(slot)
+                assert route == Route.Fresh
+                assert final_of(events) == "done:hello from $pid"
+                assert runs(pid, "fake-claude")
+                let streams = events.filter { e => e is .Stream { .. } }.len()
+                assert streams == 6
+                let assistants = events.filter { e => e is .Assistant { .. } }.len()
+                assert assistants == 1
+                let cfgdir = "${dir.path()}/profiles/claude"
+                let argv = read_file("$cfgdir/fake-$pid.argv")
+                assert argv.contains("--session-id\n") && argv.contains("--system-prompt-snapshot\noff\n") && !argv.contains("--max-turns")
+                let env = read_file("$cfgdir/fake-$pid.env")
+                assert env.contains("CLAUDE_CODE_OAUTH_TOKEN=tok-test\n") && env.contains("CLAUDE_CONFIG_DIR=$cfgdir\n") && env.contains("DISABLE_AUTO_COMPACT=1\n")
+                assert env.contains("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1\n") && !env.contains("MERIDIAN_")
+                let mcp = read_when("$cfgdir/fake-$pid.mcp", "\"tools\":[", 3_000)
+                assert mcp.contains(r#""serverInfo":{"name":"oc""#) && mcp.contains(r#""tools":[{"name":"echo","description":"Echo","inputSchema":{"type":"object"}}]"#)
+                let c = Pool.counts()
+                assert c.warm == 1 && c.idle == 1 && c.slots == 2 && c.busy == 0 && c.parked == 0
+                // The FIFOs are gone once both ends are open.
+                assert (std.sys.Fs.list("${dir.path()}/run") ?? []).is_empty()
+                true
+            }
+            assert ok
+        }
+    }
+}
+
+test "multi-turn: one process serves every turn of a conversation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cc")?
+        defer dir.close_quiet()
+        let cfg = test_config(dir.path(), 2)
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg) } {
+            let ok = with_slots() {
+                let (t1, s1, _) = start(conv([user("say:a")]))
+                let first = final_of(wait_turn(t1, 10_000))
+                let pid = pid_of(s1)
+                assert first == "done:a from $pid"
+                let (t2, s2, r2) = start(conv([user("say:a"), assistant("a from $pid"), user("say:b")]))
+                assert r2 == Route.Continued && s2 == s1
+                assert final_of(wait_turn(t2, 10_000)) == "done:b from $pid"
+                let (t3, _, r3) = start(conv([user("say:a"), assistant("a from $pid"), user("say:b"), assistant("b from $pid"), user("say:c")]))
+                assert r3 == Route.Continued
+                assert final_of(wait_turn(t3, 10_000)) == "done:c from $pid"
+                assert pid_of(s1) == pid
+                let info = Pool.slot_info(s1)
+                assert info is .Some(i) && i.turns_served == 3
+                // Cancelling a finished turn sends nothing: the process stays and serves on.
+                Pool.cancel(t3)
+                let (t4, _, r4) = start(conv([user("say:a"), assistant("a from $pid"), user("say:b"), assistant("b from $pid"), user("say:c"), assistant("c from $pid"), user("say:d")]))
+                assert r4 == Route.Continued
+                assert final_of(wait_turn(t4, 10_000)) == "done:d from $pid"
+                true
+            }
+            assert ok
+        }
+    }
+}
+
+test "one parked tool call, then its result on the same process" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cc")?
+        defer dir.close_quiet()
+        let cfg = test_config(dir.path(), 2)
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg) } {
+            let ok = with_slots() {
+                let (t1, s1, _) = start(conv([user("tools:1")]))
+                let ids = parked_ids(wait_turn(t1, 10_000))
+                let pid = pid_of(s1)
+                assert ids == ["toolu_${pid}_1_1"]
+                assert Pool.counts().parked == 1
+                let (t2, s2, r2) = start(conv([user("tools:1"), tool_calls(ids), tool_results(ids)]))
+                assert r2 == Route.Continued && s2 == s1
+                assert final_of(wait_turn(t2, 10_000)) == "done:got r1;"
+                assert pid_of(s1) == pid
+                true
+            }
+            assert ok
+        }
+    }
+}
+
+test "parallel, late and serial tool calls all park and resume" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cc")?
+        defer dir.close_quiet()
+        let cfg = test_config(dir.path(), 2)
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg) } {
+            let ok = with_slots() {
+                let (t1, _, _) = start(conv([user("tools:3")]))
+                let ids = parked_ids(wait_turn(t1, 10_000))
+                assert ids.len() == 3
+                let (t2, _, r2) = start(conv([user("tools:3"), tool_calls(ids), tool_results(ids)]))
+                assert r2 == Route.Continued
+                assert final_of(wait_turn(t2, 10_000)) == "done:got r1;r2;r3;"
+                // The calls come a second after the reply: the results wait for them.
+                let (t3, _, _) = start(conv([user("late:2")]))
+                let late = parked_ids(wait_turn(t3, 10_000))
+                assert late.len() == 2
+                let (t4, _, r4) = start(conv([user("late:2"), tool_calls(late), tool_results(late)]))
+                assert r4 == Route.Continued
+                assert final_of(wait_turn(t4, 10_000)) == "done:got r1;r2;"
+                // Each call comes only after the previous one is answered.
+                let (t5, _, _) = start(conv([user("serial:3")]))
+                let serial = parked_ids(wait_turn(t5, 10_000))
+                assert serial.len() == 3
+                let (t6, _, r6) = start(conv([user("serial:3"), tool_calls(serial), tool_results(serial)]))
+                assert r6 == Route.Continued
+                assert final_of(wait_turn(t6, 10_000)) == "done:got r1;r2;r3;"
+                // Answering only some parked calls doesn't continue the process: it forks.
+                let (t7, _, _) = start(conv([user("tools:2")]))
+                let two = parked_ids(wait_turn(t7, 10_000))
+                let partial = Pool.acquire(TurnRequest { spec: spec(), messages: conv([user("tools:2"), tool_calls(two), tool_results(two[0..1])]) })
+                assert partial is .Started { route: .Forked, .. }
+                if partial is .Started { turn, .. } { Pool.cancel(turn) }
+                true
+            }
+            assert ok
+        }
+    }
+}
+
+test "an unstreamed reply parks on all its tool calls, not the first block's" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cc")?
+        defer dir.close_quiet()
+        let cfg = test_config(dir.path(), 1)
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg) } {
+            let ok = with_slots() {
+                let (t1, s1, _) = start(conv([user("unstreamed:3")]))
+                let ids = parked_ids(wait_turn(t1, 10_000))
+                let pid = pid_of(s1)
+                assert ids == ["toolu_${pid}_1_1", "toolu_${pid}_1_2", "toolu_${pid}_1_3"]
+                let (t2, _, r2) = start(conv([user("unstreamed:3"), tool_calls(ids), tool_results(ids)]))
+                assert r2 == Route.Continued
+                assert final_of(wait_turn(t2, 10_000)) == "done:got r1;r2;r3;"
+                true
+            }
+            assert ok
+        }
+    }
+}
+
+test "a divergent history forks from the last matching point" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cc")?
+        defer dir.close_quiet()
+        let cfg = test_config(dir.path(), 2)
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg) } {
+            let ok = with_slots() {
+                let (t1, s1, _) = start(conv([user("say:a")]))
+                let _ = wait_turn(t1, 10_000)
+                let pid = pid_of(s1)
+                let session = session_of(s1)
+                let (t2, _, _) = start(conv([user("say:a"), assistant("a from $pid"), user("say:b")]))
+                let _ = wait_turn(t2, 10_000)
+                // The client edits its second message: fork after the first reply.
+                let (t3, s3, r3) = start(conv([user("say:a"), assistant("a from $pid"), user("say:c")]))
+                assert r3 == Route.Forked
+                let events = wait_turn(t3, 10_000)
+                let pid3 = pid_of(s3)
+                assert pid3 != pid && pid3 != 0
+                assert final_of(events) == "done:c from $pid3"
+                assert gone_within(pid, "fake-claude", 3_000)
+                let argv = read_file("${dir.path()}/profiles/claude/fake-$pid3.argv")
+                let at = last_uuid(dir.path(), pid, "msg_${pid}_1")
+                assert argv.contains("--resume\n$session\n--fork-session\n--resume-session-at\n$at\n--session-id\n${session_of(s3)}\n")
+                // A changed system prompt is a new launch key: the conversation forks onto it.
+                let other = LaunchSpec { system_prompt: "changed", ..spec() }
+                let (t4, s4, r4) = start_with(other, conv([user("say:a"), assistant("a from $pid"), user("say:c"), assistant("c from $pid3"), user("say:d")]))
+                assert r4 == Route.Forked
+                assert final_of(wait_turn(t4, 10_000)) == "done:d from ${pid_of(s4)}"
+                // Nothing matches an edited first message: a new process gets the history as text.
+                let (t5, _, r5) = start(conv([user("say:x"), assistant("never said"), user("say:y")]))
+                assert r5 == Route.Replayed
+                assert final_of(wait_turn(t5, 10_000)).starts_with("done:unknown")
+                true
+            }
+            assert ok
+        }
+    }
+}
+
+test "a fork from a parked point resumes at the tool call's last transcript entry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cc")?
+        defer dir.close_quiet()
+        let cfg = test_config(dir.path(), 2)
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg) } {
+            let ok = with_slots() {
+                let (t1, s1, _) = start(conv([user("tools:2")]))
+                let ids = parked_ids(wait_turn(t1, 10_000))
+                let pid = pid_of(s1)
+                let session = session_of(s1)
+                // The second block's entry is written after message_stop, i.e. after the park.
+                let at = read_when("${dir.path()}/profiles/claude/fake-$pid.uuids", "\n", 3_000)
+                assert at.lines().len() >= 1
+                let want = last_uuid(dir.path(), pid, "msg_${pid}_1")
+                let other = LaunchSpec { system_prompt: "changed", ..spec() }
+                let (t2, s2, r2) = start_with(other, conv([user("tools:2"), tool_calls(ids), tool_results(ids)]))
+                assert r2 == Route.Forked
+                let _ = wait_turn(t2, 10_000)
+                let pid2 = pid_of(s2)
+                let argv = read_file("${dir.path()}/profiles/claude/fake-$pid2.argv")
+                assert want != "" && argv.contains("--resume\n$session\n--fork-session\n--resume-session-at\n$want\n--session-id\n${session_of(s2)}\n--settings\n")
+                assert read_file("${dir.path()}/profiles/claude/fake-$pid.uuids").lines().len() == 2
+                true
+            }
+            assert ok
+        }
+    }
+}
+
+test "a fork that dies before answering drops its saved point; the next try replays" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cc")?
+        defer dir.close_quiet()
+        let cfg = test_config(dir.path(), 2)
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg) } {
+            let ok = with_slots() {
+                let (t1, s1, _) = start(conv([user("say:a")]))
+                let _ = wait_turn(t1, 10_000)
+                let pid = pid_of(s1)
+                let session = session_of(s1)
+                std.sys.Fs.write("${dir.path()}/profiles/claude/fake-broken-$session", []) ?? ()
+                let edited = conv([user("say:a"), assistant("a from $pid"), user("say:b")])
+                let other = LaunchSpec { system_prompt: "changed", ..spec() }
+                let (t2, _, r2) = start_with(other, edited)
+                assert r2 == Route.Forked
+                assert final_of(wait_turn(t2, 10_000)).starts_with("failed:InitFailed:")
+                let (t3, _, r3) = start_with(other, edited)
+                assert r3 == Route.Replayed
+                assert final_of(wait_turn(t3, 10_000)).starts_with("done:")
+                true
+            }
+            assert ok
+        }
+    }
+}
+
+test "the warm cap evicts idle before parked processes, and unused ones time out" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cc")?
+        defer dir.close_quiet()
+        let cfg = test_config(dir.path(), 2)
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg) } {
+            let ok = with_slots() {
+                let (t1, s1, _) = start(conv([user("tools:1")]))
+                let _ = wait_turn(t1, 10_000)
+                let parked = pid_of(s1)
+                let (t2, s2, _) = start(conv([user("say:two")]))
+                let _ = wait_turn(t2, 10_000)
+                let idle = pid_of(s2)
+                assert Pool.counts().warm == 2
+                // The parked process is older, but the idle one goes.
+                let (t3, s3, _) = start(conv([user("say:three")]))
+                assert s3 == s2
+                assert final_of(wait_turn(t3, 10_000)) == "done:three from ${pid_of(s3)}"
+                assert gone_within(idle, "fake-claude", 3_000) && runs(parked, "fake-claude")
+                assert Pool.counts().warm == 2
+                true
+            }
+            assert ok
+        }
+    }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cc")?
+        defer dir.close_quiet()
+        let cfg = PoolConfig { idle_timeout_ns: 300_000_000, ..test_config(dir.path(), 2) }
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg) } {
+            let ok = with_slots() {
+                let (t1, s1, _) = start(conv([user("say:one")]))
+                let _ = wait_turn(t1, 10_000)
+                let p1 = pid_of(s1)
+                let (t2, s2, _) = start(conv([user("tools:1")]))
+                let _ = wait_turn(t2, 10_000)
+                let p2 = pid_of(s2)
+                assert gone_within(p1, "fake-claude", 3_000) && gone_within(p2, "fake-claude", 3_000)
+                assert warm_within(0, 3_000)
+                true
+            }
+            assert ok
+        }
+    }
+}
+
+test "a crashed process fails its turn and the conversation resumes from disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cc")?
+        defer dir.close_quiet()
+        let cfg = test_config(dir.path(), 2)
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg) } {
+            let ok = with_slots() {
+                let (t1, s1, _) = start(conv([user("say:a")]))
+                let _ = wait_turn(t1, 10_000)
+                let pid = pid_of(s1)
+                let (t2, _, _) = start(conv([user("say:a"), assistant("a from $pid"), user("die")]))
+                assert final_of(wait_turn(t2, 10_000)).starts_with("failed:Crashed:claude exited")
+                assert gone_within(pid, "fake-claude", 3_000)
+                assert warm_within(0, 3_000)
+                let (t3, s3, r3) = start(conv([user("say:a"), assistant("a from $pid"), user("say:b")]))
+                assert r3 == Route.Forked
+                assert final_of(wait_turn(t3, 10_000)) == "done:b from ${pid_of(s3)}"
+                true
+            }
+            assert ok
+        }
+    }
+}
+
+test "a turn sent to a process that exits on its own still ends" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cc")?
+        defer dir.close_quiet()
+        let cfg = test_config(dir.path(), 1)
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg) } {
+            let ok = with_slots() {
+                let (t1, s1, _) = start(conv([user("exitsoon")]))
+                assert final_of(wait_turn(t1, 10_000)) == "done:ok"
+                let pid = pid_of(s1)
+                // It exits 0.3 s after its reply without reading this.
+                let (t2, _, r2) = start(conv([user("exitsoon"), assistant("ok"), user("say:late")]))
+                assert r2 == Route.Continued
+                let fin = final_of(wait_turn(t2, 10_000))
+                assert fin.starts_with("failed:Crashed:") || fin == "done:late from $pid"
+                assert warm_within(0, 3_000)
+                true
+            }
+            assert ok
+        }
+    }
+}
+
+test "conversations run in parallel; a repeated request waits for its turn" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cc")?
+        defer dir.close_quiet()
+        let cfg = test_config(dir.path(), 3)
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg) } {
+            let ok = with_slots() {
+                let (ta, sa, _) = start(conv([user("slow:a")]))
+                let (tb, sb, _) = start(conv([user("slow:b")]))
+                assert ta != 0 && tb != 0 && sa != sb
+                assert Pool.acquire(TurnRequest { spec: spec(), messages: conv([user("slow:a")]) }) == Acquired.SessionBusy
+                // Both started their second-long reply before either finished.
+                let both = false
+                let deadline = std.sys.Clock.now() + 5_000_000_000
+                let early: Vec<Event> = []
+                while !both && std.sys.Clock.now() < deadline {
+                    let pa = pid_of(sa)
+                    let pb = pid_of(sb)
+                    let root = "${dir.path()}/profiles/claude"
+                    let a_started = std.sys.Fs.exists("$root/slow-$pa.start") ?? false
+                    let b_started = std.sys.Fs.exists("$root/slow-$pb.start") ?? false
+                    both = pa != 0 && pb != 0 && a_started && b_started
+                    if !both { std.sys.Clock.sleep(std.time.millis(10)) }
+                }
+                assert both
+                let a_done_first = Pool.poll(ta, mut early) && final_of(early).starts_with("done:")
+                assert !a_done_first
+                assert final_of(wait_turn(ta, 10_000)).starts_with("done:a from") || final_of(early).starts_with("done:a from")
+                assert final_of(wait_turn(tb, 10_000)).starts_with("done:b from")
+                true
+            }
+            assert ok
+        }
+    }
+}
+
+test "malformed output, bad results, stalls and interrupts never take the server down" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cc")?
+        defer dir.close_quiet()
+        let cfg = PoolConfig { stall_timeout_ns: 2_000_000_000, ..test_config(dir.path(), 2) }
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg) } {
+            let ok = with_slots() {
+                let (t1, s1, _) = start(conv([user("garbage")]))
+                assert final_of(wait_turn(t1, 10_000)) == "done:ok"
+                let pid = pid_of(s1)
+                let (t2, _, _) = start(conv([user("garbage"), assistant("ok"), user("say:still")]))
+                assert final_of(wait_turn(t2, 10_000)) == "done:still from $pid"
+                let (t3, _, _) = start(conv([user("badresult")]))
+                let bad = wait_turn(t3, 10_000)
+                assert final_of(bad) == "done:"
+                assert bad.filter { e => e is .Done { raw, .. } && raw.contains("\"usage\":7") }.len() == 1
+                let (t4, _, _) = start(conv([user("hang")]))
+                assert final_of(wait_turn(t4, 10_000)).starts_with("failed:Stalled:claude produced no output")
+                let (t5, s5, _) = start(conv([user("tools:1")]))
+                let _ = wait_turn(t5, 10_000)
+                let ids = parked_ids(wait_turn(t5, 10))
+                let p5 = pid_of(s5)
+                let _ = ids
+                let (t6, s6, _) = start(conv([user("slow:x")]))
+                let started = read_when("${dir.path()}/profiles/claude/slow-${pid_of(s6)}.start", "", 3_000)
+                let _ = started
+                let p6 = pid_of(s6)
+                Pool.cancel(t6)
+                assert gone_within(p6, "fake-claude", 5_000)
+                assert runs(p5, "fake-claude")
+                true
+            }
+            assert ok
+        }
+    }
+}
+
+test "an interrupt before initialize is answered stops the process without a turn" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cc")?
+        defer dir.close_quiet()
+        let cfg = test_config(dir.path(), 1)
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg) } {
+            let ok = with_slots() {
+                // `hang` as the model makes the fake never answer initialize.
+                let s = LaunchSpec { model: "hang-init", ..spec() }
+                let (t1, s1, _) = start_with(s, conv([user("say:never")]))
+                let deadline = std.sys.Clock.now() + 3_000_000_000
+                while pid_of(s1) == 0 && std.sys.Clock.now() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+                let pid = pid_of(s1)
+                Pool.cancel(t1)
+                assert gone_within(pid, "fake-claude", 3_000)
+                assert warm_within(0, 3_000)
+                assert !(std.sys.Fs.exists("${dir.path()}/profiles/claude/fake-$pid.users") ?? true)
+                true
+            }
+            assert ok
+        }
+    }
+}
+
+test "shutdown leaves no child or grandchild behind" {
+    let pids: Vec<u64> = []
+    let grandchild: u64 = 0
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cc")?
+        defer dir.close_quiet()
+        let cfg = test_config(dir.path(), 4)
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg) } {
+            let seen = with_slots() {
+                let seen: Vec<u64> = []
+                let (t1, s1, _) = start(conv([user("say:idle")]))
+                let _ = wait_turn(t1, 10_000)
+                seen.push(pid_of(s1))
+                let (t2, s2, _) = start(conv([user("tools:2")]))
+                let _ = wait_turn(t2, 10_000)
+                seen.push(pid_of(s2))
+                let (t3, s3, _) = start(conv([user("spawnchild")]))
+                let _ = wait_turn(t3, 10_000)
+                seen.push(pid_of(s3))
+                let (t4, s4, _) = start(conv([user("hang")]))
+                let deadline = std.sys.Clock.now() + 3_000_000_000
+                while pid_of(s4) == 0 && std.sys.Clock.now() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+                seen.push(pid_of(s4))
+                let _ = t4
+                seen
+            }
+            pids = seen
+            let gpath = "${dir.path()}/profiles/claude/fake-${pids[2]}.grandchild"
+            grandchild = std.num.parse_u64((std.sys.Fs.read_text(gpath) ?? "").trim()) ?? 0
+        }
+        assert pids.len() == 4
+        for pid in pids {
+            assert pid != 0 && !runs(pid, "fake-claude")
+        }
+        assert grandchild != 0 && !runs(grandchild, "sleep")
+    }
+}
+
+priv fn acquire_pure(mut s: PoolState, messages: str, profile: str) -> Acquired {
+    let msgs = normalize(messages) ?? []
+    let req = TurnRequest { spec: LaunchSpec { profile_id: profile.clone() }, messages: messages.clone() }
+    acquire_in(mut s, req, msgs, chain(msgs), "sid", 1, 1)
+}
+
+priv fn pure_state(slots: u64) -> PoolState {
+    PoolState.new(PoolConfig { claude_path: "", config_root: "/cfg", slots, profiles: [blood_meridian.config.Profile { id: "claude", oauth_token: "t" }] })
+}
+
+test "acquire refuses bad requests and never takes a slot running a turn" {
+    let s = pure_state(1)
+    assert acquire_pure(mut s, conv([user("x")]), "nobody") is .Invalid { .. }
+    assert acquire_pure(mut s, "[]", "claude") is .Invalid { .. }
+    assert acquire_pure(mut s, conv([user("x"), assistant("y")]), "claude") is .Invalid { .. }
+    let first = acquire_pure(mut s, conv([user("x")]), "claude")
+    assert first == Acquired.Started { turn: 1, slot: 0, route: .Fresh }
+    assert s.slots[0].inbox.len() == 1 && s.slots[0].status == SlotStatus.Starting
+    // The same request again waits; another conversation finds no free slot.
+    assert acquire_pure(mut s, conv([user("x")]), "claude") == Acquired.SessionBusy
+    assert acquire_pure(mut s, conv([user("x"), assistant("other"), user("z")]), "claude") == Acquired.Full
+    assert acquire_pure(mut s, conv([user("other")]), "claude") == Acquired.Full
+    shutdown_in(mut s)
+    assert acquire_pure(mut s, conv([user("other")]), "claude") == Acquired.Closed
+}
+
+test "a stopping process takes no turn, and its queued turns fail when it goes" {
+    let s = pure_state(1)
+    let _ = acquire_pure(mut s, conv([user("x")]), "claude")
+    let gen = s.slots[0].gen
+    let _ = take_commands_in(mut s, 0, 2)
+    assert report_in(mut s, 0, gen, .Idle { digest: reply_digest("hi", []), msg_id: "m1", uuid: "u1" }, 3, 3)
+    assert s.generation == 1
+    // A continuation is queued, then the process reports it is ending.
+    let next = acquire_pure(mut s, conv([user("x"), assistant("hi"), user("y")]), "claude")
+    assert next is .Started { route: .Continued, .. }
+    let .Started { turn, .. } = next else { return }
+    let _ = report_in(mut s, 0, gen, .Ending { kind: .Crashed, reason: "claude exited" }, 4, 4)
+    assert s.slots[0].status == SlotStatus.Stopping && s.slots[0].inbox.is_empty()
+    let out: Vec<Event> = []
+    assert poll_in(mut s, turn, mut out, 4)
+    assert final_of(out) == "failed:Crashed:claude exited"
+    // Nothing continues on it; the same request forks onto its slot, behind its stop.
+    let again = acquire_pure(mut s, conv([user("x"), assistant("hi"), user("y")]), "claude")
+    assert again is .Started { route: .Forked, .. }
+    assert !report_in(mut s, 0, gen, .Exited { kind: .Crashed, reason: "claude exited" }, 5, 5)
+    assert s.slots[0].status == SlotStatus.Starting && s.slots[0].gen != gen
+    // With nothing queued, the end of a process frees its slot.
+    let t = pure_state(1)
+    let _ = acquire_pure(mut t, conv([user("x")]), "claude")
+    let g = t.slots[0].gen
+    let _ = take_commands_in(mut t, 0, 2)
+    assert report_in(mut t, 0, g, .Exited { kind: .Crashed, reason: "gone" }, 5, 5)
+    assert t.slots[0].status == SlotStatus.Empty && t.generation == 1
+}
+
+test "a later transcript entry moves the saved point; a failed fork drops it" {
+    let s = pure_state(1)
+    let _ = acquire_pure(mut s, conv([user("x")]), "claude")
+    let gen = s.slots[0].gen
+    let _ = report_in(mut s, 0, gen, .Parked { digest: "d", msg_id: "m1", uuid: "u-first", pending: ["t1"] }, 2, 2)
+    let _ = report_in(mut s, 0, gen, .Uuid { msg_id: "m1", uuid: "u-last" }, 3, 3)
+    let _ = report_in(mut s, 0, gen, .Uuid { msg_id: "other", uuid: "u-wrong" }, 3, 3)
+    assert s.checkpoints.len() == 1 && s.checkpoints[0].uuid == "u-last"
+    let _ = report_in(mut s, 0, gen, .ForkFailed { from: "sid", at: "u-last" }, 4, 4)
+    assert s.checkpoints.is_empty()
+}
+
+test "a turn holds a bounded number of events, and unpolled ended turns are dropped" {
+    let s = pure_state(1)
+    let _ = acquire_pure(mut s, conv([user("x")]), "claude")
+    s.slots[0].status = .Busy
+    let batch: Vec<Event> = []
+    for _ in 0..MAX_BOX_EVENTS + 5 {
+        batch.push(.Stream { event: "{}" })
+    }
+    assert publish_in(mut s, 1, batch, 10) == Option<u64>.Some(0)
+    assert s.slots[0].inbox.filter { c => c is .Interrupt { .. } }.len() == 1
+    let out: Vec<Event> = []
+    assert poll_in(mut s, 1, mut out, 11)
+    assert out.len() == MAX_BOX_EVENTS + 1 && final_of(out).starts_with("failed:Overflow:")
+    // An ended turn nobody polls goes after the TTL.
+    s.boxes.insert(7, TurnBox { ended: true, ended_ns: 100 })
+    let none: Vec<Event> = []
+    assert publish_in(mut s, 7, none, 100) == Option<u64>.None
+    let later: Vec<Event> = []
+    let _ = poll_in(mut s, 99, mut later, 100 + BOX_TTL_NS + 1)
+    assert !s.boxes.contains(7)
+}

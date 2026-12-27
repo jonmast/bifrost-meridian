@@ -12,3 +12,17 @@ pub struct Executable {
 pub fn Executable.from_settings(s: blood_meridian.config.Settings) -> Executable {
     Executable { path: s.claude_path.clone(), source: if s.claude_path_from_env { "env" } else { "default" } }
 }
+
+/// The pool's settings from ours, with the allowlisted part of our environment.
+pub fn pool_config(s: blood_meridian.config.Settings) -> PoolConfig needs { std.sys.Env } {
+    PoolConfig {
+        claude_path: s.claude_path.clone(),
+        config_root: s.config_root.clone(),
+        run_dir: if s.config_root.is_empty() { "/tmp/blood-meridian" } else { std.path.join(s.config_root, "run") },
+        profiles: s.profiles.clone(),
+        slots: s.warm_processes,
+        idle_timeout_ns: s.process_idle_ms * 1_000_000,
+        stall_timeout_ns: s.upstream_idle_ms * 1_000_000,
+        host_env: host_env(),
+    }
+}
