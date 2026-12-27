@@ -4,7 +4,7 @@ namespace blood_meridian
 /// `MERIDIAN_SHUTDOWN_GRACE_MS`. Alongside the server run one actor per warm-pool slot and the
 /// retention sweep; at shutdown the actors stop their Claude Code processes.
 pub fn run(settings: blood_meridian.config.Settings)
-    needs { blood_meridian.telemetry.Telemetry, blood_meridian.cc.Pool, blood_meridian.cc.Wake, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    needs { blood_meridian.telemetry.Telemetry, blood_meridian.cc.Fifo, blood_meridian.cc.Pool, blood_meridian.cc.Wake, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
     fails { std.sys.IoError, http.RouteConflict }
 {
     // Opened before bind: the bound server must be consumed on every path.
@@ -55,7 +55,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         std.sys.Stdio.eprintln("blood-meridian: $w")
     }
     let pool = blood_meridian.cc.pool_config(settings)
-    provide { blood_meridian.telemetry.Telemetry.Memory, std.tasks.PoolTasks, blood_meridian.cc.Pool.Memory(pool), blood_meridian.cc.Wake.None } {
+    provide { blood_meridian.telemetry.Telemetry.Memory, std.tasks.PoolTasks, blood_meridian.cc.Pool.Memory(pool), blood_meridian.cc.Wake.None, blood_meridian.cc.Fifo } {
         try {
             run(settings)?
             0

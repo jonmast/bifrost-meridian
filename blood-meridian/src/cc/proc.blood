@@ -80,7 +80,7 @@ pub struct ProcCtx {
 }
 
 /// Runs slot `slot` until the pool shuts down.
-pub fn slot_actor(slot: u64) needs { Pool, Wake, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+pub fn slot_actor(slot: u64) needs { Fifo, Pool, Wake, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
     let p = std.sys.Poll.open() catch {
         std.sys.IoError { kind, .. } => {
             refuse_jobs(slot, "no poller: $kind")
@@ -131,7 +131,7 @@ priv fn refuse_jobs(slot: u64, why: str) needs { Pool, std.sys.Clock } {
 }
 
 /// Starts `job`'s process and drives it until it ends. Returns a spawn queued behind its stop.
-pub fn run_process(slot: u64, job: SpawnJob, mut p: std.sys.Poller, mut evs: Vec<std.sys.PollEvent>) -> Option<SpawnJob> needs { Pool, Wake, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+pub fn run_process(slot: u64, job: SpawnJob, mut p: std.sys.Poller, mut evs: Vec<std.sys.PollEvent>) -> Option<SpawnJob> needs { Fifo, Pool, Wake, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
     let cfg = Pool.config()
     let base = std.path.join(cfg.run_dir, "${job.start.session_id()}-${job.gen}")
     let out_path = "$base.out"
@@ -163,15 +163,24 @@ pub fn run_process(slot: u64, job: SpawnJob, mut p: std.sys.Poller, mut evs: Vec
     next
 }
 
+/// libc's `mkfifo`: std has no binding, and `std.sys.IoChild` keeps its pipe descriptors private.
+@target(os = "linux", os = "macos")
+pub shareable extern service Fifo {
+    fn mkfifo(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo"
+}
+
 /// Makes the two FIFOs the child writes its stdout and stderr into, or says why it can't.
-priv fn make_fifos(dir: str, out_path: str, err_path: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+priv fn make_fifos(dir: str, out_path: str, err_path: str) -> Option<str> needs { Fifo, std.sys.Fs } {
     if (try std.sys.Fs.make_dir_all(dir)).is_err() { return .Some("cannot make $dir") }
-    let cmd = std.sys.command("mkfifo")
-    for a in ["-m", "600", out_path.clone(), err_path.clone()] {
-        std.sys.arg(mut cmd, a)
+    for path in [out_path.clone(), err_path.clone()] {
+        let made = provide { std.mem.Arena } {
+            try { Fifo.mkfifo(std.ffi.CStr.from_str(path)?, 0o600)? == 0 } catch {
+                std.os.Errno { code } => { return .Some("mkfifo $path: errno $code") },
+                std.Malformed { .. } => { return .Some("mkfifo $path: bad path") },
+            }
+        }
+        if !made { return .Some("mkfifo $path failed") }
     }
-    let r: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    if r.is_none() { return .Some("mkfifo failed in $dir") }
     .None
 }
 
@@ -683,7 +692,7 @@ priv fn finish(mut ctx: ProcCtx, move child: std.sys.IoChild, rfd: std.os.Fd, ef
 /// For tests: runs `body` with one actor task per slot, then shuts the pool down and joins them.
 /// `@inline` keeps `body` on the calling task, so it may assert.
 @inline
-priv fn with_slots<R>(body: () -> R) -> R needs { Pool, Wake, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } {
+priv fn with_slots<R>(body: () -> R) -> R needs { Fifo, Pool, Wake, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } {
     scope {
         let actors = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for i in 0..Pool.slot_count() {

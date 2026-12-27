@@ -119,7 +119,7 @@ test "a sweep logs its summary in telemetry" {
         let h = dir.path()
         let _ = aged("$h/.claude/projects/-app/old.jsonl", 3)
         let cfg = PoolConfig { claude_path: "", config_root: "$h/.config/meridian", slots: 1 }
-        provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Wake.None, Pool.Memory(cfg) } {
+        provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Wake.None, Pool.Memory(cfg), Fifo } {
             let stats = run_sweep(h, "$h/.config/meridian", 1)
             assert stats.files == 1 && stats.errors == 0
             let logs = blood_meridian.telemetry.Telemetry.logs(blood_meridian.telemetry.Query { limit: 10 })
