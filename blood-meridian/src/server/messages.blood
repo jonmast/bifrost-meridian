@@ -159,6 +159,8 @@ pub shareable service Bell {
     fn attach(move h: http.ServerHandle)
     fn detach()
     fn ring()
+    /// Asks the server to drain and stop.
+    fn shutdown()
 }
 
 pub fn new_handle_slot() -> std.sync.Mutex<Option<http.ServerHandle>> {
@@ -190,6 +192,12 @@ pub layer Bell.Memory: Bell {
     fn ring() {
         slot.with { mut s =>
             if s is .Some(h) { h.wake() }
+        }
+    }
+
+    fn shutdown() {
+        slot.with { mut s =>
+            if s is .Some(h) { h.shutdown() }
         }
     }
 }

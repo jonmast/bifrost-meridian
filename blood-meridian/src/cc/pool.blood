@@ -797,6 +797,8 @@ pub shareable service Pool {
     /// The client went away: interrupt the turn.
     fn cancel(turn: u64)
     fn counts() -> Counts
+    /// Turns whose events are still held (running, or ended and not yet taken).
+    fn open_turns() -> u64
     /// Bumped whenever a slot frees up; `Wake.pool_changed` rings at the same time.
     fn generation() -> u64
     fn slot_info(slot: u64) -> Option<SlotInfo>
@@ -901,6 +903,10 @@ pub layer Pool.Memory(config: PoolConfig): Pool needs { Wake, std.sys.Clock, std
 
     fn generation() -> u64 {
         state.with { mut s => s.generation }
+    }
+
+    fn open_turns() -> u64 {
+        state.with { mut s => s.boxes.len() }
     }
 
     fn slot_info(slot: u64) -> Option<SlotInfo> {
