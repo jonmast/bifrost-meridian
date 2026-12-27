@@ -1,0 +1,199 @@
+/// The HTTP surface: routing, `MERIDIAN_API_KEY` auth, and the answers for each route.
+namespace blood_meridian.server
+
+pub const VERSION: str = "0.1.0"
+
+pub const ROUTE_ROOT: u32 = 1
+pub const ROUTE_HEALTH: u32 = 2
+pub const ROUTE_MODELS: u32 = 3
+pub const ROUTE_MESSAGES: u32 = 4
+pub const ROUTE_MESSAGES_ALIAS: u32 = 5
+pub const ROUTE_TELEMETRY_REQUESTS: u32 = 6
+pub const ROUTE_TELEMETRY_LOGS: u32 = 7
+
+/// Messages bodies carry images and long histories; Anthropic's own limit is 32 MB.
+pub const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024
+/// Claude Code and Stainless clients send many `anthropic-*` and `x-stainless-*` headers.
+pub const MAX_HEAD_BYTES: u64 = 64 * 1024
+pub const MAX_HEADERS: u64 = 256
+/// Deeper request JSON is refused rather than parsed.
+pub const MAX_JSON_DEPTH: u64 = 256
+
+pub fn server_config(s: blood_meridian.config.Settings) -> http.ServerConfig {
+    http.ServerConfig {
+        addr: s.addr,
+        port: s.port,
+        config: http.Config {
+            max_body: MAX_BODY_BYTES,
+            max_head: MAX_HEAD_BYTES,
+            max_headers: MAX_HEADERS,
+            idle_ms: s.idle_timeout_ms,
+        },
+        drain_ms: s.shutdown_grace_ms,
+    }
+}
+
+pub layer Exchange.Meridian(settings: blood_meridian.config.Settings): http.Exchange needs { blood_meridian.telemetry.Telemetry, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", ROUTE_ROOT)?
+        b.add(.Get, "/health", ROUTE_HEALTH)?
+        b.add(.Get, "/v1/models", ROUTE_MODELS)?
+        b.add(.Post, "/v1/messages", ROUTE_MESSAGES)?
+        b.add(.Post, "/messages", ROUTE_MESSAGES_ALIAS)?
+        b.add(.Get, "/telemetry/requests", ROUTE_TELEMETRY_REQUESTS)?
+        b.add(.Get, "/telemetry/logs", ROUTE_TELEMETRY_LOGS)?
+    }
+
+    /// Refuses a request without the key before its body is read.
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if needs_auth(meta, req) && !authorized(settings.api_key, req) {
+            return http.ExchangeHeadVerdict.Reply(blood_meridian.api.unauthorized())
+        }
+        http.ExchangeHeadVerdict.Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(respond(settings, meta, req))
+    }
+}
+
+pub fn respond(settings: blood_meridian.config.Settings, meta: http.RequestMeta, req: http.Request) -> http.Response
+    needs { blood_meridian.telemetry.Telemetry, std.sys.Clock }
+{
+    if needs_auth(meta, req) && !authorized(settings.api_key, req) {
+        return blood_meridian.api.unauthorized()
+    }
+    if meta.match_status != 200 {
+        return blood_meridian.api.not_found(req.method(), req.path())
+    }
+    match meta.route_id {
+        ROUTE_ROOT => http.Response.json(200, Root {}),
+        ROUTE_HEALTH => health(settings),
+        ROUTE_MODELS => models(settings, req),
+        ROUTE_MESSAGES | ROUTE_MESSAGES_ALIAS => messages(req),
+        ROUTE_TELEMETRY_REQUESTS => telemetry_requests(req),
+        ROUTE_TELEMETRY_LOGS => telemetry_logs(req),
+        _ => blood_meridian.api.not_found(req.method(), req.path()),
+    }
+}
+
+/// Every route needs the key but `/` and `/health`. Unrouted paths under the prefixes Meridian
+/// guards need it too, so a stranger can't tell which of them exist.
+pub fn needs_auth(meta: http.RequestMeta, req: http.Request) -> bool {
+    if meta.match_status == 200 {
+        return meta.route_id != ROUTE_ROOT && meta.route_id != ROUTE_HEALTH
+    }
+    let path = req.path()
+    path.starts_with("/v1/") || path.starts_with("/telemetry") || path.eq("/messages") || path.eq("/v1")
+}
+
+/// Meridian's rule: `x-api-key` if it is set, else `Authorization: Bearer <key>`.
+pub fn authorized(key: Option<str>, req: http.Request) -> bool {
+    let .Some(want) = key else { return true }
+    let given = req.header("x-api-key") ?? ""
+    if given.is_empty() {
+        let auth = req.header("authorization") ?? ""
+        if !auth.starts_with("Bearer ") { return false }
+        given = auth[7..].clone()
+    }
+    std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(want))
+}
+
+@derive(std.Json)
+pub struct Root {
+    pub status: str = "ok",
+    pub service: str = "blood-meridian",
+    pub format: str = "anthropic",
+    pub endpoints: Vec<str> = ["/v1/messages", "/v1/models", "/health", "/telemetry/requests", "/telemetry/logs"],
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Health {
+    pub status: str = "healthy",
+    pub version: str = VERSION,
+    pub backend: str = "claude",
+    pub mode: str = "passthrough",
+    pub claude_executable: blood_meridian.cc.Executable,
+}
+
+pub fn health(settings: blood_meridian.config.Settings) -> http.Response {
+    let body = Health { claude_executable: blood_meridian.cc.Executable.from_settings(settings) }
+    http.Response.json(200, body).with_header("Cache-Control", "no-store")
+}
+
+pub fn models(settings: blood_meridian.config.Settings, req: http.Request) -> http.Response needs { std.sys.Clock } {
+    let .Some(pairs) = query_pairs(req) else { return blood_meridian.api.invalid_request("malformed query string") }
+    let page = blood_meridian.api.ModelPage {
+        limit: query_u64(pairs, "limit") ?? blood_meridian.api.MODELS_DEFAULT_LIMIT,
+        after_id: query_str(pairs, "after_id"),
+        before_id: query_str(pairs, "before_id"),
+    }
+    let ns = std.sys.Clock.wall().ns
+    let created_at = std.time.format_rfc3339(std.time.Timestamp { ns: ns - ns % 1_000_000_000 })
+    http.Response.json(200, blood_meridian.api.list_models(page, created_at, settings.disable_1m))
+}
+
+pub fn messages(req: http.Request) -> http.Response {
+    if !is_json_object(req.body_bytes()) {
+        return blood_meridian.api.invalid_request("request body must be a JSON object")
+    }
+    blood_meridian.api.error_response(501, "api_error", "POST /v1/messages is not served by this build of blood-meridian")
+}
+
+/// Whether `body` is one JSON object, parsed with a depth bound so hostile nesting can't exhaust
+/// the stack.
+pub fn is_json_object(body: [u8]) -> bool {
+    let i: u64 = 0
+    while i < body.len() && (body[i] == ' ' || body[i] == '\n' || body[i] == '\r' || body[i] == '\t') {
+        i += 1
+    }
+    if i >= body.len() || body[i] != '{' { return false }
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    (try std.json.Doc.parse_bytes_with(body, opts)).is_ok()
+}
+
+pub fn telemetry_requests(req: http.Request) -> http.Response needs { blood_meridian.telemetry.Telemetry } {
+    let .Some(q) = telemetry_query(req, blood_meridian.telemetry.DEFAULT_REQUEST_LIMIT, "model") else {
+        return blood_meridian.api.invalid_request("malformed query string")
+    }
+    http.Response.json(200, blood_meridian.telemetry.Telemetry.requests(q))
+}
+
+pub fn telemetry_logs(req: http.Request) -> http.Response needs { blood_meridian.telemetry.Telemetry } {
+    let .Some(q) = telemetry_query(req, blood_meridian.telemetry.DEFAULT_LOG_LIMIT, "category") else {
+        return blood_meridian.api.invalid_request("malformed query string")
+    }
+    http.Response.json(200, blood_meridian.telemetry.Telemetry.logs(q))
+}
+
+/// `limit` (default `default_limit`), `since` (epoch ms) and the `filter` parameter. Values that
+/// aren't whole numbers count as absent. `hops` is accepted and has no effect: with one profile
+/// there are no route chains to collapse.
+pub fn telemetry_query(req: http.Request, default_limit: u64, filter: str) -> Option<blood_meridian.telemetry.Query> {
+    let pairs = query_pairs(req)?
+    .Some(blood_meridian.telemetry.Query {
+        limit: query_u64(pairs, "limit") ?? default_limit,
+        since: query_u64(pairs, "since") ?? 0,
+        filter: query_str(pairs, filter),
+    })
+}
+
+pub fn query_pairs(req: http.Request) -> Option<Vec<(str, str)>> {
+    let raw = std.bytes.to_str(req.query()) ?? return .None
+    (try http.parse_query_pairs(raw)).ok()
+}
+
+/// The last value of `key`, if present and non-empty.
+pub fn query_str(pairs: [(str, str)], key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for (k, v) in pairs {
+        if k == key && !v.is_empty() { found = .Some(v.clone()) }
+    }
+    found
+}
+
+pub fn query_u64(pairs: [(str, str)], key: str) -> Option<u64> {
+    let raw = query_str(pairs, key)?
+    (try std.num.parse_u64(raw)).ok()
+}

@@ -1,0 +1,231 @@
+/// Meridian-compatible telemetry: per-request rows (`GET /telemetry/requests`) and diagnostic log
+/// entries (`GET /telemetry/logs`), each in an in-memory ring buffer that a restart empties.
+namespace blood_meridian.telemetry
+
+pub const REQUEST_CAPACITY: u64 = 1000
+pub const LOG_CAPACITY: u64 = 500
+/// The most entries one read returns.
+pub const MAX_LIMIT: u64 = 500
+pub const DEFAULT_REQUEST_LIMIT: u64 = 50
+pub const DEFAULT_LOG_LIMIT: u64 = 100
+
+/// One `/telemetry/requests` row, named and typed as Meridian's `RequestMetric`. `None` optional
+/// fields are left out; `ttfbMs` and `error` are always written, as `null` when unknown.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RequestMetric {
+    pub request_id: str,
+    /// Epoch ms when the request completed.
+    pub timestamp: u64,
+    @std.Json(omit_empty: true)
+    pub adapter: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub request_source: Option<str> = .None,
+    /// Claude Code's model alias (`sonnet`, `opus[1m]`...), or `unknown`.
+    pub model: str = "unknown",
+    @std.Json(omit_empty: true)
+    pub request_model: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub profile_id: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub route_kind: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub route_attempt: Option<u64> = .None,
+    /// `stream` or `non-stream`.
+    pub mode: str = "non-stream",
+    pub is_resume: bool = false,
+    pub is_passthrough: bool = true,
+    @std.Json(omit_empty: true)
+    pub lineage_type: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub tool_count: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub message_count: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub sdk_session_id: Option<str> = .None,
+    pub status: u64 = 0,
+    pub queue_wait_ms: f64 = 0.0,
+    @std.Json(omit_empty: true)
+    pub session_queue_wait_ms: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub sdk_queue_wait_ms: Option<f64> = .None,
+    pub proxy_overhead_ms: f64 = 0.0,
+    pub ttfb_ms: Option<f64> = .None,
+    pub upstream_duration_ms: f64 = 0.0,
+    pub total_duration_ms: f64 = 0.0,
+    pub content_blocks: u64 = 0,
+    pub text_events: u64 = 0,
+    /// The classified error type (`rate_limit_error`, `request_cancelled`...).
+    pub error: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub input_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub output_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub cache_read_input_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub cache_creation_input_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub cache_hit_rate: Option<f64> = .None,
+}
+
+@derive(Copy, Eq)
+pub enum Level { Info, Warn, Error }
+
+pub fn Level.name(l: Level) -> str {
+    match l {
+        .Info => "info",
+        .Warn => "warn",
+        .Error => "error",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Category { Session, Lineage, Error, Lifecycle, Token, Auth }
+
+pub fn Category.name(c: Category) -> str {
+    match c {
+        .Session => "session",
+        .Lineage => "lineage",
+        .Error => "error",
+        .Lifecycle => "lifecycle",
+        .Token => "token",
+        .Auth => "auth",
+    }
+}
+
+/// One `/telemetry/logs` entry, as Meridian's `DiagnosticLog`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LogEntry {
+    /// Epoch ms when it was logged.
+    pub timestamp: u64,
+    pub level: str,
+    pub category: str,
+    @std.Json(omit_empty: true)
+    pub request_id: Option<str> = .None,
+    pub message: str,
+}
+
+/// Holds the newest `capacity` values pushed, overwriting the oldest once full.
+pub struct Ring<T> {
+    priv items: Vec<T>,
+    /// Once full, the slot the next push overwrites: the oldest value.
+    priv next: u64 = 0,
+    priv capacity: u64,
+}
+
+pub fn Ring.new<T>(capacity: u64) -> Ring<T> {
+    Ring { items: [], capacity: std.num.max(capacity, 1) }
+}
+
+pub fn Ring.len<T>(r: Ring<T>) -> u64 { r.items.len() }
+
+pub fn Ring.push<T: std.Storable>(mut r: Ring<T>, move value: T) {
+    if r.items.len() < r.capacity {
+        r.items.push(move value)
+    } else {
+        let _ = std.mem.replace(mut r.items[r.next], move value)
+        r.next = (r.next + 1) % r.capacity
+    }
+}
+
+/// Where the `i`th newest value is (`0` is the newest).
+pub fn Ring.newest_slot<T>(r: Ring<T>, i: u64) -> Option<u64> {
+    let n = r.items.len()
+    if i >= n { return .None }
+    .Some((r.next + n - 1 - i) % n)
+}
+
+/// What a `/telemetry/*` read asks for. `since` is epoch ms, inclusive; `0` means no bound.
+pub struct Query {
+    pub limit: u64,
+    pub since: u64 = 0,
+    /// `requests`: only rows with this `model`. `logs`: only entries in this `category`.
+    pub filter: Option<str> = .None,
+}
+
+/// Newest first, at most `min(q.limit, MAX_LIMIT)`, stopping at the first entry older than
+/// `q.since`, as Meridian's memory store reads.
+pub fn select<T: std.Clone>(r: Ring<T>, q: Query, stamp: view T -> u64, keep: view T -> bool) -> Vec<T> {
+    let limit = std.num.min(q.limit, MAX_LIMIT)
+    let out: Vec<T> = []
+    for i in 0..r.len() {
+        if out.len() >= limit { break }
+        let .Some(slot) = r.newest_slot(i) else { break }
+        if q.since > 0 && stamp(r.items[slot]) < q.since { break }
+        if keep(r.items[slot]) { out.push(r.items[slot].clone()) }
+    }
+    out
+}
+
+pub struct Rings {
+    pub requests: Ring<RequestMetric>,
+    pub logs: Ring<LogEntry>,
+}
+
+pub fn new_rings() -> std.sync.Mutex<Rings> {
+    std.sync.Mutex.new(Rings { requests: Ring.new(REQUEST_CAPACITY), logs: Ring.new(LOG_CAPACITY) })
+}
+
+/// The telemetry store, shared by the HTTP reactor and the tasks that serve requests.
+pub shareable service Telemetry {
+    fn record(move metric: RequestMetric)
+    fn log(move entry: LogEntry)
+    fn requests(q: Query) -> Vec<RequestMetric>
+    fn logs(q: Query) -> Vec<LogEntry>
+}
+
+pub layer Telemetry.Memory: Telemetry {
+    let rings: std.sync.Mutex<Rings> = new_rings()
+
+    fn record(move metric: RequestMetric) {
+        rings.with { mut r => r.requests.push(move metric) }
+    }
+
+    fn log(move entry: LogEntry) {
+        rings.with { mut r => r.logs.push(move entry) }
+    }
+
+    fn requests(q: Query) -> Vec<RequestMetric> {
+        rings.with { mut r =>
+            select(r.requests, q, { m => m.timestamp }, { m => if q.filter is .Some(model) { m.model == model } else { true } })
+        }
+    }
+
+    fn logs(q: Query) -> Vec<LogEntry> {
+        rings.with { mut r =>
+            select(r.logs, q, { e => e.timestamp }, { e => if q.filter is .Some(category) { e.category == category } else { true } })
+        }
+    }
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { ns.to_u64() / 1_000_000 }
+}
+
+/// Appends a diagnostic log entry stamped now.
+pub fn log(level: Level, category: Category, request_id: Option<str>, message: str) needs { Telemetry, std.sys.Clock } {
+    Telemetry.log(LogEntry {
+        timestamp: now_ms(),
+        level: level.name(),
+        category: category.name(),
+        request_id: request_id.clone(),
+        message: message.clone(),
+    })
+}
+
+/// Raises a `cache_miss` token alert the way Meridian does: `[PROXY] <id> TOKEN ALERT|TOKEN WARN:
+/// <detail>` on stderr, and a `token` log entry `<requestId> cache_miss: <detail>`, at level
+/// `error` when `critical`, else `warn`. Sextant keeps these entries.
+pub fn cache_miss_alert(request_id: str, detail: str, critical: bool) needs { Telemetry, std.sys.Clock, std.sys.Stdio } {
+    let label = if critical { "TOKEN ALERT" } else { "TOKEN WARN" }
+    std.sys.Stdio.eprintln("[PROXY] $request_id $label: $detail")
+    let level = if critical { Level.Error } else { Level.Warn }
+    log(level, .Token, .Some(request_id.clone()), cache_miss_message(request_id, detail))
+}
+
+pub fn cache_miss_message(request_id: str, detail: str) -> str {
+    "$request_id cache_miss: $detail"
+}

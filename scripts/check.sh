@@ -10,6 +10,8 @@
 #   pi-extension   Pi extension typecheck and tests
 #   node           Meridian retention sweep and patch tests
 #   quota          Quota Service vet and tests (Postgres testcontainer)
+#   blood-meridian Blood Meridian check, tests and build (fetches the pinned
+#                  Blood release on first use)
 #   images         build the Gateway, Meridian and Quota Service :dev images,
 #                  smoke test them and check the chart against them
 #   e2e            e2e tests against $E2E_IMAGE (default bifrost-meridian:dev,
@@ -22,7 +24,7 @@
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-fast="bifrost-tags plugins client-shared client-plugin pi-extension node quota"
+fast="bifrost-tags plugins client-shared client-plugin pi-extension node quota blood-meridian"
 every="$fast images e2e"
 
 case "${1:-}" in
@@ -42,6 +44,7 @@ for part in "$@"; do
 	client-shared | client-plugin | pi-extension) tools="$tools bun" ;;
 	node) tools="$tools node" ;;
 	quota) tools="$tools go docker" ;;
+	blood-meridian) tools="$tools curl git clang ld.lld" ;;
 	images) tools="$tools docker git helm kubeconform yq" ;;
 	e2e) tools="$tools go docker helm" ;;
 	*)
@@ -110,6 +113,15 @@ run_part() {
 	quota)
 		# The Quota Service is its own module, outside go.work.
 		(cd "$root/quota-service" && GOWORK=off go vet ./... && GOWORK=off go test ./...)
+		;;
+	blood-meridian)
+		# scripts/blood runs the pinned Blood; it compiles with clang and links with ld.lld.
+		(
+			out=$(mktemp -d)
+			trap 'rm -rf "$out"' EXIT
+			cd "$root/blood-meridian"
+			./scripts/blood pkg fetch && ./scripts/blood check && ./scripts/blood test && ./scripts/blood build -o "$out/blood-meridian"
+		)
 		;;
 	images)
 		need_submodule

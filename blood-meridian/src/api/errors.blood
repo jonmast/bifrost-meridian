@@ -1,0 +1,48 @@
+/// Anthropic-style error bodies: `{"type":"error","error":{"type":..,"message":..}}`.
+namespace blood_meridian.api
+
+@derive(std.Json)
+pub struct ErrorDetail {
+    pub r#type: str,
+    pub message: str,
+}
+
+@derive(std.Json)
+pub struct ErrorBody {
+    pub r#type: str = "error",
+    pub error: ErrorDetail,
+}
+
+/// Meridian's catch-all 404 has no top-level `type`.
+@derive(std.Json)
+pub struct NotFoundBody {
+    pub error: ErrorDetail,
+}
+
+pub fn error_response(status: u16, kind: str, message: str) -> http.Response {
+    http.Response.json(status, ErrorBody { error: ErrorDetail { r#type: kind.clone(), message: message.clone() } })
+}
+
+pub fn unauthorized() -> http.Response {
+    error_response(401, "authentication_error", "Invalid or missing API key")
+}
+
+pub fn invalid_request(message: str) -> http.Response {
+    error_response(400, "invalid_request_error", message)
+}
+
+/// The longest request path echoed back in a 404 message.
+pub const MAX_ECHOED_PATH: u64 = 256
+
+/// `404 {"error":{"type":"not_found","message":"Endpoint not supported: GET /x"}}`, as Meridian
+/// answers every route it doesn't serve.
+pub fn not_found(method: http.Method, path: [u8]) -> http.Response {
+    let shown: str = std.text.from_utf8_lossy(path)
+    if shown.len() > MAX_ECHOED_PATH {
+        let cut = shown.floor_char_boundary(MAX_ECHOED_PATH)
+        let head: str = shown[0..cut]
+        shown = "$head..."
+    }
+    let message = "Endpoint not supported: ${http.method_name(method)} $shown"
+    http.Response.json(404, NotFoundBody { error: ErrorDetail { r#type: "not_found", message } })
+}

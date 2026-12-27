@@ -1,0 +1,70 @@
+#!/bin/sh
+# Runs the pinned Blood toolchain, installing it on first use. The release
+# archive is checked against the SHA-256 pinned here before anything is
+# extracted. Clang 16+ and lld must be on PATH for builds and native tests
+# (the flake's dev shell has Clang and lld 19).
+#
+# Usage: blood-meridian/scripts/blood <blood args...>
+#   BLOOD_MERIDIAN_TOOLCHAINS  where toolchains go
+#                              (default: ${XDG_CACHE_HOME:-~/.cache}/bifrost-meridian/blood)
+#   blood-meridian/scripts/blood --install-only   install, print the binary's path, exit
+set -eu
+
+version=0.0.25
+case "$(uname -sm)" in
+"Linux x86_64")
+	host=linux-x86_64
+	sha256=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+	;;
+"Linux aarch64")
+	host=linux-arm64
+	sha256=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
+	;;
+"Darwin arm64")
+	host=macos-arm64
+	sha256=d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+	;;
+*)
+	echo "no Blood $version release for $(uname -sm)" >&2
+	exit 1
+	;;
+esac
+
+root=${BLOOD_MERIDIAN_TOOLCHAINS:-${XDG_CACHE_HOME:-$HOME/.cache}/bifrost-meridian/blood}
+dir="$root/$version-$host"
+
+if [ ! -x "$dir/blood" ]; then
+	mkdir -p "$root"
+	tmp=$(mktemp -d "$root/.install.XXXXXX")
+	trap 'chmod -R u+w "$tmp" 2>/dev/null || :; rm -rf "$tmp"' EXIT
+	archive="blood-$version-$host.tar.gz"
+	echo "==> installing Blood $version into $dir" >&2
+	curl -fsSL --retry 3 -o "$tmp/$archive" "https://github.com/anomalyco/blood/releases/download/v$version/$archive"
+	if command -v sha256sum >/dev/null 2>&1; then
+		got=$(sha256sum "$tmp/$archive" | cut -d' ' -f1)
+	else
+		got=$(shasum -a 256 "$tmp/$archive" | cut -d' ' -f1)
+	fi
+	if [ "$got" != "$sha256" ]; then
+		echo "$archive: SHA-256 $got, want $sha256" >&2
+		exit 1
+	fi
+	mkdir "$tmp/install"
+	tar -xzf "$tmp/$archive" -C "$tmp/install"
+	if [ ! -x "$tmp/install/blood" ] || [ ! -s "$tmp/install/std-store/sysroot.k2" ]; then
+		echo "$archive: no blood and std-store at its root" >&2
+		exit 1
+	fi
+	# Another run may have installed it meanwhile; either copy is the same bytes.
+	[ -e "$dir" ] || mv "$tmp/install" "$dir"
+	chmod -R u+w "$tmp" 2>/dev/null || :
+	rm -rf "$tmp"
+	trap - EXIT
+fi
+
+if [ "${1:-}" = "--install-only" ]; then
+	echo "$dir/blood"
+	exit 0
+fi
+# Run this exact version even if package.blood's pin or ~/.blood says otherwise.
+BLOOD_TOOLCHAIN=local exec "$dir/blood" "$@"

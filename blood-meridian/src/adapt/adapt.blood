@@ -1,0 +1,13 @@
+/// Which client a request comes from, which decides how it is read.
+namespace blood_meridian.adapt
+
+@derive(Copy, Eq)
+pub enum Adapter { OpenCode, Pi }
+
+/// The name telemetry rows carry in `adapter`, as Meridian names its adapters.
+pub fn Adapter.name(a: Adapter) -> str {
+    match a {
+        .OpenCode => "opencode",
+        .Pi => "pi",
+    }
+}

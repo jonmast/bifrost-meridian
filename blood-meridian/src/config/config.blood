@@ -1,0 +1,127 @@
+/// Settings from the environment. Names follow Meridian's where they mean the same thing, so the
+/// chart's Meridian env works unchanged; `MERIDIAN_<X>` falls back to `CLAUDE_PROXY_<X>` as in
+/// Meridian, except for `MERIDIAN_API_KEY` and `MERIDIAN_PROFILES`.
+namespace blood_meridian.config
+
+pub const DEFAULT_PORT: u16 = 3456
+pub const DEFAULT_MAX_CONCURRENT: u64 = 10
+pub const DEFAULT_SHUTDOWN_GRACE_MS: u64 = 30_000
+pub const DEFAULT_IDLE_TIMEOUT_SECONDS: u64 = 120
+pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 120_000
+pub const DEFAULT_CLAUDE_PATH: str = "/usr/local/bin/claude"
+
+/// A Claude subscription login: Meridian's `oauth-token` profile. The token is a secret, so a
+/// profile has no `Show` and is never logged.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Profile {
+    pub id: str,
+    pub oauth_token: str,
+}
+
+pub struct Settings {
+    /// IPv4 address to listen on, as `http.ServerConfig.addr` takes it.
+    pub addr: u32 = http.ANY_ADDR,
+    pub port: u16 = DEFAULT_PORT,
+    /// Required on every route but `/` and `/health`; `None` turns auth off, as in Meridian.
+    pub api_key: Option<str> = .None,
+    pub profiles: Vec<Profile> = [],
+    pub host_id: Option<str> = .None,
+    pub max_concurrent: u64 = DEFAULT_MAX_CONCURRENT,
+    /// `false` when `MERIDIAN_NO_FILE_CHANGES` is set.
+    pub file_changes: bool = true,
+    pub claude_path: str = DEFAULT_CLAUDE_PATH,
+    pub claude_path_from_env: bool = false,
+    /// `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`: every model is reported with a 200k context.
+    pub disable_1m: bool = false,
+    pub shutdown_grace_ms: u64 = DEFAULT_SHUTDOWN_GRACE_MS,
+    pub idle_timeout_ms: u64 = DEFAULT_IDLE_TIMEOUT_MS,
+    /// Values that were ignored for their defaults, to report at startup.
+    pub warnings: Vec<str> = [],
+}
+
+/// A setting that can't be used. `message` names the variable but never echoes a secret.
+@derive(Show)
+pub struct Invalid {
+    pub message: str,
+}
+
+pub fn from_env() -> Settings needs { std.sys.Env } fails { Invalid } {
+    let s = Settings {}
+    if meridian_env("PORT") is .Some(raw) {
+        s.port = parse_port(raw) ?? fail Invalid { message: "MERIDIAN_PORT must be a port number (1-65535), got \"$raw\"" }
+    }
+    if meridian_env("HOST") is .Some(raw) {
+        s.addr = parse_ipv4(raw) ?? fail Invalid { message: "MERIDIAN_HOST must be an IPv4 address such as 0.0.0.0, got \"$raw\"" }
+    }
+    s.api_key = std.sys.Env.var_non_empty("MERIDIAN_API_KEY")
+    if std.sys.Env.var_non_empty("MERIDIAN_PROFILES") is .Some(raw) {
+        s.profiles = parse_profiles(raw)?
+    }
+    s.host_id = meridian_env("HOST_ID")
+    s.max_concurrent = positive(mut s.warnings, "MAX_CONCURRENT", DEFAULT_MAX_CONCURRENT)
+    s.file_changes = meridian_env("NO_FILE_CHANGES").is_none()
+    s.shutdown_grace_ms = positive(mut s.warnings, "SHUTDOWN_GRACE_MS", DEFAULT_SHUTDOWN_GRACE_MS)
+    s.idle_timeout_ms = positive(mut s.warnings, "IDLE_TIMEOUT_SECONDS", DEFAULT_IDLE_TIMEOUT_SECONDS) * 1000
+    if std.sys.Env.var_non_empty("BLOOD_MERIDIAN_CLAUDE_PATH") is .Some(path) {
+        s.claude_path = path
+        s.claude_path_from_env = true
+    }
+    s.disable_1m = (std.sys.Env.var("CLAUDE_CODE_DISABLE_1M_CONTEXT") ?? "") == "1"
+    s
+}
+
+/// `MERIDIAN_<suffix>`, else `CLAUDE_PROXY_<suffix>`, ignoring empty values.
+pub fn meridian_env(suffix: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("MERIDIAN_$suffix") is .Some(v) { return .Some(v) }
+    std.sys.Env.var_non_empty("CLAUDE_PROXY_$suffix")
+}
+
+/// A positive whole number from `MERIDIAN_<suffix>`, or `fallback` with a warning when it isn't one.
+pub fn positive(mut warnings: Vec<str>, suffix: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let .Some(raw) = meridian_env(suffix) else { return fallback }
+    let n = std.num.parse_u64(raw) ?? 0
+    // Large enough for any setting here, small enough that `* 1000` can't overflow.
+    if n == 0 || n > 1_000_000_000 {
+        warnings.push("MERIDIAN_$suffix must be a positive whole number, got \"$raw\"; using $fallback")
+        return fallback
+    }
+    n
+}
+
+pub fn parse_port(raw: str) -> Option<u16> {
+    let n = std.num.parse_u64(raw) ?? 0
+    if n == 0 || n > 65535 { .None } else { .Some(n.to_u16()) }
+}
+
+/// `a.b.c.d` as the big-endian `u32` that `http.ServerConfig.addr` takes.
+pub fn parse_ipv4(raw: str) -> Option<u32> {
+    let parts = raw.split(".")
+    if parts.len() != 4 { return .None }
+    let addr: u32 = 0
+    for part in parts {
+        if part.is_empty() || part.len() > 3 { return .None }
+        let n = std.num.parse_u64(part) ?? 256
+        if n > 255 { return .None }
+        addr = (addr << 8) | n.to_u32()
+    }
+    .Some(addr)
+}
+
+/// `MERIDIAN_PROFILES`: a JSON array of `{"id", "oauthToken"}`. The failure message never quotes
+/// the value, which holds tokens.
+pub fn parse_profiles(raw: str) -> Vec<Profile> fails { Invalid } {
+    let profiles: Vec<Profile> = std.json.decode<Vec<Profile>>(raw) catch {
+        std.json.Bad { .. } => fail Invalid { message: "MERIDIAN_PROFILES must be a JSON array of {\"id\", \"oauthToken\"} objects" },
+    }
+    let seen: Set<str> = []
+    for p in profiles {
+        if p.id.is_empty() || p.oauth_token.is_empty() {
+            fail Invalid { message: "MERIDIAN_PROFILES: every profile needs a non-empty id and oauthToken" }
+        }
+        if !seen.insert(p.id.clone()) {
+            fail Invalid { message: "MERIDIAN_PROFILES: profile id \"${p.id}\" appears twice" }
+        }
+    }
+    profiles
+}

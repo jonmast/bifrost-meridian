@@ -1,0 +1,47 @@
+namespace blood_meridian
+
+/// Serves until SIGINT or SIGTERM, then lets open requests finish for up to
+/// `MERIDIAN_SHUTDOWN_GRACE_MS`.
+pub fn run(settings: blood_meridian.config.Settings)
+    needs { blood_meridian.telemetry.Telemetry, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    // Opened before bind: the bound server must be consumed on every path.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let (srv, handle) = http.BoundServer.bind(blood_meridian.server.server_config(settings))?
+    defer handle.release()
+    let auth = if settings.api_key.is_some() { "on" } else { "off (MERIDIAN_API_KEY unset)" }
+    std.sys.Stdio.eprintln("blood-meridian ${blood_meridian.server.VERSION} listening on port ${srv.port()}, auth $auth, ${settings.profiles.len()} profile(s)")
+    provide { blood_meridian.server.Exchange.Meridian(settings), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        srv.run_on_signals(signals)?
+    }
+    std.sys.Stdio.eprintln("blood-meridian stopped")
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let settings = blood_meridian.config.from_env() catch {
+        blood_meridian.config.Invalid { message } => {
+            std.sys.Stdio.eprintln("blood-meridian: $message")
+            return 2
+        },
+    }
+    for w in settings.warnings {
+        std.sys.Stdio.eprintln("blood-meridian: $w")
+    }
+    provide { blood_meridian.telemetry.Telemetry.Memory } {
+        try {
+            run(settings)?
+            0
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("blood-meridian: $kind $path")
+                1
+            },
+            conflict => {
+                std.sys.Stdio.eprintln("blood-meridian: $conflict")
+                1
+            },
+        }
+    }
+}
