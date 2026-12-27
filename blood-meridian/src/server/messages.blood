@@ -367,8 +367,16 @@ pub fn handle_messages(settings: blood_meridian.config.Settings, id: u64, req: h
     answer_json(id, f, sid)
 }
 
-/// Our routes in Meridian's telemetry terms: a continued or forked session resumes
-/// (`continuation`), a new one is `new`, and a text replay is `diverged`.
+/// Our routes in Meridian's telemetry terms (`isResume`, `lineageType`):
+///
+/// | Route     | isResume | lineageType    | Why |
+/// |-----------|----------|----------------|-----|
+/// | Continued | true     | `continuation` | the session's live process takes the new turn |
+/// | Forked    | true     | `continuation` | a new process resumes the session's transcript (Meridian resumes every turn this way) |
+/// | Fresh     | false    | `new`          | no reply to carry over: a new session, or a one-shot |
+/// | Replayed  | false    | `diverged`     | nothing saved matches: the history goes in as text, as Meridian's fresh replay |
+///
+/// A resumed turn is what Meridian's `cache_miss` rule watches: it expects the prompt cache to hit.
 pub fn lineage_of(route: blood_meridian.cc.Route) -> (bool, str) {
     match route {
         .Continued | .Forked => (true, "continuation"),

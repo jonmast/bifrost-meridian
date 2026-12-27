@@ -20,6 +20,9 @@
 #   authfail     an error result saying it is not logged in
 #   search:W     a ToolSearch call (an internal tool) in one API message, then reply W
 #   think:W      a thinking block, then reply W
+#   sleepy:W     touch slow-<pid>.start, then reply W after 6 seconds; the next stdin line (the
+#                interrupt) ends the turn at once with an error result, like the CLI's
+#   cold:W       reply W with usage that read nothing from the cache
 # Every control request it receives is appended to fake-<pid>.control.
 # A model named hang-init never gets its initialize answered.
 # Assistant messages come one per content block; the last block's comes after message_stop.
@@ -77,17 +80,21 @@ init_session() {
 
 result() {
 	uuid
-	printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","stop_reason":"end_turn","session_id":"%s","uuid":"%s","num_turns":%d,"usage":{"input_tokens":3,"output_tokens":5,"cache_read_input_tokens":100,"cache_creation_input_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":20}}}\n' "$1" "$sid" "$u" "$turn"
+	printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","stop_reason":"end_turn","session_id":"%s","uuid":"%s","num_turns":%d,"usage":{%s,"output_tokens":5}}\n' "$1" "$sid" "$u" "$turn" "$usage"
 }
+
+USAGE='"input_tokens":3,"cache_read_input_tokens":100,"cache_creation_input_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":20}'
+COLD='"input_tokens":5000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}'
+usage=$USAGE
 
 say() {
 	turn=$((turn + 1))
 	mid="msg_$$_$turn"
-	ev '{"type":"message_start","message":{"id":"'"$mid"'","model":"claude-test","usage":{"input_tokens":3,"cache_read_input_tokens":100,"cache_creation_input_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":20}}}}'
+	ev '{"type":"message_start","message":{"id":"'"$mid"'","model":"claude-test","usage":{'"$usage"'}}}'
 	ev '{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}'
 	ev '{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"'"$1"'"}}'
 	ev '{"type":"content_block_stop","index":0}'
-	ev '{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":3,"output_tokens":5,"cache_read_input_tokens":100,"cache_creation_input_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":20}}}'
+	ev '{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{'"$usage"',"output_tokens":5}}'
 	ev '{"type":"message_stop"}'
 	assistant "$mid" '{"type":"text","text":"'"$1"'"}' '"end_turn"'
 	result "$1"
@@ -247,6 +254,25 @@ while IFS= read -r line; do
 			say "ok"
 			;;
 		hang) ;;
+		cold:*)
+			usage=$COLD
+			say "${text#cold:}"
+			usage=$USAGE
+			;;
+		sleepy:*)
+			: >"$out/slow-$$.start"
+			(
+				sleep 6
+				say "${text#sleepy:}"
+			) &
+			timer=$!
+			# The next line is taken to be the interrupt that ends the turn early.
+			IFS= read -r next
+			kill "$timer" 2>/dev/null
+			printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$(field "$next" request_id)"
+			uuid
+			printf '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_streaming","session_id":"%s","uuid":"%s"}\n' "$sid" "$u"
+			;;
 		die) exit 3 ;;
 		ratelimit)
 			uuid
