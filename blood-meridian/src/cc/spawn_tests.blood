@@ -103,3 +103,13 @@ test "initialize names the oc server and appends the prompt to the preset" {
     assert bare.sdk_mcp_servers.is_empty() && bare.system_prompt == Option<Vec<str>>.Some(["client prompt"])
     assert profile_config_dir("/home/claude/.config/meridian", "claude") == "/home/claude/.config/meridian/profiles/claude"
 }
+
+test "structured output and the advisor model reach the CLI's flags" {
+    let s = LaunchSpec { profile_id: "claude", json_schema: r#"{"type":"object"}"#, advisor_model: .Some("claude-opus-5-5") }
+    let a = std.text.join(argv(s, .Fresh { session_id: "sid" }), "\n")
+    assert a.contains("--model\nsonnet\n--json-schema\n{\"type\":\"object\"}\n")
+    assert a.contains("--settings\n{\"autoMemoryEnabled\":false,\"autoDreamEnabled\":false,\"skipWebFetchPreflight\":false,\"advisorModel\":\"claude-opus-5-5\"}")
+    assert !std.text.join(argv(LaunchSpec { profile_id: "claude" }, .Fresh { session_id: "sid" }), "\n").contains("--json-schema")
+    // A schema is part of the launch key.
+    assert launch_key(s) != launch_key(LaunchSpec { json_schema: "", ..s.clone() })
+}

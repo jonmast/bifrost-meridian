@@ -16,7 +16,10 @@ A reimplementation of the Meridian Upstream (Claude Code as an Anthropic Message
 
 ## Requests
 
-A `/v1/messages` request runs on a worker of the server's worker lane (`BodyPlan.Worker`), so parsing a large body or waiting for a process never blocks the reactor. The worker parses and plans the request, waits for its session, a process and a `MERIDIAN_MAX_CONCURRENT` permit, then either hands a streaming reply to the reactor or polls the turn itself and answers one JSON message.
+A `/v1/messages` request runs on a worker of the server's worker lane (`BodyPlan.Worker`), so parsing a large body never blocks the reactor. The worker parses, validates and plans the request (every `400` comes before any header). Then:
+
+- **A streaming request** gets its `200` and SSE head at once, as Meridian answered. The reactor waits for its session, a process and a `MERIDIAN_MAX_CONCURRENT` permit, sending `: ping` (one at once, then every 15 s), and then streams the turn.
+- **A non-streaming request** waits on the worker, polls the turn itself, and answers one JSON message.
 
 ### Adapters and session keys
 
@@ -58,6 +61,14 @@ A `/v1/messages` request runs on a worker of the server's worker lane (`BodyPlan
   - OpenCode and generic clients with more than `MERIDIAN_DEFER_TOOL_THRESHOLD` (15) tools, and none marked `defer_loading`, defer all but `read`, `write`, `edit`, `bash`, `glob` and `grep` behind ToolSearch.
   - A client that marks tools `defer_loading` defers exactly those.
   - Anthropic server tools (`web_search_*`, `web_fetch_*`) are refused with Meridian's `400`.
+- **Tool input repair** (Meridian's `normalizeToolInput`). A client tool call whose schema declares a number, integer, boolean, object or array field, or any call to `task`, has its streamed input held until the block ends and sent in one delta, repaired:
+  - a string where the schema declares a number, integer, boolean, object or array is converted when unambiguous, nested fields included;
+  - with a required field missing, `snake_case` and `camelCase` keys are renamed to the schema's;
+  - `task`'s `subagent_type` resolves to an agent name (`Explore` → `explore`, `general-purpose` → `general`).
+
+  The CLI keeps the model's own input. The pool's digest reads tool_use ids, not inputs, so the next request still continues.
+- **Task agents.** For OpenCode and generic clients, the agents a `task` tool describes (else its `subagent_type` enum), with Meridian's defaults (`build`, `plan`, `explore`, `general`), Title-Case variants and `general-purpose`, are named in Meridian's note at the end of the client prompt ("IMPORTANT: When using the task/Task tool, the subagent_type parameter must be one of these exact values …").
+- **Structured output.** `output_config.format` (`json_schema` with an object schema, validated with Meridian's messages; never with tools) becomes `--json-schema`, a root `$schema` dropped. The turn's events stay hidden, and the reply is the CLI's `structured_output` as one text block (streamed as a synthetic message, or as JSON). Without a `structured_output` the request fails with `500`. Such a reply's digest doesn't match the client's echo, so the next turn forks or replays.
 - **Advisor.** An `advisor_*` tool is removed from the tools and its `model` becomes the CLI's `advisorModel` setting (in `--settings`).
 - **Pi tool changes.**
   - `tool_addition` and `tool_removal` blocks in `system` messages apply in transcript order, as `meridian/patch-client-tool-changes.mjs` does.
@@ -119,7 +130,7 @@ Ignored: `anthropic-beta`, `anthropic-version`, `x-meridian-profile` (the first 
   | 499 | `request_cancelled` | The client left; its turn is interrupted (telemetry only: nothing reaches the client). |
   | 500 | `api_error` | The CLI couldn't start, no profile is configured, or an unclassified CLI error (its text). |
   | 502 | `api_error` | The CLI exited unexpectedly, or the API had a server error. |
-  | 503 | `overloaded_error` / `api_error` | No process or permit within the queue wait (`retry_after: 5`), shutting down (`x-meridian-draining: 1`), the API overloaded, or the CLI stopped by a signal (exit 143/137). The worker lane also sheds requests past 1024 in flight with a plain `503` and `Retry-After: 5`. |
+  | 503 | `overloaded_error` / `api_error` | No process or permit within the queue wait (`retry_after: 5`; for a stream, an error frame after its `200`, and the row still says 503), shutting down (`x-meridian-draining: 1`), the API overloaded, or the CLI stopped by a signal (exit 143/137). The worker lane also sheds requests past 1024 in flight with a plain `503` and `Retry-After: 5`. |
   | 504 | `upstream_timeout` / `timeout_error` | No output for `MERIDIAN_UPSTREAM_IDLE_MS`, or the CLI reported a timeout. |
 
 ## Claude Code processes (`cc/`)
@@ -141,7 +152,8 @@ Ignored: `anthropic-beta`, `anthropic-version`, `x-meridian-profile` (the first 
   - A request that answers only some of them, or sends text instead, gets a `400`.
 - **Busy sessions and a full pool:**
   - A session whose process is mid-turn (or stopping) answers `SessionBusy`. A request also needs a free slot and one of `MERIDIAN_MAX_CONCURRENT` permits.
-  - The worker retries every 20 ms, woken by the pool's generation, for up to `BLOOD_MERIDIAN_QUEUE_WAIT_MS`, then answers `503`.
+  - A non-streaming request's worker retries every 20 ms; a stream retries on the reactor whenever it wakes (a slot or permit freed, events, or its 5 s tick). Either way the history is normalized once, up front.
+  - Past `BLOOD_MERIDIAN_QUEUE_WAIT_MS`, a non-streaming request gets a `503`, and a stream an `overloaded_error` frame.
   - A full pool stops the least recently used idle process (an idle one-shot's first), else a parked one; never a running one, nor a waiting child's parent.
 - **Lifecycle.**
   - An unused process stops after `BLOOD_MERIDIAN_PROCESS_IDLE_SECONDS`.
@@ -149,6 +161,7 @@ Ignored: `anthropic-beta`, `anthropic-version`, `x-meridian-profile` (the first 
   - Stopping interrupts the process's turn or parked calls, closes stdin, waits, then kills its process group (grandchildren included).
   - A process that exits fails its turn, and its session forks from disk next time. A fork that dies before answering drops its saved point, so the next try replays.
   - A client that leaves (streaming or not) interrupts its turn.
+  - **One-off children:** a child session's turn with nothing to resume (no saved point of its own and none of its parent's used, e.g. OpenCode's `generate` or `summary` with a session id) stops its process once the turn ends idle. The process keeps its saved point, so a later turn of that child forks. A child that parks on tool calls keeps its process until it ends idle.
   - `/health` reports the counts as `processes`.
 - **Saved points:** kept in memory, at most 64 per session and 4096 in all. Retention prunes them per session, so after a restart a session replays once.
 - **No polling:**
@@ -180,6 +193,9 @@ A stream that failed after its 200 is recorded with the error's status, so Sexta
 - **Token-health alerts.** After each successful turn, Meridian's `detectTokenAnomalies` compares the row with the previous successful row of the same CLI session (`context_spike`, `cache_miss`, `output_explosion`).
   - `cache_miss` fires on a resumed turn with a cache hit rate of at most 5%: `warn` with no previous row, `error` with one.
   - Each anomaly goes to stderr as `[PROXY] <requestId> TOKEN ALERT|TOKEN WARN: <detail>`, and to `/telemetry/logs` in category `token` as `<requestId> <type>: <detail>`, the form Sextant keeps.
+- **What changes for Sextant.**
+  - `sdkSessionId` is the session's CLI session, and it stays the same across continued turns: Meridian forked a new one every turn. More turns now have a previous row, so `cache_miss` alerts that were mostly `warn` become `error`, and `context_spike` and `output_explosion`, which need a previous row, can now fire.
+  - `adapter` is `generic` for Hermes and other unrecognised clients, where Meridian said `opencode`.
 - **Log lines.** Each routed request also logs Meridian's request line (`[PROXY] <id> adapter=… model=… stream=… tools=… lineage=… session=… …`) on stderr and as a `session` log entry, plus `[PROXY] <id> usage: …` on success.
 
 ## Retention
@@ -201,12 +217,14 @@ This replaces the chart's Node `retention` sidecar.
 | Routing | By session key, not by Meridian's durable lineage store. A parked process accepts only all of its results (`400` otherwise) where Meridian replayed. Children (`#<source>`) never share their parent's process. |
 | Cache TTL | 5m only for subagent and compaction requests. `x-meridian-cache-ttl: 5m` and Oh My Pi side calls, which Meridian 1.101 pins to 5m, keep the default. |
 | JSON usage | The non-streaming body keeps `cache_creation` (the 5m/1h split); Bifrost and Sextant read it. |
-| `generic` adapter | Clients Meridian served as `opencode` by default report `generic`; opencode-scrub still runs on them. |
+| `generic` adapter | Clients Meridian served as `opencode` by default report `generic`; opencode-scrub and the Task-agent note still apply to them. |
+| `sdkSessionId` | Stable across a session's continued turns (Meridian's changed every turn), which shifts Sextant's token alerts (see Telemetry). |
+| Queued streams | A stream gets its `200` before it waits, as in Meridian, but its first `: ping` goes out at once rather than after 15 s. |
 | Child environment | An allowlist: no `MERIDIAN_*` variable, `MERIDIAN_PROFILES` or API key reaches the CLI. |
 | Retention | Built in (no Node sidecar). |
 | Fork points | In memory: after a restart each session replays once. |
 | Telemetry | Request lines add `route=` and `key=`. `proxyOverheadMs` is 0 and `sdkQueueWaitMs` is 0 (waits are in `queueWaitMs`). |
-| Not implemented | Structured output (`output_config.format`), task budgets, `MERIDIAN_ENFORCE_MAX_TOKENS`, the "Files changed" summary (off in this deployment), profile pinning and multi-profile routing, `MERIDIAN_DEFAULT_*_MODEL`, the internal retries (rate-limit backoff, `[1m]` fallback, resume refusals), silent-turn recovery, the repeated-stall ceiling, OpenCode's Task-agent note, CORS, and the routes `/metrics`, `/livez`, `/readyz`, `/inflight`, `/drain`, `/v1/sessions/*`, `/v1/usage/*` and `/v1/messages/count_tokens` (404). |
+| Not implemented | Task budgets, `MERIDIAN_ENFORCE_MAX_TOKENS`, the "Files changed" summary (off in this deployment), profile pinning and multi-profile routing, `MERIDIAN_DEFAULT_*_MODEL`, the internal retries (rate-limit backoff, `[1m]` fallback, resume refusals), silent-turn recovery, the repeated-stall ceiling, registering Task agents with the CLI (they only feed the note and alias resolution; the CLI's Agent tool is disabled anyway), CORS, and the routes `/metrics`, `/livez`, `/readyz`, `/inflight`, `/drain`, `/v1/sessions/*`, `/v1/usage/*` and `/v1/messages/count_tokens` (404). |
 
 ## Build, test, run
 
@@ -236,7 +254,7 @@ The image builds with `BLOOD_CPU=generic`, since some nodes have no AVX2 and Blo
 | `MERIDIAN_IDLE_TIMEOUT_SECONDS` | `120` | How long a connection may take to send a request. |
 | `MERIDIAN_UPSTREAM_IDLE_MS` | `90000` | A turn fails after this long without output from its process. |
 | `BLOOD_MERIDIAN_CLAUDE_PATH` | `/usr/local/bin/claude` | The Claude Code CLI. |
-| `BLOOD_MERIDIAN_WARM_PROCESSES` | `8` | Most Claude Code processes alive at once. |
+| `BLOOD_MERIDIAN_WARM_PROCESSES` | `max(8, MERIDIAN_MAX_CONCURRENT)` | Most Claude Code processes alive at once. Parked processes hold slots, so a cap below `MERIDIAN_MAX_CONCURRENT` would leave turns waiting. |
 | `BLOOD_MERIDIAN_PROCESS_IDLE_SECONDS` | `600` | An idle or parked process is stopped after this long unused. |
 | `MERIDIAN_CONFIG_DIR` | `$HOME/.config/meridian` | Each profile's `CLAUDE_CONFIG_DIR` is `<this>/profiles/<id>`, as in Meridian; the FIFOs go under `<this>/run`. |
 | `MERIDIAN_WORKDIR` | empty | The CLI's working directory (it names the transcript directory); empty inherits ours. |
@@ -287,5 +305,6 @@ These can only be confirmed against the real CLI and a real model:
 - **Forking:** a compaction child can fork its parent's transcript while the parent's process is alive (`--resume-session-at` should cut it at the saved entry).
 - **Usage:** the real API's `message_start` and `message_delta` carry the 5m/1h split and `iterations`, which pass through untouched.
 - **Errors:** the CLI's synthetic messages, `rate_limit_event` (`resetsAt` in seconds) and `api_retry` give the text `classify` expects. Crash reasons carry no exit code yet, so exits 143 and 137 map to `503` only when the text names them.
+- **Structured output:** the CLI registers its StructuredOutput tool and emits `structured_output` under `--tools ""`, as it did through the SDK.
 - **ToolSearch:** deferral with our MCP server (`_meta["anthropic/alwaysLoad"]` on core tools) behaves as it did through the SDK.
 - **Billing:** the `sdk-ts` entrypoint keeps billing as Meridian's children were billed.

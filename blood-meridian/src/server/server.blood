@@ -34,7 +34,7 @@ pub fn server_config(s: blood_meridian.config.Settings) -> http.ServerConfig {
     }
 }
 
-pub layer Exchange.Meridian(settings: blood_meridian.config.Settings): http.Exchange needs { blood_meridian.telemetry.Telemetry, blood_meridian.cc.Pool, Flights, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub layer Exchange.Meridian(settings: blood_meridian.config.Settings): http.Exchange needs { blood_meridian.telemetry.Telemetry, blood_meridian.cc.Pool, Flights, Bell, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ROUTE_ROOT)?
         b.add(.Get, "/health", ROUTE_HEALTH)?

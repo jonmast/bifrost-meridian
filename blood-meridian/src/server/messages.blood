@@ -1,6 +1,7 @@
-/// `POST /v1/messages`: a worker parses the request, plans it, waits for the session, a process and
-/// a `MERIDIAN_MAX_CONCURRENT` permit, then either streams the turn (the reactor pulls its events)
-/// or answers the whole message as JSON. Every request writes one telemetry row.
+/// `POST /v1/messages`: a worker parses the request and plans it. A streaming request then gets its
+/// `200` and SSE head at once, and the reactor waits for its session, a process and a
+/// `MERIDIAN_MAX_CONCURRENT` permit while pinging, then pulls its events; a non-streaming one waits
+/// on the worker and is answered as one JSON message. Every request writes one telemetry row.
 namespace blood_meridian.server
 
 /// How often a waiting worker looks again for its session, a process or a permit (the pool's
@@ -9,7 +10,21 @@ pub const WAIT_STEP_MS: u64 = 20
 /// How often a non-streaming worker polls its turn.
 pub const POLL_STEP_MS: u64 = 10
 
-/// One request in flight, from its acquired turn to its telemetry row.
+/// A request still waiting for its session's turn, a process or a permit.
+pub struct Queue {
+    pub req: blood_meridian.cc.TurnRequest,
+    pub msgs: Vec<blood_meridian.cc.ClientMsg>,
+    pub hashes: Vec<str>,
+    /// Monotonic ns past which it is refused.
+    pub deadline: u64,
+    pub wait_ms: u64,
+    pub max_concurrent: u64,
+    /// What the request line logs once it starts.
+    pub plan: blood_meridian.adapt.Plan,
+    pub message_count: u64,
+}
+
+/// One request in flight, from its arrival to its telemetry row.
 pub struct Flight {
     pub turn: u64 = 0,
     pub stream: bool = false,
@@ -19,6 +34,10 @@ pub struct Flight {
     pub started_ns: u64 = 0,
     pub first_ns: u64 = 0,
     pub last_write_ns: u64 = 0,
+    /// It holds a `MERIDIAN_MAX_CONCURRENT` permit.
+    pub permit: bool = false,
+    /// Set until its turn starts.
+    pub queued: Option<Queue> = .None,
 }
 
 /// Where a request is, keyed by the reactor's request id.
@@ -210,7 +229,7 @@ pub layer ServerWake: blood_meridian.cc.Wake needs { Bell } {
 }
 
 /// The `WorkerLane` handler: every `BodyPlan.Worker` route is `/v1/messages`.
-pub layer MessagesWorker(settings: blood_meridian.config.Settings): http.WorkerHandler needs { blood_meridian.cc.Pool, Flights, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub layer MessagesWorker(settings: blood_meridian.config.Settings): http.WorkerHandler needs { blood_meridian.cc.Pool, Flights, Bell, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         handle_messages(settings, meta.request_id, req)
     }
@@ -263,9 +282,74 @@ pub fn invalid(message: str) -> blood_meridian.api.Failure {
     blood_meridian.api.Failure { status: 400, kind: "invalid_request_error", message: message.clone() }
 }
 
+/// Gives a permit back, and rings the reactor so a stream waiting for one tries again.
+priv fn release_permit() needs { Flights, Bell } {
+    Flights.release()
+    Bell.ring()
+}
+
+/// What one attempt to start a queued request came to.
+pub enum Step {
+    Started { turn: u64, slot: u64, route: blood_meridian.cc.Route },
+    Wait,
+    Fail { failure: blood_meridian.api.Failure },
+}
+
+/// Tries once to take a permit and start the request's turn; past its deadline, refuses it.
+priv fn try_start(mut f: Flight) -> Step needs { blood_meridian.cc.Pool, Flights, Bell, std.sys.Clock } {
+    let .Some(q) = std.mem.replace(mut f.queued, .None) else { return .Wait }
+    if !f.permit { f.permit = Flights.reserve(q.max_concurrent) }
+    if f.permit {
+        match blood_meridian.cc.Pool.acquire_prepared(q.req, q.msgs, q.hashes) {
+            .Started { turn, slot, route } => {
+                f.queued = .Some(q)
+                return .Started { turn, slot, route }
+            },
+            .SessionBusy | .Full => {},
+            .Invalid { reason } => {
+                f.permit = false
+                release_permit()
+                return .Fail { failure: invalid(reason) }
+            },
+            .Closed => {
+                f.permit = false
+                release_permit()
+                return .Fail { failure: blood_meridian.api.Failure { status: 503, kind: "overloaded_error", message: "Meridian is shutting down and is not accepting new requests. Retry against another instance.", retry_after: .Some(5) } }
+            },
+        }
+    }
+    if std.sys.Clock.now() > q.deadline {
+        let what = if f.permit { "a free Claude Code process or this session's running turn" } else { "a MERIDIAN_MAX_CONCURRENT permit" }
+        if f.permit {
+            f.permit = false
+            release_permit()
+        }
+        return .Fail { failure: blood_meridian.api.Failure { status: 503, kind: "overloaded_error", message: "Timed out after ${q.wait_ms} ms waiting for $what. Retry shortly.", retry_after: .Some(5) } }
+    }
+    f.queued = .Some(q)
+    .Wait
+}
+
+/// The turn started: its row learns how it was routed, and the request line is logged.
+priv fn begin_turn(mut f: Flight, turn: u64, slot: u64, route: blood_meridian.cc.Route) needs { blood_meridian.cc.Pool, Flights, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    let .Some(q) = std.mem.replace(mut f.queued, .None) else { return }
+    let sid = if blood_meridian.cc.Pool.slot_info(slot) is .Some(info) { info.session_id } else { "" }
+    f.row.sdk_session_id = if sid.is_empty() { .None } else { .Some(sid.clone()) }
+    let (resume, lineage) = lineage_of(route)
+    f.row.is_resume = resume
+    f.row.lineage_type = .Some(lineage)
+    f.row.queue_wait_ms = ms(now - f.arrival_ns)
+    f.row.session_queue_wait_ms = .Some(ms(now - f.arrival_ns))
+    f.row.sdk_queue_wait_ms = .Some(0.0)
+    f.turn = turn
+    f.started_ns = now
+    log_request(q.max_concurrent, q.plan, f.stream, q.message_count, f.row, route, sid, (now - f.arrival_ns) / 1_000_000)
+}
+
 /// Runs one Messages request on a worker (or inline, without a worker lane).
 pub fn handle_messages(settings: blood_meridian.config.Settings, id: u64, req: http.Request) -> http.Outcome
-    needs { blood_meridian.cc.Pool, Flights, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { blood_meridian.cc.Pool, Flights, Bell, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     let arrival = std.sys.Clock.now()
     let rid = request_id_of(req)
@@ -291,6 +375,11 @@ pub fn handle_messages(settings: blood_meridian.config.Settings, id: u64, req: h
     if plan.spec.profile_id.is_empty() {
         return refuse(id, move row, arrival, blood_meridian.api.Failure { status: 500, kind: "api_error", message: "No Claude profile is configured (MERIDIAN_PROFILES)" })
     }
+    // Normalized once here: a waiting request retries without parsing its history again.
+    let .Some(msgs) = blood_meridian.cc.normalize(body.messages) else {
+        return refuse(id, move row, arrival, invalid("messages must be an array of {role, content} objects"))
+    }
+    let hashes = blood_meridian.cc.chain(msgs)
     let turn_req = blood_meridian.cc.TurnRequest {
         spec: plan.spec.clone(),
         messages: body.messages.clone(),
@@ -299,71 +388,59 @@ pub fn handle_messages(settings: blood_meridian.config.Settings, id: u64, req: h
         replay_budget: plan.replay_budget,
         detached: plan.session.detached,
     }
-
-    // Wait for a permit, the session's turn and a process, within the queue wait.
-    let deadline = arrival + settings.queue_wait_ms * 1_000_000
-    let permit = false
-    let started: Option<(u64, u64, blood_meridian.cc.Route)> = .None
+    let tr = blood_meridian.api.Translator {
+        model: body.model.clone(),
+        tool_names: plan.tool_names.clone(),
+        building: !body.stream,
+        schemas: plan.tool_schemas.clone(),
+        agents: plan.agents.clone(),
+        structured: plan.structured,
+    }
+    let f = Flight {
+        stream: body.stream,
+        tr,
+        row,
+        arrival_ns: arrival,
+        queued: .Some(Queue {
+            req: turn_req,
+            msgs,
+            hashes,
+            deadline: arrival + settings.queue_wait_ms * 1_000_000,
+            wait_ms: settings.queue_wait_ms,
+            max_concurrent: settings.max_concurrent,
+            plan,
+            message_count: body.message_count,
+        }),
+    }
     loop {
         if Flights.gone(id) {
-            if permit { Flights.release() }
-            return cancelled(id, move row, arrival)
+            if f.permit { release_permit() }
+            return cancelled(id, f.row.clone(), arrival)
         }
-        if !permit { permit = Flights.reserve(settings.max_concurrent) }
-        if permit {
-            match blood_meridian.cc.Pool.acquire(turn_req) {
-                .Started { turn, slot, route } => {
-                    started = .Some((turn, slot, route))
-                    break
-                },
-                .SessionBusy | .Full => {},
-                .Invalid { reason } => {
-                    Flights.release()
-                    return refuse(id, move row, arrival, invalid(reason))
-                },
-                .Closed => {
-                    Flights.release()
-                    return refuse(id, move row, arrival, blood_meridian.api.Failure { status: 503, kind: "overloaded_error", message: "Meridian is shutting down and is not accepting new requests. Retry against another instance.", retry_after: .Some(5) })
-                },
-            }
-        }
-        if std.sys.Clock.now() > deadline {
-            if permit { Flights.release() }
-            let what = if permit { "a free Claude Code process or this session's running turn" } else { "a MERIDIAN_MAX_CONCURRENT permit" }
-            return refuse(id, move row, arrival, blood_meridian.api.Failure { status: 503, kind: "overloaded_error", message: "Timed out after ${settings.queue_wait_ms} ms waiting for $what. Retry shortly.", retry_after: .Some(5) })
+        match try_start(mut f) {
+            .Started { turn, slot, route } => {
+                begin_turn(mut f, turn, slot, route)
+                break
+            },
+            .Fail { failure } => return refuse(id, f.row.clone(), arrival, failure),
+            .Wait => {
+                // A stream answers 200 now and waits on the reactor, pinging, as Meridian's did.
+                if f.stream { break }
+            },
         }
         sleep_ms(WAIT_STEP_MS)
     }
-    let .Some((turn, slot, route)) = started else { return http.Outcome.Abort }
-    let now = std.sys.Clock.now()
-    let sid = if blood_meridian.cc.Pool.slot_info(slot) is .Some(info) { info.session_id } else { "" }
-    row.sdk_session_id = if sid.is_empty() { .None } else { .Some(sid.clone()) }
-    let (resume, lineage) = lineage_of(route)
-    row.is_resume = resume
-    row.lineage_type = .Some(lineage)
-    row.queue_wait_ms = ms(now - arrival)
-    row.session_queue_wait_ms = .Some(ms(now - arrival))
-    row.sdk_queue_wait_ms = .Some(0.0)
-    log_request(settings, plan, body.stream, body.message_count, row, route, sid, (now - arrival) / 1_000_000)
-    let f = Flight {
-        turn,
-        stream: body.stream,
-        tr: blood_meridian.api.Translator { model: body.model.clone(), tool_names: plan.tool_names.clone(), building: !body.stream },
-        row,
-        arrival_ns: arrival,
-        started_ns: now,
-        last_write_ns: now,
-    }
-    if body.stream {
+    if f.stream {
         if move Flights.attach(id, f) is .Some(back) {
-            blood_meridian.cc.Pool.cancel(turn)
-            Flights.release()
             let left = back
+            if left.turn != 0 { blood_meridian.cc.Pool.cancel(left.turn) }
+            if left.permit { release_permit() }
             finish_row(mut left, 499, .Some("request_cancelled"))
             return http.Outcome.Abort
         }
         return http.Outcome.Pull { head: http.ResponseHead.sse(), flight: http.FlightId.new(id) }
     }
+    let sid: str = if f.row.sdk_session_id is .Some(x) { x.clone() } else { "" }
     answer_json(id, f, sid)
 }
 
@@ -395,7 +472,7 @@ pub fn route_name(route: blood_meridian.cc.Route) -> str {
 }
 
 /// Meridian's request line, on stderr and as a `session` log entry.
-priv fn log_request(settings: blood_meridian.config.Settings, plan: blood_meridian.adapt.Plan, stream: bool, message_count: u64, row: blood_meridian.telemetry.RequestMetric, route: blood_meridian.cc.Route, sid: str, wait_ms: u64) needs { Flights, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Stdio } {
+priv fn log_request(max_concurrent: u64, plan: blood_meridian.adapt.Plan, stream: bool, message_count: u64, row: blood_meridian.telemetry.RequestMetric, route: blood_meridian.cc.Route, sid: str, wait_ms: u64) needs { Flights, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Stdio } {
     let line = "${row.request_id} adapter=${plan.adapter.name()}"
     if plan.source is .Some(s) { line.push(" source=$s") }
     line.push(" profile=${plan.spec.profile_id} model=${plan.spec.model} stream=$stream tools=${plan.tool_count}")
@@ -403,7 +480,7 @@ priv fn log_request(settings: blood_meridian.config.Settings, plan: blood_meridi
     let session = if route is .Continued | .Forked { short } else { "new" }
     line.push(" lineage=${row.lineage_type ?? "new"} session=$session route=${route_name(route)}")
     if plan.agent_mode is .Some(m) { line.push(" agent=$m") }
-    line.push(" key=${plan.session.key} sdkActive=${Flights.permits()}/${settings.max_concurrent} sdkQueued=0 sessionWait=${wait_ms}ms msgCount=$message_count")
+    line.push(" key=${plan.session.key} sdkActive=${Flights.permits()}/$max_concurrent sdkQueued=0 sessionWait=${wait_ms}ms msgCount=$message_count")
     std.sys.Stdio.eprintln("[PROXY] $line")
     blood_meridian.telemetry.log(.Info, .Session, .Some(row.request_id.clone()), line)
 }
@@ -417,7 +494,12 @@ pub fn finish_row(mut f: Flight, status: u64, move error: Option<str>) needs { b
     row.status = status
     row.error = error
     if f.first_ns > 0 { row.ttfb_ms = .Some(ms(f.first_ns - f.started_ns)) }
-    row.upstream_duration_ms = ms(now - f.started_ns)
+    if f.started_ns > 0 {
+        row.upstream_duration_ms = ms(now - f.started_ns)
+    } else {
+        // It never started: all of its time was spent waiting.
+        row.queue_wait_ms = ms(now - f.arrival_ns)
+    }
     row.total_duration_ms = ms(now - f.arrival_ns)
     row.content_blocks = f.tr.content_blocks
     row.text_events = if f.stream { f.tr.text_events } else { 0 }
@@ -471,16 +553,25 @@ priv fn advance(mut f: Flight, mut out: Vec<blood_meridian.api.ClientEvent>) -> 
     ending
 }
 
-/// Pulls a streaming flight's next frames (on the reactor).
-pub fn pull_flight(id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { blood_meridian.cc.Pool, Flights, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Stdio } {
+/// Pulls a streaming flight's next frames (on the reactor). A flight still waiting tries to start
+/// its turn each time the reactor wakes (a slot or permit freed, or its 5 s tick).
+pub fn pull_flight(id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { blood_meridian.cc.Pool, Flights, Bell, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Stdio } {
     let .Some(f) = Flights.take(id) else { return .Done }
     let events: Vec<blood_meridian.api.ClientEvent> = []
-    let ending = advance(mut f, mut events)
+    let ending: Option<blood_meridian.api.Ending> = .None
+    if f.queued.is_some() {
+        match try_start(mut f) {
+            .Started { turn, slot, route } => begin_turn(mut f, turn, slot, route),
+            .Fail { failure } => ending = .Some(.Error { failure }),
+            .Wait => {},
+        }
+    }
+    if ending.is_none() && f.queued.is_none() { ending = advance(mut f, mut events) }
     if move ending is .Some(e) {
         let (status, error) = outcome_of(e)
         f.tr.finish(e, mut events)
         write_frames(events, mut out)
-        Flights.release()
+        if f.permit { release_permit() }
         finish_row(mut f, status, error)
         Flights.finish(id)
         return .Done
@@ -505,26 +596,27 @@ priv fn write_frames(events: [blood_meridian.api.ClientEvent], mut out: std.byte
     }
 }
 
-/// `on_close`: a stream the client left mid-turn interrupts its turn and records `499`.
-pub fn close_flight(id: u64) needs { blood_meridian.cc.Pool, Flights, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Stdio } {
+/// `on_close`: a stream the client left mid-turn (or while waiting) interrupts its turn and records
+/// `499`.
+pub fn close_flight(id: u64) needs { blood_meridian.cc.Pool, Flights, Bell, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Stdio } {
     let .Some(f) = Flights.close(id) else { return }
-    blood_meridian.cc.Pool.cancel(f.turn)
-    Flights.release()
+    if f.turn != 0 { blood_meridian.cc.Pool.cancel(f.turn) }
+    if f.permit { release_permit() }
     finish_row(mut f, 499, .Some("request_cancelled"))
 }
 
 /// A non-streaming turn: polled on the worker until it ends, then answered as one JSON message.
-priv fn answer_json(id: u64, move f: Flight, sid: str) -> http.Outcome needs { blood_meridian.cc.Pool, Flights, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Stdio } {
+priv fn answer_json(id: u64, move f: Flight, sid: str) -> http.Outcome needs { blood_meridian.cc.Pool, Flights, Bell, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Stdio } {
     loop {
         if Flights.gone(id) {
             blood_meridian.cc.Pool.cancel(f.turn)
-            Flights.release()
+            release_permit()
             finish_row(mut f, 499, .Some("request_cancelled"))
             return http.Outcome.Abort
         }
         let events: Vec<blood_meridian.api.ClientEvent> = []
         if move advance(mut f, mut events) is .Some(e) {
-            Flights.release()
+            release_permit()
             let (status, error) = outcome_of(e)
             let res: http.Response = match e {
                 .Reply { stop, result_text } => {

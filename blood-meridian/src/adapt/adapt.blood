@@ -686,6 +686,29 @@ pub struct Plan {
     /// Client tool names, for telling them from internal tool calls in the reply.
     pub tool_names: Vec<str> = [],
     pub replay_budget: u64 = 0,
+    /// The client tools' input schemas, by name, for repairing streamed inputs.
+    pub tool_schemas: Vec<(str, std.json.Value)> = [],
+    /// OpenCode's Task agents (`agent_names`), for `subagent_type` aliases.
+    pub agents: Vec<str> = [],
+    /// Structured output: the reply is the CLI's `structured_output` as one JSON text block.
+    pub structured: bool = false,
+}
+
+/// Meridian's `parseOutputFormat`: `output_config.format` as the CLI's `--json-schema`, or empty when
+/// absent. Only `json_schema` with an object schema is accepted, never together with tools, and a
+/// root `$schema` is dropped (other dialect URIs make the model fail to submit its result).
+pub fn output_schema(body: std.json.Value) -> str fails { Invalid } {
+    let .Some(oc) = body.get_view("output_config") else { return "" }
+    if !oc.is_object() { fail Invalid { message: "output_config: Expected an object" } }
+    let .Some(format) = oc.get_view("format") else { return "" }
+    if !format.is_object() { fail Invalid { message: "output_config.format: Expected an object" } }
+    if str_of(format, "type") != "json_schema" { fail Invalid { message: "output_config.format.type: Only 'json_schema' is supported" } }
+    let .Some(schema) = format.get_view("schema") else { fail Invalid { message: "output_config.format.schema: Expected a JSON Schema object" } }
+    if !schema.is_object() { fail Invalid { message: "output_config.format.schema: Expected a JSON Schema object" } }
+    if body.get_view("tools") is .Some(t) && t.is_array() && t.len() > 0 {
+        fail Invalid { message: "output_config.format: Cannot be combined with tools" }
+    }
+    rewrite_object(schema, [], [r"$schema"])
 }
 
 pub fn plan(s: blood_meridian.config.Settings, h: Headers, req: Request) -> Plan fails { Invalid } {
@@ -719,11 +742,23 @@ pub fn plan(s: blood_meridian.config.Settings, h: Headers, req: Request) -> Plan
     if advisor.is_none() { advisor = advisor_model(tools) }
     tools = strip_advisor(tools)
     let defs = tool_defs(a, tools, s.defer_tool_threshold)
+    let json_schema = output_schema(body)?
+    let schemas: Vec<(str, std.json.Value)> = []
+    for t in tools {
+        let n = str_of(t, "name")
+        if n.is_empty() { continue }
+        schemas.retain { e => e.0 != n }
+        if t.get_view("input_schema") is .Some(x) { schemas.push((n, x.to_owned())) }
+    }
+    // OpenCode's Task agents: Meridian's opencode transform, which generic clients got too.
+    let agents: Vec<str> = if a == Adapter.Pi { [] } else { agent_names(tools) }
 
     let source = request_source(h)
     let is_subagent_one_shot = a != Adapter.Pi && source is .Some(src) && (src == "subagent-title" || src == "subagent-summary")
     let system_raw = system_text(field(body, "system"))
-    let client = scrubbed_system(a, system_raw, s.opencode_scrub_minimal)
+    // The adapter's note goes in before the scrubs, as in Meridian's pipeline.
+    let with_note = if agents.is_empty() { system_raw.clone() } else if system_raw.is_empty() { agent_note(agents) } else { "$system_raw\n\n${agent_note(agents)}" }
+    let client = scrubbed_system(a, with_note, s.opencode_scrub_minimal)
     let sdk_cwd = if s.workdir.is_empty() { s.proxy_cwd.clone() } else { s.workdir.clone() }
     let cwd = cwd_note(sdk_cwd, client_cwd(a, system_raw))
     let scratch = if s.scratchpad_note { SCRATCHPAD_NOTE } else { "" }
@@ -764,6 +799,7 @@ pub fn plan(s: blood_meridian.config.Settings, h: Headers, req: Request) -> Plan
         cwd: s.workdir.clone(),
         effort: effort(h, body),
         advisor_model: advisor,
+        json_schema: json_schema.clone(),
     }
     Plan {
         adapter: a,
@@ -776,6 +812,9 @@ pub fn plan(s: blood_meridian.config.Settings, h: Headers, req: Request) -> Plan
         deferred,
         tool_names: names,
         replay_budget: budget,
+        tool_schemas: schemas,
+        agents,
+        structured: !json_schema.is_empty(),
     }
 }
 

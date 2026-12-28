@@ -23,6 +23,7 @@
 #   sleepy:W     touch slow-<pid>.start, then reply W after 6 seconds; the next stdin line (the
 #                interrupt) ends the turn at once with an error result, like the CLI's
 #   cold:W       reply W with usage that read nothing from the cache
+#   slips:N      tools:N, but each call's streamed input carries the number as a string
 # Every control request it receives is appended to fake-<pid>.control.
 # A model named hang-init never gets its initialize answered.
 # Assistant messages come one per content block; the last block's comes after message_stop.
@@ -108,7 +109,7 @@ tool_reply() {
 	while [ $i -le "$1" ]; do
 		id="toolu_${$}_${turn}_$i"
 		ev '{"type":"content_block_start","index":'"$i"',"content_block":{"type":"tool_use","id":"'"$id"'","name":"mcp__oc__echo","input":{}}}'
-		ev '{"type":"content_block_delta","index":'"$i"',"delta":{"type":"input_json_delta","partial_json":"{\"n\":'"$i"'}"}}'
+		ev '{"type":"content_block_delta","index":'"$i"',"delta":{"type":"input_json_delta","partial_json":"{\"n\":'"$q$i$q"'}"}}'
 		ev '{"type":"content_block_stop","index":'"$i"'}'
 		[ $i -lt "$1" ] && assistant "$mid" '{"type":"tool_use","id":"'"$id"'","name":"mcp__oc__echo","input":{"n":'"$i"'}}' null
 		i=$((i + 1))
@@ -210,6 +211,12 @@ while IFS= read -r line; do
 		tools:*)
 			tool_reply "${text#tools:}"
 			calls "${text#tools:}"
+			;;
+		slips:*)
+			q='\"'
+			tool_reply "${text#slips:}"
+			q=
+			calls "${text#slips:}"
 			;;
 		late:*)
 			tool_reply "${text#late:}"

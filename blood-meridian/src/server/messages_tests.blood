@@ -119,8 +119,14 @@ priv fn send_req_with(port: u16, method: str, path: str, headers: [(str, str)], 
 
 /// Reads until the server closes the connection (or `ms` pass), then closes it.
 priv fn read_res(move conn: Option<std.os.Fd>, ms: u64) -> Res needs { std.sys.Net, std.sys.Clock } {
+    read_rest(move conn, ms, "")
+}
+
+/// `read_res` for a response whose first bytes, `head`, were already read.
+priv fn read_rest(move conn: Option<std.os.Fd>, ms: u64, head: str) -> Res needs { std.sys.Net, std.sys.Clock } {
     let .Some(fd) = conn else { return Res {} }
     let buf = std.bytes.Bytes.new()
+    buf.push_str(head)
     let deadline = std.sys.Clock.now() + ms * 1_000_000
     while std.sys.Clock.now() < deadline {
         let r = try std.sys.Net.recv_upto(fd, mut buf, 1 << 20)
@@ -573,14 +579,83 @@ test "a request that can't get a process within the wait is refused with 503 and
             let ok = with_server(e2e_settings(root, 1_000)) { port =>
                 let hold = send_req(port, "POST", "/v1/messages", oc("A"), body_of("opus", true, [user("hang")], ""))
                 assert poll_until(5_000) { blood_meridian.cc.Pool.counts().busy == 1 }
-                let full = call(port, "POST", "/v1/messages", ocr("B", "full"), body_of("opus", true, [user("say:b")], ""))
+                // Without a stream: the status itself.
+                let full = call(port, "POST", "/v1/messages", ocr("B", "full"), body_of("opus", false, [user("say:b")], ""))
                 assert full.status == 503 && std.text.lower(full.head).contains("retry-after: 5")
                 let err = jv(full.body)
                 assert s_at(err, ["type"]) == "error" && s_at(err, ["error", "type"]) == "overloaded_error" && n_at(err, ["error", "retry_after"]) == 5
+                let fr = row_of(port, "full", 2_000)
+                assert failed_row(fr, 503, "overloaded_error") && s_at(fr, ["mode"]) == "non-stream" && f_at(fr, ["queueWaitMs"]) >= 1_000.0
+                // A stream got its 200 and pings while it waited; the timeout is its error frame.
+                let streamed = call(port, "POST", "/v1/messages", ocr("C", "full-s"), body_of("opus", true, [user("say:c")], ""))
+                assert streamed.status == 200 && streamed.body.starts_with(": ping\n\n")
+                let ev = sse(streamed.body)
+                assert names(ev) == ["error"]
+                assert s_at(jv(ev[0].1), ["error", "type"]) == "overloaded_error" && n_at(jv(ev[0].1), ["error", "retry_after"]) == 5
+                let sr = row_of(port, "full-s", 2_000)
+                assert failed_row(sr, 503, "overloaded_error") && s_at(sr, ["mode"]) == "stream" && f_at(sr, ["queueWaitMs"]) >= 1_000.0
                 close_conn(move hold)
                 assert call(port, "GET", "/health", [], "").status == 200
-                let fr = row_of(port, "full", 2_000)
-                assert failed_row(fr, 503, "overloaded_error") && s_at(fr, ["mode"]) == "stream" && f_at(fr, ["queueWaitMs"]) >= 1_000.0
+                assert poll_until(5_000) { Flights.permits() == 0 }
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+test "a stream waiting for a process answers 200 and pings at once, then is served" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 1, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 20_000)) { port =>
+                let a = send_req(port, "POST", "/v1/messages", oc("A"), body_of("opus", true, [user("sleepy:a")], ""))
+                assert poll_until(5_000) { starts(root) == 1 }
+                let b = send_req(port, "POST", "/v1/messages", ocr("B", "queued"), body_of("opus", true, [user("say:b")], ""))
+                // B's head and first ping arrive while A still holds the only process.
+                let early = read_until(b, ": ping", 5_000)
+                assert early.starts_with("HTTP/1.1 200") && early.contains(": ping")
+                assert blood_meridian.cc.Pool.counts().busy == 1 && starts(root) == 1
+                // A leaves, which frees the process; B is then served.
+                close_conn(move a)
+                let rb = read_rest(move b, 20_000, early)
+                assert streamed_text(sse(rb.body)).starts_with("b from ")
+                let row = row_of(port, "queued", 2_000)
+                assert n_at(row, ["status"]) == 200 && f_at(row, ["queueWaitMs"]) > 0.0
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+test "a one-off child turn gives its process back; a repaired tool input still continues" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 3, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 20_000)) { port =>
+                let first = call(port, "POST", "/v1/messages", oc("G"), body_of("opus", true, [user("say:main")], ""))
+                assert streamed_text(sse(first.body)).starts_with("main from ")
+                let warm = blood_meridian.cc.Pool.counts().warm
+                let gen_headers: Vec<(str, str)> = [("user-agent", "opencode/1.0"), ("x-opencode-session", "G"), ("x-meridian-source", "subagent-generate"), ("x-opencode-agent-mode", "subagent")]
+                let gen = call(port, "POST", "/v1/messages", gen_headers, body_of("opus", true, [user("say:generated")], ""))
+                assert streamed_text(sse(gen.body)).starts_with("generated from ")
+                assert poll_until(5_000) { blood_meridian.cc.Pool.counts().warm == warm }
+
+                // The streamed input `{"n":"1"}` reaches the client as `{"n":1}`, and the next request continues.
+                let r1 = call(port, "POST", "/v1/messages", oc("R"), body_of("opus", true, [user("slips:1")], TOOLS))
+                let ev = sse(r1.body)
+                assert ev.filter { e => e.1.contains("\"partial_json\":\"{\\\"n\\\":1}\"") }.len() == 1
+                assert !r1.body.contains("\\\"1\\\"")
+                let ids = tool_ids(ev)
+                let argv_before = argv_files(root)
+                let r2 = call(port, "POST", "/v1/messages", ocr("R", "slip-2"), body_of("opus", true, [user("slips:1"), tool_turn(ids)], TOOLS))
+                assert streamed_text(sse(r2.body)) == "got r1;" && argv_files(root) == argv_before
+                assert s_at(row_of(port, "slip-2", 2_000), ["lineageType"]) == "continuation"
                 true
             }?
             assert ok

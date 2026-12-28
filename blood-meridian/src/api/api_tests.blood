@@ -192,3 +192,64 @@ test "a reset in the future rounds up to the next second" {
     assert retry_after(429, "", 2_000, 1_000) == Option<u64>.Some(1)
     assert retry_after(429, "", 1_000, 1_000) == Option<u64>.Some(60)
 }
+
+priv fn schema_v(text: str) -> std.json.Value {
+    (try std.json.decode_value_bytes(std.bytes.of_str(text), 64)).ok() ?? std.json.Value.Null
+}
+
+test "a repairable tool input is held to its stop and sent repaired in one delta" {
+    let t = Translator {
+        model: "opus",
+        tool_names: ["read", "task"],
+        schemas: [("read", schema_v(r#"{"properties":{"limit":{"type":"number"},"path":{"type":"string"}}}"#)), ("task", schema_v(r#"{"properties":{"subagent_type":{"type":"string"}}}"#))],
+        agents: ["explore", "Explore"],
+        building: true,
+    }
+    let out = feed(mut t, [
+        START,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"mcp__oc__read","input":{}}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"limit\":\"5\","}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"path\":\"/a\"}"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t2","name":"mcp__oc__task","input":{}}}"#,
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"subagent_type\":\"Explore\"}"}}"#,
+        r#"{"type":"content_block_stop","index":1}"#,
+    ])
+    let deltas = out.filter { e => e.name == "content_block_delta" }
+    assert deltas.len() == 2
+    assert deltas[0].data == r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"limit\":5,\"path\":\"/a\"}"}}"#
+    assert deltas[1].data.contains(r#"{\"subagent_type\":\"explore\"}"#)
+    // The JSON reply carries the repaired input too.
+    let body = t.message_json("tool_use", "m")
+    assert body.contains(r#"{"type":"tool_use","id":"t1","name":"read","input":{"limit":5,"path":"/a"}}"#)
+    // Tools with nothing to repair stream as they come.
+    let plain = Translator { model: "opus", tool_names: ["bash"], schemas: [("bash", schema_v(r#"{"properties":{"command":{"type":"string"}}}"#))] }
+    let passed = feed(mut plain, [
+        START,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t3","name":"mcp__oc__bash","input":{}}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"comm"}}"#,
+    ])
+    assert passed.filter { e => e.name == "content_block_delta" }.len() == 1
+}
+
+test "a structured-output turn answers its structured_output as one text block" {
+    let t = Translator { model: "sonnet", structured: true }
+    let out = feed(mut t, [START, r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"s","name":"StructuredOutput","input":{}}}"#, r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}"#])
+    assert out.is_empty()
+    let raw = r#"{"type":"result","subtype":"success","is_error":false,"structured_output":{"answer":42}}"#
+    let e = t.ending(.Done { result: blood_meridian.cc.ResultMsg {}, raw }, 0)
+    assert e == Ending.Reply { stop: "end_turn", result_text: r#"{"answer":42}"# }
+    t.finish(e, mut out)
+    assert names_of(out) == ["message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"]
+    assert out[0].data.contains("\"model\":\"sonnet\"") && out[2].data.contains(r#""text":"{\"answer\":42}""#)
+    assert out[4].data.contains("\"output_tokens\":7")
+    let missing = Translator { model: "sonnet", structured: true }
+    let m = missing.ending(.Done { result: blood_meridian.cc.ResultMsg {}, raw: "{\"type\":\"result\"}" }, 0)
+    assert m is .Error { failure } && failure.status == 500 && failure.message.starts_with("Structured output was requested")
+}
+
+priv fn names_of(events: [ClientEvent]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in events { out.push(e.name.clone()) }
+    out
+}

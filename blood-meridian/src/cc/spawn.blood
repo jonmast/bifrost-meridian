@@ -100,6 +100,8 @@ pub struct LaunchSpec {
     /// The server-side advisor tool's model, from the client's `advisor_*` tool: the CLI's
     /// `advisorModel` setting.
     pub advisor_model: Option<str> = .None,
+    /// `output_config.format`'s JSON Schema (structured output, `--json-schema`), or empty.
+    pub json_schema: str = "",
 }
 
 /// Identifies processes that can serve each other's sessions: the spec without `effort`.
@@ -145,6 +147,10 @@ pub fn argv(spec: LaunchSpec, start: Start) -> Vec<str> {
     }
     a.push("--model")
     a.push(spec.model.clone())
+    if !spec.json_schema.is_empty() {
+        a.push("--json-schema")
+        a.push(spec.json_schema.clone())
+    }
     if !spec.tools.is_empty() {
         let names: Vec<str> = []
         for t in spec.tools {

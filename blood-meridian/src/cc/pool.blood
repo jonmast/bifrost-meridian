@@ -211,6 +211,10 @@ pub struct Slot {
     pub inbox: Vec<Command> = [],
     /// It serves a detached one-shot: never routed to, stopped after its turn.
     pub detached: bool = false,
+    /// A child session's first turn with nothing to resume (OpenCode's `#generate`, a summary):
+    /// its process stops once the turn ends idle, keeping its saved point, so a one-off child
+    /// doesn't hold a warm slot. A child that parks on tool calls stays until its turn ends idle.
+    pub stop_when_idle: bool = false,
     /// The CLI session of the process this slot's previous occupant still runs until the actor
     /// reports the next spawn: no fork may read that transcript before then.
     pub stopping_sid: str = "",
@@ -434,6 +438,7 @@ pub fn acquire_in(mut s: PoolState, req: TurnRequest, msgs: [ClientMsg], hashes:
         last_used_ns: now,
         inbox,
         detached: req.detached,
+        stop_when_idle: !parent.is_empty() && route is .Fresh | .Replayed,
         stopping_sid,
     }
     s.boxes.insert(turn, TurnBox {})
@@ -552,6 +557,7 @@ pub fn report_in(mut s: PoolState, i: u64, gen: u64, r: Report, now: u64, wall_m
             if s.slots[i].detached { return stop_one_shot(mut s, i) }
             let cp = checkpoint_of(s.slots[i], msg_id, uuid, wall_ms)
             s.add_checkpoint(cp)
+            if s.slots[i].stop_when_idle { return stop_one_shot(mut s, i) }
             s.generation += 1
             true
         },
@@ -792,6 +798,9 @@ pub fn shutdown_in(mut s: PoolState) {
 pub shareable service Pool {
     /// Routes a request's turn and queues it, without waiting.
     fn acquire(req: TurnRequest) -> Acquired
+    /// `acquire` for messages already normalized (`normalize`) and hashed (`chain`), so a caller
+    /// that retries doesn't parse them again.
+    fn acquire_prepared(req: TurnRequest, msgs: Vec<ClientMsg>, hashes: Vec<str>) -> Acquired
     /// Takes the turn's pending events; `true` once its final event has been taken.
     fn poll(turn: u64, mut out: Vec<Event>) -> bool
     /// The client went away: interrupt the turn.
@@ -875,6 +884,18 @@ pub layer Pool.Memory(config: PoolConfig): Pool needs { Wake, std.sys.Clock, std
             return .Invalid { reason: "messages must be an array of {role, content} objects" }
         }
         let hashes = chain(msgs)
+        let sid = new_session_id()
+        let now = std.sys.Clock.now()
+        let wall_ms = blood_meridian.telemetry.now_ms()
+        let got = state.with { mut s => acquire_in(mut s, req, msgs, hashes, sid, now, wall_ms) }
+        if got is .Started { slot, .. } {
+            bells.with { mut b => ring_in(mut b, slot) }
+        }
+        got
+    }
+
+    fn acquire_prepared(req: TurnRequest, msgs: Vec<ClientMsg>, hashes: Vec<str>) -> Acquired {
+        if hashes.len() != msgs.len() + 1 { return .Invalid { reason: "messages and their hashes differ" } }
         let sid = new_session_id()
         let now = std.sys.Clock.now()
         let wall_ms = blood_meridian.telemetry.now_ms()

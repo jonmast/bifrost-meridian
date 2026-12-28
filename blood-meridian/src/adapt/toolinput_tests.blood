@@ -1,0 +1,112 @@
+namespace blood_meridian.adapt
+
+// Cases from Meridian's own tests (passthrough-param-normalization.test.ts,
+// proxy-agent-fuzzy-match.test.ts, proxy-agent-definitions.test.ts); the agent-name orders were
+// produced by running Meridian's agentDefs.ts with bun.
+
+priv fn jv(text: str) -> std.json.Value {
+    (try std.json.decode_value_bytes(std.bytes.of_str(text), 64)).ok() ?? std.json.Value.Null
+}
+
+priv fn norm(input: str, schema: str) -> str {
+    normalize_tool_input(jv(input), .Some(jv(schema)))
+}
+
+test "only tools with repairable declared fields are buffered" {
+    assert !has_repairable_input(.None)
+    assert !has_repairable_input(.Some(jv(r#"{"properties":{"path":{"type":"string"}}}"#)))
+    for t in ["number", "integer", "boolean", "object", "array"] {
+        assert has_repairable_input(.Some(jv("{\"properties\":{\"input\":{\"type\":\"$t\"}}}")))
+    }
+}
+
+test "normalizeToolInput: type slips and snake/camel keys, as Meridian's tests expect" {
+    // Nested slips repaired; unknown fields kept; a declared string never parsed.
+    let schema = r#"{"properties":{"timeout":{"type":"number"},"app":{"type":"object","properties":{"relay":{"type":"boolean"}}},"label":{"type":"string"}},"required":["timeout","app"]}"#
+    assert norm(r#"{"timeout":60,"app":{"relay":"true","extra":"kept"},"label":"{\"literal\":true}"}"#, schema) == r#"{"timeout":60,"app":{"relay":true,"extra":"kept"},"label":"{\"literal\":true}"}"#
+    let file = r#"{"properties":{"filePath":{"type":"string"},"offset":{"type":"number"}},"required":["filePath"]}"#
+    assert norm(r#"{"filePath":"/src/app.ts","offset":0}"#, file) == r#"{"filePath":"/src/app.ts","offset":0}"#
+    let camel = r#"{"properties":{"filePath":{"type":"string"}},"required":["filePath"]}"#
+    assert norm(r#"{"file_path":"/src/app.ts"}"#, camel) == r#"{"filePath":"/src/app.ts"}"#
+    assert norm(r#"{"filePath":"/src/app.ts"}"#, r#"{"properties":{"file_path":{"type":"string"}},"required":["file_path"]}"#) == r#"{"file_path":"/src/app.ts"}"#
+    let edit = r#"{"properties":{"filePath":{"type":"string"},"oldString":{"type":"string"},"newString":{"type":"string"}},"required":["filePath","oldString","newString"]}"#
+    assert norm(r#"{"file_path":"/src/app.ts","old_string":"foo","new_string":"bar"}"#, edit) == r#"{"filePath":"/src/app.ts","oldString":"foo","newString":"bar"}"#
+    // Both spellings present: nothing to rename.
+    assert norm(r#"{"file_path":"/wrong","filePath":"/correct"}"#, camel) == r#"{"file_path":"/wrong","filePath":"/correct"}"#
+    assert normalize_tool_input(jv(r#"{"file_path":"/x"}"#), .None) == r#"{"file_path":"/x"}"#
+    assert norm(r#"{"file_path":"/x"}"#, "{}") == r#"{"file_path":"/x"}"#
+    assert norm(r#"{"file_path":"/x"}"#, r#"{"properties":{"filePath":{"type":"string"}}}"#) == r#"{"file_path":"/x"}"#
+    assert norm(r#"{"replace_all":true}"#, r#"{"properties":{"replaceAll":{"type":"boolean"}},"required":["replaceAll"]}"#) == r#"{"replaceAll":true}"#
+    assert norm(r#"{"file_path":"/src/app.ts","unknown_key":"value"}"#, camel) == r#"{"unknown_key":"value","filePath":"/src/app.ts"}"#
+    // Slips only from strings, and only when the declared type makes the intent clear.
+    let types = r#"{"properties":{"n":{"type":"number"},"i":{"type":"integer"},"b":{"type":"boolean"},"a":{"type":"array","items":{"type":"number"}},"o":{"type":"object"}}}"#
+    assert norm(r#"{"n":" 60 ","i":"2.0","b":"false","a":"[\"1\",2]","o":"{\"k\":1}"}"#, types) == r#"{"n":60,"i":2,"b":false,"a":[1,2],"o":{"k":1}}"#
+    assert norm(r#"{"i":"1e2"}"#, types) == r#"{"i":100}"# && norm(r#"{"i":"-0"}"#, types) == r#"{"i":0}"# && norm(r#"{"i":"-1.50e1"}"#, types) == r#"{"i":-15}"#
+    assert norm(r#"{"n":"6x","i":"2.5","b":"yes","a":"{}","o":"[1]"}"#, types) == r#"{"n":"6x","i":"2.5","b":"yes","a":"{}","o":"[1]"}"#
+    assert norm(r#"{"i":"12345678901234567890"}"#, types) == r#"{"i":"12345678901234567890"}"#
+}
+
+test "Task agents are the ones Meridian registers, and aliases resolve as resolveAgentAlias does" {
+    let sample = "Launch a new agent to handle complex, multistep tasks autonomously.\n\nAvailable agent types and the tools they have access to:\n- build: The default agent. Executes tools based on configured permissions.\n- plan: Plan mode. Disallows all edit tools.\n- explore: Contextual grep for codebases. Answers \"Where is X?\", \"Which file has Y?\".\n- oracle: Read-only consultation agent. High-IQ reasoning specialist for debugging hard problems.\n- librarian: Specialized codebase understanding agent for multi-repository analysis.\n- sisyphus-junior: Sisyphus-Junior - Focused task executor. Same discipline, no delegation.\n\nWhen using the Task tool, you must specify a subagent_type parameter."
+    assert parse_agent_names(sample) == ["build", "plan", "explore", "oracle", "librarian", "sisyphus-junior"]
+    assert parse_agent_names("No agents here").is_empty()
+    assert parse_agent_names("Available agent types and the tools they have access to:\n- solo: The only agent.") == ["solo"]
+    let task = jv("{\"name\":\"task\",\"description\":${std.json.encode(sample)}}")
+    assert agent_names([task]) == ["build", "plan", "explore", "oracle", "librarian", "sisyphus-junior", "general", "Build", "Plan", "Explore", "Oracle", "Librarian", "Sisyphus-Junior", "General", "general-purpose", "General-Purpose"]
+    let by_enum = jv(r#"{"name":"Task","description":"x","input_schema":{"properties":{"subagent_type":{"enum":["oracle","dev"]}}}}"#)
+    assert agent_names([by_enum]) == ["oracle", "dev", "build", "plan", "explore", "general", "Oracle", "Dev", "Build", "Plan", "Explore", "General", "general-purpose", "General-Purpose"]
+    assert agent_names([jv(r#"{"name":"task","description":"Available agent types:\nnone here"}"#)]).is_empty()
+    assert agent_names([jv(r#"{"name":"read"}"#)]).is_empty()
+    assert agent_note(["build", "plan"]) == "IMPORTANT: When using the task/Task tool, the subagent_type parameter must be one of these exact values (case-sensitive, lowercase): build, plan. Do NOT capitalize or modify these names."
+    assert resolve_agent_alias("code-review", ["code-review", "build"]) == "code-review"
+    assert resolve_agent_alias("Code-Review", ["code-review"]) == "code-review"
+    assert resolve_agent_alias("EXPLORE", ["explore"]) == "explore"
+    assert resolve_agent_alias("code-reviewer", ["oracle", "build"]) == "oracle"
+    assert resolve_agent_alias("general-purpose", ["general"]) == "general"
+    assert resolve_agent_alias("planner", ["plan", "build"]) == "plan"
+    assert resolve_agent_alias("code-reviewer", ["build", "plan"]) == "code-reviewer"
+    assert resolve_agent_alias("general-purpose", []) == "general-purpose"
+    assert resolve_agent_alias("Explore", []) == "explore"
+    assert resolve_agent_alias("GENERAL-PURPOSE", ["general"]) == "general"
+    assert resolve_agent_alias("Code-Reviewer", ["oracle"]) == "oracle"
+}
+
+test "a task call's input is repaired and its agent resolved" {
+    let schema = jv(r#"{"properties":{"subagent_type":{"type":"string"},"prompt":{"type":"string"}},"required":["subagent_type","prompt"]}"#)
+    assert repair_tool_input("task", r#"{"subagent_type":"Explore","prompt":"p"}"#, .Some(schema.clone()), ["explore", "Explore"]) == r#"{"subagent_type":"explore","prompt":"p"}"#
+    assert repair_tool_input("task", r#"{"subagent_type":"general-purpose","prompt":"p"}"#, .Some(schema.clone()), ["general"]) == r#"{"subagent_type":"general","prompt":"p"}"#
+    // Not JSON: passed on as sent.
+    assert repair_tool_input("task", "{\"subagent_type\":", .Some(schema), []) == "{\"subagent_type\":"
+    assert repair_tool_input("read", r#"{"limit":"5"}"#, .Some(jv(r#"{"properties":{"limit":{"type":"number"}}}"#)), []) == r#"{"limit":5}"#
+}
+
+test "output_config.format becomes the CLI's JSON schema, as parseOutputFormat allows it" {
+    assert output_schema(jv(r#"{"messages":[]}"#))? == ""
+    assert output_schema(jv(r#"{"output_config":{"effort":"high"}}"#))? == ""
+    let ok = output_schema(jv(r#"{"output_config":{"format":{"type":"json_schema","schema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object"}}}}"#))?
+    assert ok == r#"{"type":"object"}"#
+    let refused: Vec<(str, str)> = [
+        (r#"{"output_config":7}"#, "output_config: Expected an object"),
+        (r#"{"output_config":{"format":"json"}}"#, "output_config.format: Expected an object"),
+        (r#"{"output_config":{"format":{"type":"text"}}}"#, "output_config.format.type: Only 'json_schema' is supported"),
+        (r#"{"output_config":{"format":{"type":"json_schema"}}}"#, "output_config.format.schema: Expected a JSON Schema object"),
+        (r#"{"tools":[{"name":"x"}],"output_config":{"format":{"type":"json_schema","schema":{}}}}"#, "output_config.format: Cannot be combined with tools"),
+    ]
+    for (body, want) in refused {
+        let got = try { output_schema(jv(body))? } catch { Invalid { message } => message }
+        assert got == want
+    }
+}
+
+test "a plan carries the Task note, tool schemas and structured output" {
+    let task = r#"{"name":"task","description":"Available agent types:\n- build: Builds.\n- explore: Looks.","input_schema":{"type":"object","properties":{"subagent_type":{"type":"string"}}}}"#
+    let body = jv("{\"model\":\"opus\",\"system\":\"Be kind.\",\"messages\":[],\"tools\":[$task]}")
+    let s = blood_meridian.config.Settings { profiles: [blood_meridian.config.Profile { id: "claude", oauth_token: "t" }], proxy_cwd: "/app" }
+    let p = plan(s, Headers { pairs: [("x-opencode-session", "s")] }, Request { model: "opus", body })?
+    assert p.spec.system_prompt.starts_with("Be kind.\n\nIMPORTANT: When using the task/Task tool, the subagent_type parameter must be one of these exact values (case-sensitive, lowercase): build, explore, plan, general, Build, Explore, Plan, General, general-purpose, General-Purpose.")
+    assert p.agents.len() == 10 && p.tool_schemas.len() == 1 && p.tool_schemas[0].0 == "task" && !p.structured
+    let pi = plan(s, Headers { pairs: [("x-meridian-agent", "pi"), ("x-session-affinity", "s")] }, Request { model: "opus", body: jv("{\"messages\":[],\"tools\":[$task]}") })?
+    assert pi.agents.is_empty() && !pi.spec.system_prompt.contains("subagent_type")
+    let so = plan(s, Headers { pairs: [("x-session-id", "s")] }, Request { model: "opus", body: jv(r#"{"messages":[],"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}}"#) })?
+    assert so.structured && so.spec.json_schema == r#"{"type":"object"}"#
+}

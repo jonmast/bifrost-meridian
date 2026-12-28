@@ -50,7 +50,7 @@ pub struct Settings {
     pub config_root: str = "",
     /// The CLI's working directory (`MERIDIAN_WORKDIR`); empty inherits ours.
     pub workdir: str = "",
-    /// The most Claude Code processes alive at once.
+    /// The most Claude Code processes alive at once; unset, `max(8, MERIDIAN_MAX_CONCURRENT)`.
     pub warm_processes: u64 = DEFAULT_WARM_PROCESSES,
     /// An idle or parked process is stopped after this long unused.
     pub process_idle_ms: u64 = 600_000,
@@ -114,7 +114,8 @@ pub fn from_env() -> Settings needs { std.sys.Env } fails { Invalid } {
     s.home = std.sys.Env.var_non_empty("HOME") ?? ""
     s.config_root = meridian_env("CONFIG_DIR") ?? (if s.home.is_empty() { "" } else { std.path.join(s.home, ".config/meridian") })
     s.workdir = meridian_env("WORKDIR") ?? ""
-    s.warm_processes = blood_positive(mut s.warnings, "BLOOD_MERIDIAN_WARM_PROCESSES", DEFAULT_WARM_PROCESSES)
+    // Unset, the warm cap covers MERIDIAN_MAX_CONCURRENT: a turn past the cap would only queue.
+    s.warm_processes = blood_positive(mut s.warnings, "BLOOD_MERIDIAN_WARM_PROCESSES", std.num.max(DEFAULT_WARM_PROCESSES, s.max_concurrent))
     s.process_idle_ms = blood_positive(mut s.warnings, "BLOOD_MERIDIAN_PROCESS_IDLE_SECONDS", DEFAULT_PROCESS_IDLE_SECONDS) * 1000
     s.upstream_idle_ms = positive(mut s.warnings, "UPSTREAM_IDLE_MS", DEFAULT_UPSTREAM_IDLE_MS)
     s.retention_days = positive(mut s.warnings, "RETENTION_DAYS", DEFAULT_RETENTION_DAYS)
