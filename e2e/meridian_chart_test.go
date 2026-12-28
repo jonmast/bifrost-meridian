@@ -15,10 +15,14 @@ import (
 )
 
 // renderManifests runs `helm template` on the chart with its CI site values
-// and returns every rendered object.
-func renderManifests(t *testing.T) []map[string]any {
+// and any extra values files (later files win), and returns every rendered object.
+func renderManifests(t *testing.T, extra ...string) []map[string]any {
 	t.Helper()
-	cmd := exec.Command("helm", "template", "e2e", ChartDir(), "-f", ChartDir()+"/ci/site-values.yaml")
+	args := []string{"template", "e2e", ChartDir(), "-f", ChartDir() + "/ci/site-values.yaml"}
+	for _, f := range extra {
+		args = append(args, "-f", f)
+	}
+	cmd := exec.Command("helm", args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

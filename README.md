@@ -11,7 +11,7 @@ Gateway image: Bifrost (the `bifrost/` submodule, pinned at a stable `transports
 - `charts/bifrost-meridian/`: the umbrella chart. See its README for values and required Secrets.
 - `quota-service/`: the Quota Service, a separate Go module deliberately outside `go.work`, with its own `Dockerfile` (`ghcr.io/jonmast/quota-service`). See `quota-service/README.md`.
 - `meridian/`: the Meridian image (`ghcr.io/jonmast/meridian`): upstream's pinned image plus two patches: `patch-subagent-cache-ttl.mjs`, which gives subagent requests a 5m prompt cache TTL (ADR 0003), and `patch-client-tool-changes.mjs`, which registers tools Pi adds mid-conversation (a fix carried until upstream Meridian has it). When a Meridian bump moves a patched line, the image build fails; update the anchor in the script.
-- `blood-meridian/`: Blood Meridian, a reimplementation of the Meridian Upstream in [Blood](https://github.com/anomalyco/blood), with its own `Dockerfile`. Not deployed yet. See `blood-meridian/README.md`.
+- `blood-meridian/`: Blood Meridian, a reimplementation of the Meridian Upstream in [Blood](https://github.com/anomalyco/blood), with its own `Dockerfile` (`ghcr.io/jonmast/blood-meridian`). The chart can run it beside Meridian, off by default (see the chart README). See `blood-meridian/README.md`.
 - `Dockerfile`: Bifrost's transports Dockerfile, linked dynamically so it can load Plugins.
 - `client-plugin/`: the OpenCode Client Plugin (TS/Bun). See `client-plugin/README.md` to install and configure it.
 - `pi-extension/`: the Pi extension, the Client Plugin for Pi (TS/Bun). See `pi-extension/README.md` to install and configure it.
@@ -42,7 +42,7 @@ scripts/check.sh --help           # what each part runs
 | `node` | the Meridian retention sweep and patch tests (`node --test`) | node |
 | `quota` | `GOWORK=off go vet` and `go test` in `quota-service/` | go, Docker |
 | `blood-meridian` | `blood check`, `blood test` and `blood build` in `blood-meridian/`, through `blood-meridian/scripts/blood`, which installs the pinned Blood release on first use. Not in CI yet | curl, git, clang and ld.lld (Clang 16+), network on first use |
-| `images` | builds `bifrost-meridian:dev`, `ghcr.io/jonmast/meridian:dev` and `ghcr.io/jonmast/quota-service:dev`; `scripts/smoke-test.sh`, `scripts/smoke-test-meridian.sh`, `scripts/check-chart.sh` | Docker, helm, kubeconform, mikefarah yq v4, the submodule, network (`bifrost-version.sh` asks GitHub for the tag) |
+| `images` | builds `bifrost-meridian:dev`, `ghcr.io/jonmast/meridian:dev`, `ghcr.io/jonmast/blood-meridian:dev` and `ghcr.io/jonmast/quota-service:dev`; `scripts/smoke-test.sh`, `scripts/smoke-test-meridian.sh`, `scripts/smoke-test-blood-meridian.sh`, `scripts/check-chart.sh` | Docker, curl, helm, kubeconform, mikefarah yq v4, the submodule, network (`bifrost-version.sh` asks GitHub for the tag; the Blood Meridian image fetches Blood and the Claude Code CLI) |
 | `e2e` | `helm dependency build`, then `go test -tags e2e` in `e2e/` against `$E2E_IMAGE` | go, Docker, helm |
 
 **Tools.** `flake.nix` has a dev shell with every tool but Docker. If a tool is missing from PATH and `nix` is installed, `scripts/check.sh` re-runs itself in that shell, or you can enter it yourself with `nix develop`. Go comes from the toolchain each `go.mod` names (`GOTOOLCHAIN=auto`). The flake also carries Clang and lld 19 for Blood, and sets `BLOOD_CC` to the wrapped `clang`. The flake ships Helm 4, while CI pins Helm 3.18. CI pins Bun 1.3.13, and the flake has a newer 1.x.
@@ -68,7 +68,7 @@ To add a test, call `e2e.Start` with the stub Upstreams it needs and any test-on
 
 ## Releasing
 
-Push a `vX.Y.Z` tag. `.github/workflows/release.yml` publishes the Gateway, Quota Service and Meridian images, the chart, the OpenCode Client Plugin and the Pi extension at exactly that version. See `docs/runbooks/release.md`.
+Push a `vX.Y.Z` tag. `.github/workflows/release.yml` publishes the Gateway, Quota Service, Meridian and Blood Meridian images, the chart, the OpenCode Client Plugin and the Pi extension at exactly that version. See `docs/runbooks/release.md`.
 
 ## Bumping Bifrost
 

@@ -75,12 +75,13 @@ jobs:
       - name: Smoke test Plugins
         run: scripts/smoke-test.sh bifrost-meridian:ci
 
-      # The Meridian and Quota Service images are only named in the rendered
-      # chart; only the Gateway image has to be present.
+      # The Meridian, Blood Meridian and Quota Service images are only named
+      # in the rendered chart; only the Gateway image has to be present.
       - name: Check umbrella chart
         env:
           QUOTA_IMAGE: ghcr.io/jonmast/quota-service:ci
           MERIDIAN_IMAGE: ghcr.io/jonmast/meridian:ci
+          BLOOD_MERIDIAN_IMAGE: ghcr.io/jonmast/blood-meridian:ci
         run: |
           set -eu
           curl -fsSL https://get.helm.sh/helm-v3.18.4-linux-amd64.tar.gz | tar -xz -C /tmp linux-amd64/helm
@@ -122,6 +123,29 @@ jobs:
 
       - name: Smoke test Meridian
         run: scripts/smoke-test-meridian.sh ghcr.io/jonmast/meridian:ci
+
+  blood-meridian:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      # The Dockerfile installs Clang and lld and fetches the pinned Blood
+      # release itself, so the runner needs nothing else.
+      - name: Build Blood Meridian image
+        uses: docker/build-push-action@v6
+        with:
+          context: blood-meridian
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ghcr.io/jonmast/blood-meridian:ci
+          cache-from: type=gha,scope=blood-meridian
+          cache-to: type=gha,mode=max,scope=blood-meridian
+
+      - name: Smoke test Blood Meridian
+        run: scripts/smoke-test-blood-meridian.sh ghcr.io/jonmast/blood-meridian:ci
 
   quota:
     runs-on: ubuntu-latest

@@ -12,8 +12,8 @@
 #   quota          Quota Service vet and tests (Postgres testcontainer)
 #   blood-meridian Blood Meridian check, tests and build (fetches the pinned
 #                  Blood release on first use)
-#   images         build the Gateway, Meridian and Quota Service :dev images,
-#                  smoke test them and check the chart against them
+#   images         build the Gateway, Meridian, Blood Meridian and Quota Service
+#                  :dev images, smoke test them and check the chart against them
 #   e2e            e2e tests against $E2E_IMAGE (default bifrost-meridian:dev,
 #                  which the images part builds)
 # With no parts it runs every part but images and e2e; `all` runs them all.
@@ -45,7 +45,7 @@ for part in "$@"; do
 	node) tools="$tools node" ;;
 	quota) tools="$tools go docker" ;;
 	blood-meridian) tools="$tools curl git clang ld.lld" ;;
-	images) tools="$tools docker git helm kubeconform yq" ;;
+	images) tools="$tools docker git curl helm kubeconform yq" ;;
 	e2e) tools="$tools go docker helm" ;;
 	*)
 		echo "unknown part: $part (want one of: $every, all)" >&2
@@ -129,8 +129,11 @@ run_part() {
 		"$root/scripts/smoke-test.sh" bifrost-meridian:dev
 		docker build --load -t ghcr.io/jonmast/meridian:dev "$root/meridian"
 		"$root/scripts/smoke-test-meridian.sh" ghcr.io/jonmast/meridian:dev
+		docker build --load -t ghcr.io/jonmast/blood-meridian:dev "$root/blood-meridian"
+		"$root/scripts/smoke-test-blood-meridian.sh" ghcr.io/jonmast/blood-meridian:dev
 		docker build --load -t ghcr.io/jonmast/quota-service:dev "$root/quota-service"
 		QUOTA_IMAGE=ghcr.io/jonmast/quota-service:dev MERIDIAN_IMAGE=ghcr.io/jonmast/meridian:dev \
+			BLOOD_MERIDIAN_IMAGE=ghcr.io/jonmast/blood-meridian:dev \
 			"$root/scripts/check-chart.sh" bifrost-meridian:dev "$root/charts/bifrost-meridian/ci/plugins-values.yaml"
 		;;
 	e2e)

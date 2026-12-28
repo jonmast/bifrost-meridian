@@ -19,6 +19,7 @@ env:
   GATEWAY_IMAGE: ghcr.io/jonmast/bifrost-with-plugins
   QUOTA_IMAGE: ghcr.io/jonmast/quota-service
   MERIDIAN_IMAGE: ghcr.io/jonmast/meridian
+  BLOOD_MERIDIAN_IMAGE: ghcr.io/jonmast/blood-meridian
   CHART_REGISTRY: oci://ghcr.io/jonmast/charts
 
 jobs:
@@ -126,8 +127,34 @@ jobs:
           push: true
           tags: ${{ env.MERIDIAN_IMAGE }}:${{ needs.version.outputs.version }}
 
+  blood-meridian-image:
+    needs: [shared-checks, version]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Only the exact X.Y.Z tag, as for the Gateway.
+      - name: Build and push Blood Meridian image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: blood-meridian
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.BLOOD_MERIDIAN_IMAGE }}:${{ needs.version.outputs.version }}
+
   chart:
-    needs: [version, gateway-image, quota-image, meridian-image]
+    needs: [version, gateway-image, quota-image, meridian-image, blood-meridian-image]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -138,6 +165,7 @@ jobs:
       DIGEST: ${{ needs.gateway-image.outputs.digest }}
       QUOTA_DIGEST: ${{ needs.quota-image.outputs.digest }}
       MERIDIAN_DIGEST: ${{ needs.meridian-image.outputs.digest }}
+      BLOOD_MERIDIAN_DIGEST: ${{ needs.blood-meridian-image.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
       - name: Install helm
@@ -150,6 +178,8 @@ jobs:
         run: scripts/stamp-quota-image.sh charts/bifrost-meridian "$VERSION" "$QUOTA_DIGEST"
       - name: Stamp Meridian image
         run: scripts/stamp-meridian-image.sh charts/bifrost-meridian "$VERSION" "$MERIDIAN_DIGEST"
+      - name: Stamp Blood Meridian image
+        run: scripts/stamp-blood-meridian-image.sh charts/bifrost-meridian "$VERSION" "$BLOOD_MERIDIAN_DIGEST"
       - name: Package chart
         run: |
           helm repo add bifrost https://maximhq.github.io/bifrost/helm-charts
@@ -180,6 +210,17 @@ jobs:
           n=$(grep -cE "image: \"?$want\"?\$" /tmp/render.yaml || true)
           [ "$n" = 2 ] || {
             echo "packaged chart renders $want $n times, want 2 (app and retention)"
+            exit 1
+          }
+      - name: Check packaged chart renders the pinned Blood Meridian image
+        run: |
+          want="$BLOOD_MERIDIAN_IMAGE:$VERSION@$BLOOD_MERIDIAN_DIGEST"
+          # Off by default, so render it switched on.
+          helm template bifrost-meridian "/tmp/chart/bifrost-meridian-$VERSION.tgz" \
+            -f charts/bifrost-meridian/ci/site-values.yaml \
+            -f charts/bifrost-meridian/ci/blood-meridian-values.yaml > /tmp/render-blood-meridian.yaml
+          grep -qE "image: \"?$want\"?\$" /tmp/render-blood-meridian.yaml || {
+            echo "packaged chart does not render $want"
             exit 1
           }
       - name: Push chart
@@ -283,7 +324,7 @@ jobs:
           echo "package=$name@$VERSION" >> "$GITHUB_OUTPUT"
 
   github-release:
-    needs: [version, gateway-image, quota-image, meridian-image, chart, client-plugin, pi-extension]
+    needs: [version, gateway-image, quota-image, meridian-image, blood-meridian-image, chart, client-plugin, pi-extension]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -296,6 +337,7 @@ jobs:
       DIGEST: ${{ needs.gateway-image.outputs.digest }}
       QUOTA_DIGEST: ${{ needs.quota-image.outputs.digest }}
       MERIDIAN_DIGEST: ${{ needs.meridian-image.outputs.digest }}
+      BLOOD_MERIDIAN_DIGEST: ${{ needs.blood-meridian-image.outputs.digest }}
       CLIENT_PLUGIN: ${{ needs.client-plugin.outputs.package }}
       PI_EXTENSION: ${{ needs.pi-extension.outputs.package }}
     steps:
@@ -309,6 +351,7 @@ jobs:
           | Gateway image | \`$GATEWAY_IMAGE:$VERSION@$DIGEST\` |
           | Quota Service image | \`$QUOTA_IMAGE:$VERSION@$QUOTA_DIGEST\` |
           | Meridian image | \`$MERIDIAN_IMAGE:$VERSION@$MERIDIAN_DIGEST\` |
+          | Blood Meridian image | \`$BLOOD_MERIDIAN_IMAGE:$VERSION@$BLOOD_MERIDIAN_DIGEST\` |
           | Chart | \`$CHART_REGISTRY/bifrost-meridian\` version \`$VERSION\` |
           | Client Plugin | \`$CLIENT_PLUGIN\` on GitHub Packages npm |
           | Pi extension | \`$PI_EXTENSION\` on GitHub Packages npm |
@@ -318,6 +361,8 @@ jobs:
           Quota Service image digest: \`$QUOTA_DIGEST\`
 
           Meridian image digest: \`$MERIDIAN_DIGEST\`
+
+          Blood Meridian image digest: \`$BLOOD_MERIDIAN_DIGEST\`
           EOF
           # `gh release create vX.Y.Z` makes the release before this runs.
           if gh release view "$TAG" >/dev/null 2>&1; then
