@@ -46,7 +46,11 @@ COPY plugins/ ./plugins/
 COPY --from=ui-builder /app/out ./bifrost/transports/bifrost-http/ui
 
 ARG BIFROST_VERSION=unknown
-RUN go build \
+# Go's build cache lives in a cache mount, not in the layers: it is ~1.8 GB,
+# and CI would otherwise store it in its layer cache on every build. The
+# Plugin builds below share the mount, so they reuse the host's packages.
+RUN --mount=type=cache,target=/root/.cache/go-build \
+  go build \
   -ldflags="-w -s -X main.Version=v${BIFROST_VERSION}" \
   -a -trimpath \
   -tags "sqlite_static sonic_purego" \
@@ -55,7 +59,8 @@ RUN go build \
 
 RUN test -f /app/main || (echo "Build failed" && exit 1)
 
-RUN mkdir -p /app/plugins && \
+RUN --mount=type=cache,target=/root/.cache/go-build \
+  mkdir -p /app/plugins && \
   for dir in plugins/*/; do \
     name=$(basename "$dir"); \
     [ "$name" = internal ] && continue; \

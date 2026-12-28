@@ -1,0 +1,201 @@
+name: Main cache
+
+# Writes main's copies of the caches CI reads. A PR or tag run reads its own
+# ref's caches and main's, and nobody else reads what it writes, so without
+# these every PR and release would rebuild its own copies, slowly (the Gateway
+# image takes ~16 min cold) and into the repo's 10 GB. Each job runs only when
+# the files its cache depends on change, and matches the cache key that
+# shared-checks.yml uses exactly. Tests and publishes nothing.
+on:
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - bifrost
+      - go.work
+      - go.work.sum
+      - plugins/**
+      - scripts/sonic-purego.sh
+      - scripts/bifrost-version.sh
+      # What blood-meridian/Dockerfile copies; scripts/blood also keys the
+      # Blood toolchain cache.
+      - blood-meridian/Dockerfile
+      - blood-meridian/package.blood
+      - blood-meridian/package.lock
+      - blood-meridian/scripts/**
+      - blood-meridian/src/**
+      - e2e/go.mod
+      - e2e/go.sum
+      - quota-service/go.mod
+      - quota-service/go.sum
+      - .github/workflows/main-cache.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      gateway: ${{ steps.pick.outputs.gateway }}
+      blood-meridian: ${{ steps.pick.outputs.blood-meridian }}
+      go-unit: ${{ steps.pick.outputs.go-unit }}
+      go-e2e: ${{ steps.pick.outputs.go-e2e }}
+      go-quota: ${{ steps.pick.outputs.go-quota }}
+      blood-toolchain: ${{ steps.pick.outputs.blood-toolchain }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Everything is written on dispatch, on a change to this file, or when
+      # the pushed range can't be diffed (a new or force-pushed branch).
+      - name: Pick caches
+        id: pick
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          all=false
+          paths=""
+          if [ "$EVENT" != push ] || [ -z "${BEFORE//0/}" ] || ! git fetch -q --depth=1 origin "$BEFORE"; then
+            all=true
+          else
+            paths=$(git diff --no-renames --name-only "$BEFORE" HEAD)
+            printf '%s\n' "$paths"
+            if grep -qx '\.github/workflows/main-cache\.yml' <<<"$paths"; then all=true; fi
+          fi
+          pick() {
+            if [ "$all" = true ] || grep -Eqx "$2" <<<"$paths"; then echo "$1=true"; else echo "$1=false"; fi
+          }
+          {
+            pick gateway 'Dockerfile|\.dockerignore|bifrost|go\.work(\.sum)?|plugins/.*|scripts/(sonic-purego|bifrost-version)\.sh'
+            pick blood-meridian 'blood-meridian/(Dockerfile|package\.blood|package\.lock|scripts/.*|src/.*)'
+            pick go-unit 'go\.work|bifrost|plugins/go\.(mod|sum)'
+            pick go-e2e 'go\.work|e2e/go\.(mod|sum)'
+            pick go-quota 'go\.work|quota-service/go\.(mod|sum)'
+            pick blood-toolchain 'blood-meridian/scripts/blood'
+          } | tee -a "$GITHUB_OUTPUT"
+
+  gateway:
+    needs: changes
+    if: needs.changes.outputs.gateway == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      # The same build arg as shared-checks.yml and release.yml, or the
+      # Go build layer would never match theirs.
+      - name: Read Bifrost version
+        id: bifrost
+        run: echo "version=$(scripts/bifrost-version.sh)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build Gateway image into the cache
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          outputs: type=cacheonly
+          build-args: BIFROST_VERSION=${{ steps.bifrost.outputs.version }}
+          cache-from: type=gha,scope=gateway
+          cache-to: type=gha,mode=max,scope=gateway
+
+  blood-meridian:
+    needs: changes
+    if: needs.changes.outputs.blood-meridian == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build Blood Meridian image into the cache
+        uses: docker/build-push-action@v6
+        with:
+          context: blood-meridian
+          platforms: linux/amd64
+          outputs: type=cacheonly
+          cache-from: type=gha,scope=blood-meridian
+          cache-to: type=gha,mode=max,scope=blood-meridian
+
+  # The setup-go steps below repeat shared-checks.yml's inputs exactly, so
+  # their keys match. setup-go saves the module and build caches after the
+  # job, unless main already has that key.
+  go-unit:
+    needs: changes
+    if: needs.changes.outputs.go-unit == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.work
+          cache-dependency-path: |
+            plugins/go.sum
+            bifrost/transports/go.sum
+
+      - name: Run the Plugins checks to fill the cache
+        run: scripts/check.sh plugins
+
+  go-e2e:
+    needs: changes
+    if: needs.changes.outputs.go-e2e == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.work
+          cache-dependency-path: e2e/go.sum
+
+      # Compiles the tests without running them, so no image is needed.
+      - name: Build e2e tests to fill the cache
+        working-directory: e2e
+        run: go test -tags e2e -count=1 -run '^$' ./...
+
+  go-quota:
+    needs: changes
+    if: needs.changes.outputs.go-quota == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.work
+          cache-dependency-path: quota-service/go.sum
+
+      # Vets and compiles the tests without running them, so no Postgres.
+      - name: Build Quota Service tests to fill the cache
+        working-directory: quota-service
+        env:
+          GOWORK: "off"
+        run: go vet ./... && go test -count=1 -run '^$' ./...
+
+  blood-toolchain:
+    needs: changes
+    if: needs.changes.outputs.blood-toolchain == 'true'
+    # The same runner as blood-meridian-tests.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/bifrost-meridian/blood
+          key: blood-${{ hashFiles('blood-meridian/scripts/blood') }}
+
+      - name: Install the pinned Blood release
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: blood-meridian/scripts/blood --install-only
