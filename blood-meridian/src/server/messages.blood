@@ -22,6 +22,13 @@ pub struct Queue {
     /// What the request line logs once it starts.
     pub plan: blood_meridian.adapt.Plan,
     pub message_count: u64,
+    /// Its place in `Flights`' wait queue.
+    pub ticket: u64,
+    /// What it saw on its last try: it tries again only once a slot or permit may have freed
+    /// (`Pool.generation`, `Flights.version`), or at its deadline.
+    pub tried: bool = false,
+    pub last_gen: u64 = 0,
+    pub last_version: u64 = 0,
 }
 
 /// One request in flight, from its arrival to its telemetry row.
@@ -67,22 +74,132 @@ pub shareable service Flights {
     fn put(id: u64, move f: Flight)
     /// `on_close`: the flight if it was still streaming.
     fn close(id: u64) -> Option<Flight>
-    fn reserve(max: u64) -> bool
-    fn release()
+    // Waiting, first come first served (`WaitQueue`).
+    /// A ticket for a request about to wait, or `None` when `limit` requests already wait.
+    fn enqueue(session: str, stream: bool, limit: u64) -> Option<u64>
+    /// The request started, failed or left.
+    fn leave(ticket: u64)
+    /// Whether no older request of the same session waits.
+    fn may_try(ticket: u64) -> bool
+    /// A permit, if one is free and no older request that could use it waits for one.
+    fn reserve(ticket: u64, max: u64) -> bool
+    /// Gives back a permit (from a waiting request when `ticket` names one).
+    fn release(ticket: u64)
+    /// The waiting request found its session mid-turn: it waits without a permit.
+    fn set_blocked(ticket: u64, blocked: bool)
     fn permits() -> u64
+    /// Requests waiting, and of them streams (which the ticker wakes).
+    fn waiting() -> u64
+    fn waiting_streams() -> u64
+    /// Bumped when a permit is given back or a waiter leaves: a waiter may now get further.
+    fn version() -> u64
+    /// Wakes `wait_kick` (a stream started waiting, or shutdown).
+    fn kick()
+    /// Sleeps until `kick` or `timeout_ns`.
+    fn wait_kick(timeout_ns: u64)
+}
+
+/// A request waiting for its session, a process or a permit.
+@derive(Eq, Show)
+pub struct Waiter {
+    pub ticket: u64,
+    /// Its session key; empty for a detached one-shot, which waits on no session.
+    pub session: str,
+    pub stream: bool,
+    pub has_permit: bool = false,
+    /// Its session was mid-turn on its last try: it doesn't claim a permit meanwhile.
+    pub blocked: bool = false,
+}
+
+/// The waiting requests in arrival order, and the `MERIDIAN_MAX_CONCURRENT` permits in use (by
+/// waiting and running requests alike).
+pub struct WaitQueue {
+    pub next: u64 = 0,
+    pub waiters: Vec<Waiter> = [],
+    pub permits: u64 = 0,
+    pub version: u64 = 0,
+}
+
+pub fn wq_enqueue(mut q: WaitQueue, session: str, stream: bool, limit: u64) -> Option<u64> {
+    if q.waiters.len() >= limit { return .None }
+    q.next += 1
+    q.waiters.push(Waiter { ticket: q.next, session: session.clone(), stream })
+    .Some(q.next)
+}
+
+pub fn wq_leave(mut q: WaitQueue, ticket: u64) {
+    let before = q.waiters.len()
+    q.waiters.retain { w => w.ticket != ticket }
+    if q.waiters.len() != before { q.version += 1 }
+}
+
+/// Whether `w`, among the waiters before it, is the oldest of its session.
+priv fn head_of_session(q: WaitQueue, w: Waiter) -> bool {
+    if w.session.is_empty() { return true }
+    for o in q.waiters {
+        if o.ticket >= w.ticket { break }
+        if o.session == w.session { return false }
+    }
+    true
+}
+
+pub fn wq_may_try(q: WaitQueue, ticket: u64) -> bool {
+    for w in q.waiters {
+        if w.ticket == ticket { return head_of_session(q, w) }
+    }
+    false
+}
+
+/// A permit for `ticket` when one is free and every older waiter that could take it (the head of
+/// its session, not blocked on it, holding none) doesn't need it first.
+pub fn wq_reserve(mut q: WaitQueue, ticket: u64, max: u64) -> bool {
+    if q.permits >= max { return false }
+    for w in q.waiters {
+        if w.ticket >= ticket { break }
+        if !w.has_permit && !w.blocked && head_of_session(q, w) { return false }
+    }
+    for w in mut q.waiters {
+        if w.ticket == ticket { w.has_permit = true }
+    }
+    q.permits += 1
+    true
+}
+
+pub fn wq_release(mut q: WaitQueue, ticket: u64) {
+    if q.permits > 0 { q.permits -= 1 }
+    for w in mut q.waiters {
+        if w.ticket == ticket { w.has_permit = false }
+    }
+    q.version += 1
+}
+
+pub fn wq_set_blocked(mut q: WaitQueue, ticket: u64, blocked: bool) {
+    for w in mut q.waiters {
+        if w.ticket == ticket { w.blocked = blocked }
+    }
 }
 
 pub fn new_entries() -> std.sync.Mutex<Map<u64, Entry>> {
     std.sync.Mutex.new(Map.new())
 }
 
-pub fn new_counter() -> std.sync.Atomic<u64> {
-    std.sync.Atomic.new(0)
+pub fn new_wait_queue() -> std.sync.Mutex<WaitQueue> {
+    std.sync.Mutex.new(WaitQueue {})
+}
+
+pub fn new_kick() -> std.sync.Channel<u64> {
+    std.sync.Channel.new(1)
+}
+
+pub fn release_kick(move ch: std.sync.Channel<u64>) {
+    std.sync.Channel.release(move ch)
 }
 
 pub layer Flights.Memory: Flights {
     let entries: std.sync.Mutex<Map<u64, Entry>> = new_entries()
-    let used: std.sync.Atomic<u64> = new_counter()
+    let queue: std.sync.Mutex<WaitQueue> = new_wait_queue()
+    let kicks: std.sync.Channel<u64> = new_kick()
+    defer release_kick(move kicks)
 
     fn begin(id: u64) -> bool {
         entries.with { mut m =>
@@ -150,26 +267,52 @@ pub layer Flights.Memory: Flights {
         }
     }
 
-    fn reserve(max: u64) -> bool {
-        loop {
-            let cur = used.load(.Acquire)
-            if cur >= max { return false }
-            let (_, won) = used.compare_exchange(cur, cur + 1, .AcqRel, .Acquire)
-            if won { return true }
-        }
+    fn enqueue(session: str, stream: bool, limit: u64) -> Option<u64> {
+        queue.with { mut q => wq_enqueue(mut q, session, stream, limit) }
     }
 
-    fn release() {
-        loop {
-            let cur = used.load(.Acquire)
-            if cur == 0 { return }
-            let (_, won) = used.compare_exchange(cur, cur - 1, .AcqRel, .Acquire)
-            if won { return }
-        }
+    fn leave(ticket: u64) {
+        queue.with { mut q => wq_leave(mut q, ticket) }
+    }
+
+    fn may_try(ticket: u64) -> bool {
+        queue.with { mut q => wq_may_try(q, ticket) }
+    }
+
+    fn reserve(ticket: u64, max: u64) -> bool {
+        queue.with { mut q => wq_reserve(mut q, ticket, max) }
+    }
+
+    fn release(ticket: u64) {
+        queue.with { mut q => wq_release(mut q, ticket) }
+    }
+
+    fn set_blocked(ticket: u64, blocked: bool) {
+        queue.with { mut q => wq_set_blocked(mut q, ticket, blocked) }
     }
 
     fn permits() -> u64 {
-        used.load(.Acquire)
+        queue.with { mut q => q.permits }
+    }
+
+    fn waiting() -> u64 {
+        queue.with { mut q => q.waiters.len() }
+    }
+
+    fn waiting_streams() -> u64 {
+        queue.with { mut q => q.waiters.filter { w => w.stream }.len() }
+    }
+
+    fn version() -> u64 {
+        queue.with { mut q => q.version }
+    }
+
+    fn kick() {
+        let _ = kicks.try_send(1)
+    }
+
+    fn wait_kick(timeout_ns: u64) {
+        let _ = kicks.recv_timeout(timeout_ns)
     }
 }
 
@@ -283,8 +426,8 @@ pub fn invalid(message: str) -> blood_meridian.api.Failure {
 }
 
 /// Gives a permit back, and rings the reactor so a stream waiting for one tries again.
-priv fn release_permit() needs { Flights, Bell } {
-    Flights.release()
+priv fn release_permit(ticket: u64) needs { Flights, Bell } {
+    Flights.release(ticket)
     Bell.ring()
 }
 
@@ -295,39 +438,89 @@ pub enum Step {
     Fail { failure: blood_meridian.api.Failure },
 }
 
-/// Tries once to take a permit and start the request's turn; past its deadline, refuses it.
+/// Tries to take a permit and start the request's turn, first come first served: only the oldest
+/// waiter of a session tries, and a permit goes to the oldest waiter that can use it. A request
+/// whose session is mid-turn gives its permit back while it waits. Past its deadline it is
+/// refused. Nothing is tried while nothing has changed since the last try.
 priv fn try_start(mut f: Flight) -> Step needs { blood_meridian.cc.Pool, Flights, Bell, std.sys.Clock } {
     let .Some(q) = std.mem.replace(mut f.queued, .None) else { return .Wait }
-    if !f.permit { f.permit = Flights.reserve(q.max_concurrent) }
-    if f.permit {
-        match blood_meridian.cc.Pool.acquire_prepared(q.req, q.msgs, q.hashes) {
-            .Started { turn, slot, route } => {
-                f.queued = .Some(q)
-                return .Started { turn, slot, route }
-            },
-            .SessionBusy | .Full => {},
-            .Invalid { reason } => {
-                f.permit = false
-                release_permit()
-                return .Fail { failure: invalid(reason) }
-            },
-            .Closed => {
-                f.permit = false
-                release_permit()
-                return .Fail { failure: blood_meridian.api.Failure { status: 503, kind: "overloaded_error", message: "Meridian is shutting down and is not accepting new requests. Retry against another instance.", retry_after: .Some(5) } }
-            },
+    let now = std.sys.Clock.now()
+    let gen = blood_meridian.cc.Pool.generation()
+    let version = Flights.version()
+    let late = now > q.deadline
+    if q.tried && gen == q.last_gen && version == q.last_version && !late {
+        f.queued = .Some(q)
+        return .Wait
+    }
+    q.tried = true
+    q.last_gen = gen
+    if Flights.may_try(q.ticket) {
+        Flights.set_blocked(q.ticket, false)
+        if !f.permit { f.permit = Flights.reserve(q.ticket, q.max_concurrent) }
+        if f.permit {
+            match blood_meridian.cc.Pool.acquire_prepared(q.req, q.msgs, q.hashes) {
+                .Started { turn, slot, route } => {
+                    Flights.leave(q.ticket)
+                    f.queued = .Some(q)
+                    return .Started { turn, slot, route }
+                },
+                .SessionBusy => {
+                    f.permit = false
+                    release_permit(q.ticket)
+                    Flights.set_blocked(q.ticket, true)
+                },
+                .Full => {},
+                .Invalid { reason } => {
+                    f.permit = false
+                    release_permit(q.ticket)
+                    Flights.leave(q.ticket)
+                    return .Fail { failure: invalid(reason) }
+                },
+                .Closed => {
+                    f.permit = false
+                    release_permit(q.ticket)
+                    Flights.leave(q.ticket)
+                    return .Fail { failure: blood_meridian.api.Failure { status: 503, kind: "overloaded_error", message: "Meridian is shutting down and is not accepting new requests. Retry against another instance.", retry_after: .Some(5) } }
+                },
+            }
         }
     }
-    if std.sys.Clock.now() > q.deadline {
-        let what = if f.permit { "a free Claude Code process or this session's running turn" } else { "a MERIDIAN_MAX_CONCURRENT permit" }
+    // Our own release doesn't count as a change.
+    q.last_version = Flights.version()
+    if late {
+        let what = if f.permit { "a free Claude Code process or this session's running turn" } else { "this session's running turn or a MERIDIAN_MAX_CONCURRENT permit" }
         if f.permit {
             f.permit = false
-            release_permit()
+            release_permit(q.ticket)
         }
+        Flights.leave(q.ticket)
         return .Fail { failure: blood_meridian.api.Failure { status: 503, kind: "overloaded_error", message: "Timed out after ${q.wait_ms} ms waiting for $what. Retry shortly.", retry_after: .Some(5) } }
     }
     f.queued = .Some(q)
     .Wait
+}
+
+/// The request no longer waits (its client left): its ticket and any permit go back.
+priv fn abandon(mut f: Flight) needs { blood_meridian.cc.Pool, Flights, Bell } {
+    if move std.mem.replace(mut f.queued, .None) is .Some(q) { Flights.leave(q.ticket) }
+    if f.turn != 0 { blood_meridian.cc.Pool.cancel(f.turn) }
+    if f.permit {
+        f.permit = false
+        release_permit(0)
+    }
+}
+
+/// Wakes the reactor every 150 ms while any stream waits, so a freed slot or permit is never
+/// missed and a stream's queue deadline is kept; with none waiting it sleeps until kicked.
+pub fn queue_ticker() needs { blood_meridian.cc.Pool, Flights, Bell, std.sys.Clock } {
+    while !blood_meridian.cc.Pool.closing() {
+        if Flights.waiting_streams() > 0 {
+            Bell.ring()
+            std.sys.Clock.sleep(std.time.millis(150))
+        } else {
+            Flights.wait_kick(60_000_000_000)
+        }
+    }
 }
 
 /// The turn started: its row learns how it was routed, and the request line is logged.
@@ -344,6 +537,7 @@ priv fn begin_turn(mut f: Flight, turn: u64, slot: u64, route: blood_meridian.cc
     f.row.sdk_queue_wait_ms = .Some(0.0)
     f.turn = turn
     f.started_ns = now
+    f.last_write_ns = now
     log_request(q.max_concurrent, q.plan, f.stream, q.message_count, f.row, route, sid, (now - f.arrival_ns) / 1_000_000)
 }
 
@@ -380,6 +574,9 @@ pub fn handle_messages(settings: blood_meridian.config.Settings, id: u64, req: h
         return refuse(id, move row, arrival, invalid("messages must be an array of {role, content} objects"))
     }
     let hashes = blood_meridian.cc.chain(msgs)
+    let .Some(ticket) = Flights.enqueue(plan.session.key, body.stream, settings.max_queued) else {
+        return refuse(id, move row, arrival, blood_meridian.api.Failure { status: 503, kind: "overloaded_error", message: "${settings.max_queued} requests are already waiting. Retry shortly.", retry_after: .Some(5) })
+    }
     let turn_req = blood_meridian.cc.TurnRequest {
         spec: plan.spec.clone(),
         messages: body.messages.clone(),
@@ -410,11 +607,12 @@ pub fn handle_messages(settings: blood_meridian.config.Settings, id: u64, req: h
             max_concurrent: settings.max_concurrent,
             plan,
             message_count: body.message_count,
+            ticket,
         }),
     }
     loop {
         if Flights.gone(id) {
-            if f.permit { release_permit() }
+            abandon(mut f)
             return cancelled(id, f.row.clone(), arrival)
         }
         match try_start(mut f) {
@@ -425,7 +623,10 @@ pub fn handle_messages(settings: blood_meridian.config.Settings, id: u64, req: h
             .Fail { failure } => return refuse(id, f.row.clone(), arrival, failure),
             .Wait => {
                 // A stream answers 200 now and waits on the reactor, pinging, as Meridian's did.
-                if f.stream { break }
+                if f.stream {
+                    Flights.kick()
+                    break
+                }
             },
         }
         sleep_ms(WAIT_STEP_MS)
@@ -433,8 +634,7 @@ pub fn handle_messages(settings: blood_meridian.config.Settings, id: u64, req: h
     if f.stream {
         if move Flights.attach(id, f) is .Some(back) {
             let left = back
-            if left.turn != 0 { blood_meridian.cc.Pool.cancel(left.turn) }
-            if left.permit { release_permit() }
+            abandon(mut left)
             finish_row(mut left, 499, .Some("request_cancelled"))
             return http.Outcome.Abort
         }
@@ -480,7 +680,7 @@ priv fn log_request(max_concurrent: u64, plan: blood_meridian.adapt.Plan, stream
     let session = if route is .Continued | .Forked { short } else { "new" }
     line.push(" lineage=${row.lineage_type ?? "new"} session=$session route=${route_name(route)}")
     if plan.agent_mode is .Some(m) { line.push(" agent=$m") }
-    line.push(" key=${plan.session.key} sdkActive=${Flights.permits()}/$max_concurrent sdkQueued=0 sessionWait=${wait_ms}ms msgCount=$message_count")
+    line.push(" key=${plan.session.key} sdkActive=${Flights.permits()}/$max_concurrent sdkQueued=${Flights.waiting()} sessionWait=${wait_ms}ms msgCount=$message_count")
     std.sys.Stdio.eprintln("[PROXY] $line")
     blood_meridian.telemetry.log(.Info, .Session, .Some(row.request_id.clone()), line)
 }
@@ -571,7 +771,7 @@ pub fn pull_flight(id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { b
         let (status, error) = outcome_of(e)
         f.tr.finish(e, mut events)
         write_frames(events, mut out)
-        if f.permit { release_permit() }
+        if f.permit { release_permit(0) }
         finish_row(mut f, status, error)
         Flights.finish(id)
         return .Done
@@ -600,8 +800,7 @@ priv fn write_frames(events: [blood_meridian.api.ClientEvent], mut out: std.byte
 /// `499`.
 pub fn close_flight(id: u64) needs { blood_meridian.cc.Pool, Flights, Bell, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Stdio } {
     let .Some(f) = Flights.close(id) else { return }
-    if f.turn != 0 { blood_meridian.cc.Pool.cancel(f.turn) }
-    if f.permit { release_permit() }
+    abandon(mut f)
     finish_row(mut f, 499, .Some("request_cancelled"))
 }
 
@@ -609,14 +808,13 @@ pub fn close_flight(id: u64) needs { blood_meridian.cc.Pool, Flights, Bell, bloo
 priv fn answer_json(id: u64, move f: Flight, sid: str) -> http.Outcome needs { blood_meridian.cc.Pool, Flights, Bell, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Stdio } {
     loop {
         if Flights.gone(id) {
-            blood_meridian.cc.Pool.cancel(f.turn)
-            release_permit()
+            abandon(mut f)
             finish_row(mut f, 499, .Some("request_cancelled"))
             return http.Outcome.Abort
         }
         let events: Vec<blood_meridian.api.ClientEvent> = []
         if move advance(mut f, mut events) is .Some(e) {
-            release_permit()
+            release_permit(0)
             let (status, error) = outcome_of(e)
             let res: http.Response = match e {
                 .Reply { stop, result_text } => {

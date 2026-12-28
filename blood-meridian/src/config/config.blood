@@ -15,6 +15,7 @@ pub const DEFAULT_UPSTREAM_IDLE_MS: u64 = 90_000
 pub const DEFAULT_RETENTION_DAYS: u64 = 30
 pub const DEFAULT_RETENTION_INTERVAL_HOURS: u64 = 24
 pub const DEFAULT_QUEUE_WAIT_MS: u64 = 300_000
+pub const DEFAULT_MAX_QUEUED: u64 = 1024
 pub const DEFAULT_DEFER_TOOL_THRESHOLD: u64 = 15
 
 /// A Claude subscription login: Meridian's `oauth-token` profile. The token is a secret, so a
@@ -61,6 +62,9 @@ pub struct Settings {
     /// How long a request may wait for its session's running turn, a free process or a
     /// `MERIDIAN_MAX_CONCURRENT` permit before it is refused with `503` (`BLOOD_MERIDIAN_QUEUE_WAIT_MS`).
     pub queue_wait_ms: u64 = DEFAULT_QUEUE_WAIT_MS,
+    /// Most requests waiting at once (`BLOOD_MERIDIAN_MAX_QUEUED`); past it a request is refused
+    /// with `503` before any header.
+    pub max_queued: u64 = DEFAULT_MAX_QUEUED,
     /// `false` when `MERIDIAN_1M_CONTEXT_SUPPORT` is `0`, `false` or `no`: no `[1m]` aliases.
     pub one_m_support: bool = true,
     /// `MERIDIAN_OPUS_MODEL=opus` / `MERIDIAN_FABLE_MODEL=fable` opt out of `[1m]`;
@@ -121,6 +125,7 @@ pub fn from_env() -> Settings needs { std.sys.Env } fails { Invalid } {
     s.retention_days = positive(mut s.warnings, "RETENTION_DAYS", DEFAULT_RETENTION_DAYS)
     s.retention_interval_hours = positive(mut s.warnings, "RETENTION_INTERVAL_HOURS", DEFAULT_RETENTION_INTERVAL_HOURS)
     s.queue_wait_ms = blood_positive(mut s.warnings, "BLOOD_MERIDIAN_QUEUE_WAIT_MS", DEFAULT_QUEUE_WAIT_MS)
+    s.max_queued = blood_positive(mut s.warnings, "BLOOD_MERIDIAN_MAX_QUEUED", DEFAULT_MAX_QUEUED)
     let one_m = std.text.lower(meridian_env("1M_CONTEXT_SUPPORT") ?? "")
     s.one_m_support = !(one_m == "0" || one_m == "false" || one_m == "no")
     s.opus_model = std.text.lower((meridian_env("OPUS_MODEL") ?? "").trim())

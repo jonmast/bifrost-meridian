@@ -187,11 +187,26 @@ priv fn to_snake(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
-/// The JSON number grammar `repairTypeSlip` accepts: `-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?`, with
-/// the integer, fraction and exponent parts.
-priv fn number_parts(s: str) -> Option<(str, str, i64)> {
+/// The largest integer JavaScript represents exactly (`Number.MAX_SAFE_INTEGER`).
+pub const MAX_SAFE_INTEGER: str = "9007199254740991"
+/// Exponents are saturated here: far past any double, small enough to never overflow.
+priv const EXP_LIMIT: i64 = 1_000_000_000
+
+/// A decimal number as `±digits × 10^scale`, with no leading or trailing zeros in `digits`;
+/// `digits` is empty for zero.
+@derive(Eq, Show)
+pub struct Decimal {
+    pub negative: bool,
+    pub digits: str,
+    pub scale: i64,
+}
+
+/// The JSON number grammar `repairTypeSlip` accepts, `-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?`, as a
+/// `Decimal`. An exponent of any length is accepted (saturated at a billion).
+pub fn parse_decimal(s: str) -> Option<Decimal> {
     let i: u64 = 0
-    if i < s.len() && s.byte(i) == '-' { i += 1 }
+    let negative = i < s.len() && s.byte(i) == '-'
+    if negative { i += 1 }
     let int_start = i
     if i >= s.len() || !std.text.is_ascii_digit(s.byte(i)) { return .None }
     if s.byte(i) == '0' { i += 1 } else {
@@ -215,45 +230,75 @@ priv fn number_parts(s: str) -> Option<(str, str, i64)> {
             i += 1
         }
         let e0 = i
-        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
-        if i == e0 || i - e0 > 6 { return .None }
-        let n = (try std.num.parse_i64(s[e0..i].clone())).ok() ?? 0
-        exp = if neg { 0 - n } else { n }
+        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) {
+            let d = (s.byte(i) - '0').to_i64()
+            if exp < EXP_LIMIT { exp = exp * 10 + d }
+            i += 1
+        }
+        if i == e0 { return .None }
+        if exp > EXP_LIMIT { exp = EXP_LIMIT }
+        if neg { exp = 0 - exp }
     }
     if i != s.len() { return .None }
-    .Some((int, frac, exp))
+    // Strip zeros from both ends of the digits; each trailing one moves into the scale.
+    let all = "$int$frac"
+    let lo: u64 = 0
+    while lo < all.len() && all.byte(lo) == '0' { lo += 1 }
+    let hi = all.len()
+    while hi > lo && all.byte(hi - 1) == '0' { hi -= 1 }
+    if lo == hi { return .Some(Decimal { negative, digits: "", scale: 0 }) }
+    let digits: str = all[lo..hi].clone()
+    let trailing = (all.len() - hi).to_i64()
+    .Some(Decimal { negative, digits, scale: exp - frac.len().to_i64() + trailing })
 }
 
-/// Whether a number's digits make a safe integer, by `repairTypeSlip`'s integer check (a
-/// non-integral decimal is refused; magnitude kept within 15 significant places).
-priv fn integral(int: str, frac: str, exp: i64) -> bool {
-    let all = "$int$frac"
-    let k: u64 = 0
-    while k < all.len() && all.byte(k) == '0' { k += 1 }
-    let digits: str = all[k..].clone()
-    if digits.is_empty() { return true }
-    let scale = exp - frac.len().to_i64()
-    if scale < 0 {
-        let drop = (0 - scale).to_u64()
-        if drop > digits.len() { return false }
-        let tail: str = digits[digits.len() - drop..].clone()
-        for b in 0..tail.len() {
-            if tail.byte(b) != '0' { return false }
-        }
+/// `Number.isSafeInteger` of the value: integral, and at most `MAX_SAFE_INTEGER` in magnitude.
+pub fn is_safe_integer(d: Decimal) -> bool {
+    if d.digits.is_empty() { return true }
+    if d.scale < 0 { return false }
+    let places = d.digits.len().to_i64() + d.scale
+    if places < MAX_SAFE_INTEGER.len().to_i64() { return true }
+    if places > MAX_SAFE_INTEGER.len().to_i64() { return false }
+    "${d.digits}${"0".repeat(d.scale.to_u64())}" <= MAX_SAFE_INTEGER
+}
+
+/// A safe integer as JavaScript prints it (`-0` is `0`).
+priv fn integer_text(d: Decimal) -> str {
+    if d.digits.is_empty() { return "0" }
+    let text = "${d.digits}${"0".repeat(d.scale.to_u64())}"
+    if d.negative { "-$text" } else { text }
+}
+
+/// The number as `JSON.stringify(Number(s))` prints it, or `None` when it isn't finite (kept as the
+/// string, as `Number.isFinite` decides) or when printing it exactly isn't cheap here (more than 15
+/// significant digits, or subnormal), in which case the caller keeps the client's text.
+pub fn js_number_text(d: Decimal) -> Option<str> {
+    if d.digits.is_empty() { return .Some("0") }
+    let k = d.digits.len().to_i64()
+    // The value is 0.digits × 10^n.
+    let n = d.scale + k
+    if n > 309 { return .None }
+    // Just under 10^309: finite up to the largest double's digits.
+    if n == 309 && k <= 17 && "${d.digits}${"0".repeat((17 - k).to_u64())}" > "17976931348623157" { return .None }
+    if n == 309 && k > 17 && d.digits > "17976931348623157" { return .None }
+    if n < -323 { return .Some("0") }
+    if n == 309 || n < -306 || k > 15 { return .Some("") }
+    let digits = d.digits
+    let body: str = if k <= n && n <= 21 {
+        "$digits${"0".repeat((n - k).to_u64())}"
+    } else if 0 < n && n <= 21 {
+        let cut = n.to_u64()
+        "${digits[0..cut]}.${digits[cut..]}"
+    } else if -6 < n && n <= 0 {
+        "0.${"0".repeat((0 - n).to_u64())}$digits"
+    } else {
+        let e = n - 1
+        let mantissa: str = if k > 1 { "${digits[0..1]}.${digits[1..]}" } else { digits.clone() }
+        let sign = if e >= 0 { "+" } else { "-" }
+        let mag = if e >= 0 { e } else { 0 - e }
+        "${mantissa}e$sign$mag"
     }
-    digits.len().to_i64() + scale <= 15
-}
-
-/// An integral number as JavaScript prints it (`"2.0"` → `2`, `"1e2"` → `100`, `"-0"` → `0`).
-priv fn integer_text(negative: bool, int: str, frac: str, exp: i64) -> str {
-    let all = "$int$frac"
-    let scale = exp - frac.len().to_i64()
-    let digits: str = if scale < 0 { all[0..all.len() - (0 - scale).to_u64()].clone() } else { "$all${"0".repeat(scale.to_u64())}" }
-    let k: u64 = 0
-    while k + 1 < digits.len() && digits.byte(k) == '0' { k += 1 }
-    let out: str = digits[k..].clone()
-    if out.is_empty() || out == "0" { return "0" }
-    if negative { "-$out" } else { out }
+    .Some(if d.negative { "-$body" } else { body })
 }
 
 /// `repairTypeSlip` plus its recursion (`repairCapturedValue`): `v` as JSON text, with a string
@@ -268,12 +313,15 @@ pub fn repair_value(schema: Option<std.json.Value>, v: std.json.Value) -> str {
         let text = sv.to_owned()
         if kind == "number" || kind == "integer" {
             let t = text.trim()
-            let .Some((int, frac, exp)) = number_parts(t) else { return v.encode() }
+            let .Some(d) = parse_decimal(t) else { return v.encode() }
+            // `Number(value)` must be finite, as `repairTypeSlip` checks.
+            let .Some(js) = js_number_text(d) else { return v.encode() }
             if kind == "integer" {
-                if !integral(int, frac, exp) { return v.encode() }
-                return integer_text(t.starts_with("-"), int, frac, exp)
+                if !is_safe_integer(d) { return v.encode() }
+                return integer_text(d)
             }
-            return t
+            // An exact JavaScript form isn't cheap here: the client's text has the same value.
+            return if js.is_empty() { t } else { js }
         }
         if kind == "boolean" {
             return if text == "true" { "true" } else if text == "false" { "false" } else { v.encode() }

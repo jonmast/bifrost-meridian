@@ -18,7 +18,7 @@ A reimplementation of the Meridian Upstream (Claude Code as an Anthropic Message
 
 A `/v1/messages` request runs on a worker of the server's worker lane (`BodyPlan.Worker`), so parsing a large body never blocks the reactor. The worker parses, validates and plans the request (every `400` comes before any header). Then:
 
-- **A streaming request** gets its `200` and SSE head at once, as Meridian answered. The reactor waits for its session, a process and a `MERIDIAN_MAX_CONCURRENT` permit, sending `: ping` (one at once, then every 15 s), and then streams the turn.
+- **A streaming request** gets its `200` and SSE head at once, as Meridian answered. The reactor waits for its session, a process and a `MERIDIAN_MAX_CONCURRENT` permit, sending `: ping` (one at once if it has to wait, then every 15 s), and then streams the turn.
 - **A non-streaming request** waits on the worker, polls the turn itself, and answers one JSON message.
 
 ### Adapters and session keys
@@ -65,6 +65,7 @@ A `/v1/messages` request runs on a worker of the server's worker lane (`BodyPlan
   - a string where the schema declares a number, integer, boolean, object or array is converted when unambiguous, nested fields included;
   - with a required field missing, `snake_case` and `camelCase` keys are renamed to the schema's;
   - `task`'s `subagent_type` resolves to an agent name (`Explore` → `explore`, `general-purpose` → `general`).
+  - a numeric string becomes a number in JavaScript's form (`"1.50"` → `1.5`, `"-0"` → `0`, `"1e21"` → `1e+21`), but keeps the client's digits when it has more than 15 significant digits or is subnormal. An integer field takes only whole values up to 9007199254740991 (`Number.MAX_SAFE_INTEGER`), and a value that isn't finite (`"1e400"`) stays a string.
 
   The CLI keeps the model's own input. The pool's digest reads tool_use ids, not inputs, so the next request still continues.
 - **Task agents.** For OpenCode and generic clients, the agents a `task` tool describes (else its `subagent_type` enum), with Meridian's defaults (`build`, `plan`, `explore`, `general`), Title-Case variants and `general-purpose`, are named in Meridian's note at the end of the client prompt ("IMPORTANT: When using the task/Task tool, the subagent_type parameter must be one of these exact values …").
@@ -152,7 +153,9 @@ Ignored: `anthropic-beta`, `anthropic-version`, `x-meridian-profile` (the first 
   - A request that answers only some of them, or sends text instead, gets a `400`.
 - **Busy sessions and a full pool:**
   - A session whose process is mid-turn (or stopping) answers `SessionBusy`. A request also needs a free slot and one of `MERIDIAN_MAX_CONCURRENT` permits.
-  - A non-streaming request's worker retries every 20 ms; a stream retries on the reactor whenever it wakes (a slot or permit freed, events, or its 5 s tick). Either way the history is normalized once, up front.
+  - Waiters are served first come, first served: each takes a ticket on arrival. Only the oldest waiter of a session may try, and a permit goes to the oldest waiter that can use one. A waiter whose session is busy gives its permit back; one waiting only for a slot keeps it.
+  - A non-streaming request's worker retries every 20 ms. A stream retries on the reactor only when the pool or the queue changed, or its deadline passed; while any stream waits, the reactor is woken every 150 ms, so its deadline is kept. Either way the history is normalized once, up front, and a request that must wait builds no replay text.
+  - At most `BLOOD_MERIDIAN_MAX_QUEUED` requests wait at once; one more gets `503 overloaded_error` with `retry-after: 5` before any header.
   - Past `BLOOD_MERIDIAN_QUEUE_WAIT_MS`, a non-streaming request gets a `503`, and a stream an `overloaded_error` frame.
   - A full pool stops the least recently used idle process (an idle one-shot's first), else a parked one; never a running one, nor a waiting child's parent.
 - **Lifecycle.**
@@ -219,7 +222,8 @@ This replaces the chart's Node `retention` sidecar.
 | JSON usage | The non-streaming body keeps `cache_creation` (the 5m/1h split); Bifrost and Sextant read it. |
 | `generic` adapter | Clients Meridian served as `opencode` by default report `generic`; opencode-scrub and the Task-agent note still apply to them. |
 | `sdkSessionId` | Stable across a session's continued turns (Meridian's changed every turn), which shifts Sextant's token alerts (see Telemetry). |
-| Queued streams | A stream gets its `200` before it waits, as in Meridian, but its first `: ping` goes out at once rather than after 15 s. |
+| Queued streams | A stream gets its `200` before it waits, as in Meridian, but a stream that has to wait gets its first `: ping` at once rather than after 15 s. Waiting requests are capped (`BLOOD_MERIDIAN_MAX_QUEUED`). |
+| Tool input numbers | A repaired number is written in JavaScript's form except with more than 15 significant digits or when subnormal, where the client's digits are kept (Meridian's `Number()` would round them). |
 | Child environment | An allowlist: no `MERIDIAN_*` variable, `MERIDIAN_PROFILES` or API key reaches the CLI. |
 | Retention | Built in (no Node sidecar). |
 | Fork points | In memory: after a restart each session replays once. |
@@ -250,6 +254,7 @@ The image builds with `BLOOD_CPU=generic`, since some nodes have no AVX2 and Blo
 | `MERIDIAN_HOST` | `0.0.0.0` | IPv4 only. |
 | `MERIDIAN_MAX_CONCURRENT` | `10` | Turns in flight at once, a request's permit held from its wait to its end. |
 | `BLOOD_MERIDIAN_QUEUE_WAIT_MS` | `300000` | How long a request may wait for its session, a process or a permit before a `503`. |
+| `BLOOD_MERIDIAN_MAX_QUEUED` | `1024` | Most requests waiting at once; one more gets a `503` with `retry-after: 5`. |
 | `MERIDIAN_SHUTDOWN_GRACE_MS` | `30000` | How long open requests get to finish after SIGTERM or SIGINT. |
 | `MERIDIAN_IDLE_TIMEOUT_SECONDS` | `120` | How long a connection may take to send a request. |
 | `MERIDIAN_UPSTREAM_IDLE_MS` | `90000` | A turn fails after this long without output from its process. |

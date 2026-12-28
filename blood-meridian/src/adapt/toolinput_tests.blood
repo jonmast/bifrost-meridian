@@ -110,3 +110,28 @@ test "a plan carries the Task note, tool schemas and structured output" {
     let so = plan(s, Headers { pairs: [("x-session-id", "s")] }, Request { model: "opus", body: jv(r#"{"messages":[],"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}}"#) })?
     assert so.structured && so.spec.json_schema == r#"{"type":"object"}"#
 }
+
+test "number slips: zeros, huge exponents and non-finite values never trap" {
+    let types = r#"{"properties":{"n":{"type":"number"},"i":{"type":"integer"}}}"#
+    // An all-zero value is 0 whatever its exponent (once a trap, once a megabyte of zeros).
+    assert norm(r#"{"i":"0.00e-5","n":"0.00e-5"}"#, types) == r#"{"i":0,"n":0}"#
+    assert norm(r#"{"i":"0e999999","n":"-0e999999999999"}"#, types) == r#"{"i":0,"n":0}"#
+    assert norm(r#"{"i":"1e-400","n":"1e-400"}"#, types) == r#"{"i":"1e-400","n":0}"#
+    // Not finite: kept as the string, as Number.isFinite decides.
+    assert norm(r#"{"n":"1e400","i":"1e400"}"#, types) == r#"{"n":"1e400","i":"1e400"}"#
+    // The largest double is finite (17 digits: its own text is kept, as a number).
+    assert norm(r#"{"n":"1.7976931348623157e308"}"#, types) == r#"{"n":1.7976931348623157e308}"#
+    assert norm(r#"{"n":"1.8e308"}"#, types) == r#"{"n":"1.8e308"}"#
+    // JavaScript's form where it is cheap to give exactly.
+    assert norm(r#"{"n":"1.50"}"#, types) == r#"{"n":1.5}"# && norm(r#"{"n":"-0"}"#, types) == r#"{"n":0}"#
+    assert norm(r#"{"n":"1e21"}"#, types) == r#"{"n":1e+21}"# && norm(r#"{"n":"1e20"}"#, types) == r#"{"n":100000000000000000000}"#
+    assert norm(r#"{"n":"0.0000015"}"#, types) == r#"{"n":0.0000015}"# && norm(r#"{"n":"1.5e-7"}"#, types) == r#"{"n":1.5e-7}"#
+    assert norm(r#"{"n":"123456789012345678"}"#, types) == r#"{"n":123456789012345678}"#
+    // Integers: the safe-integer bound, not a digit count.
+    assert norm(r#"{"i":"9007199254740991"}"#, types) == r#"{"i":9007199254740991}"#
+    assert norm(r#"{"i":"9007199254740992"}"#, types) == r#"{"i":"9007199254740992"}"#
+    assert norm(r#"{"i":"90071992547409.91e2"}"#, types) == r#"{"i":9007199254740991}"#
+    assert parse_decimal("0.00e-5") == Option<Decimal>.Some(Decimal { negative: false, digits: "", scale: 0 })
+    assert parse_decimal("-12.300e2") == Option<Decimal>.Some(Decimal { negative: true, digits: "123", scale: 1 })
+    assert parse_decimal("01").is_none() && parse_decimal("1.").is_none() && parse_decimal("1e").is_none() && parse_decimal("").is_none() && parse_decimal("-").is_none()
+}

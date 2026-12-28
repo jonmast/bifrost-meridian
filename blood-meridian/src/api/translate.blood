@@ -64,6 +64,8 @@ pub struct Translator {
     /// Structured output: no stream event reaches the client; the result's `structured_output`
     /// becomes one text block.
     pub structured: bool = false,
+    /// When the turn ended (epoch ms): a synthetic message is `msg_<this>`, as Meridian names it.
+    pub ended_ms: u64 = 0,
     pub blocks: Vec<BlockBuild> = [],
 }
 
@@ -180,13 +182,7 @@ priv fn Translator.on_stream(mut t: Translator, raw: str, mut out: Vec<ClientEve
                 }
             }
             if kind == "content_block_stop" {
-                if move t.buffered.remove(c) is .Some((name, json)) {
-                    if !json.is_empty() {
-                        let fixed = blood_meridian.adapt.repair_tool_input(name, json, t.schema_of(name), t.agents)
-                        let delta = "{\"type\":\"input_json_delta\",\"partial_json\":${std.json.encode(fixed)}}"
-                        t.emit("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":$c,\"delta\":$delta}", mut out)
-                    }
-                }
+                t.flush_input(c, mut out)
                 t.open.retain { x => x != c }
             } else if ev.get_view("delta") is .Some(d) && str_at(d, "type") == "text_delta" && !str_at(d, "text").is_empty() {
                 t.text_events += 1
@@ -237,6 +233,7 @@ priv fn Translator.schema_of(t: Translator, name: str) -> Option<std.json.Value>
 
 /// The ending for a final pool event.
 pub fn Translator.ending(mut t: Translator, e: blood_meridian.cc.Event, now_ms: u64) -> Ending {
+    t.ended_ms = now_ms
     match e {
         .Parked { .. } => .Reply { stop: "tool_use", result_text: "" },
         .Done { result, raw } => {
@@ -327,15 +324,26 @@ pub fn Translator.finish(mut t: Translator, ending: Ending, mut out: Vec<ClientE
 
 priv fn Translator.close_open(mut t: Translator, mut out: Vec<ClientEvent>) {
     for c in std.mem.take(mut t.open) {
+        // Input held for repair goes out before its block closes, as Meridian flushes held args.
+        t.flush_input(c, mut out)
         t.emit("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":$c}", mut out)
     }
+}
+
+/// Sends the repaired input held for block `c`, if any.
+priv fn Translator.flush_input(mut t: Translator, c: u64, mut out: Vec<ClientEvent>) {
+    let .Some((name, json)) = t.buffered.remove(c) else { return }
+    if json.is_empty() { return }
+    let fixed = blood_meridian.adapt.repair_tool_input(name, json, t.schema_of(name), t.agents)
+    let delta = "{\"type\":\"input_json_delta\",\"partial_json\":${std.json.encode(fixed)}}"
+    t.emit("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":$c,\"delta\":$delta}", mut out)
 }
 
 /// No API message was streamed: a synthetic envelope, carrying the result text if there is any.
 priv fn Translator.synthesize_start(mut t: Translator, text: str, mut out: Vec<ClientEvent>) {
     t.started = true
     let usage = "{\"input_tokens\":${t.usage.input_tokens ?? 0},\"output_tokens\":0}"
-    t.emit("message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_synthetic\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":${std.json.encode(t.model.clone())},\"stop_reason\":null,\"stop_sequence\":null,\"usage\":$usage}}", mut out)
+    t.emit("message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_${t.ended_ms}\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":${std.json.encode(t.model.clone())},\"stop_reason\":null,\"stop_sequence\":null,\"usage\":$usage}}", mut out)
     if text.is_empty() { return }
     let c = t.next
     t.next += 1

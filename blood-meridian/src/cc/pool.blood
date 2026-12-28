@@ -367,6 +367,19 @@ pub fn acquire_in(mut s: PoolState, req: TurnRequest, msgs: [ClientMsg], hashes:
             best_len = cp.len
         }
     }
+    // The process that wrote that transcript may still be stopping: in a slot it lost, or in its
+    // own (an idle timeout, a one-off child's stop).
+    if best is .Some((c, _)) {
+        let from = s.checkpoints[c].session_id
+        for other in s.slots {
+            if other.stopping_sid == from || (other.status == .Stopping && other.session_id == from) { return .SessionBusy }
+        }
+    }
+    // The session's old process (idle, parked, or on another launch key) gives up its slot. A
+    // request forked off a parent never takes the parent's. Checked before any replay text is
+    // built, so a request that must wait costs little to retry.
+    let picked: Option<u64> = if live.is_some() { live } else { free_slot(s, parent) }
+    let .Some(i) = picked else { return .Full }
     let route: Route = .Fresh
     let start: Start = .Fresh { session_id: new_session.clone() }
     let user: str = ""
@@ -377,10 +390,6 @@ pub fn acquire_in(mut s: PoolState, req: TurnRequest, msgs: [ClientMsg], hashes:
     if best is .Some((c, tail)) {
         let from = s.checkpoints[c].session_id.clone()
         let at = s.checkpoints[c].uuid.clone()
-        // The process that wrote that transcript may still be stopping in a slot it lost.
-        for other in s.slots {
-            if other.stopping_sid == from { return .SessionBusy }
-        }
         s.checkpoints[c].used_ms = wall_ms
         route = .Forked
         start = .Fork { from, at: .Some(at), session_id: new_session.clone() }
@@ -410,10 +419,6 @@ pub fn acquire_in(mut s: PoolState, req: TurnRequest, msgs: [ClientMsg], hashes:
         if results.is_empty() && blocks.is_empty() { return .Invalid { reason: "the request has no user content" } }
         user = user_content(results, blocks)
     }
-    // The session's old process (idle, parked, or on another launch key) gives up its slot. A
-    // request forked off a parent never takes the parent's.
-    let picked: Option<u64> = if live.is_some() { live } else { free_slot(s, parent) }
-    let .Some(i) = picked else { return .Full }
     let turn = s.new_id()
     let gen = turn
     let config_dir = profile_config_dir(s.config.config_root, spec.profile_id)

@@ -907,3 +907,18 @@ test "several user messages in a new session are trimmed like a replay" {
     assert acquire_req(mut s, msgs, req) is .Started { route: .Fresh, .. }
     assert s.slots[0].inbox[0] is .Spawn { job } && job.input.user.contains("[Meridian: 1 earlier messages (~") && !job.input.user.contains("w w w")
 }
+
+test "a child doesn't fork a transcript whose process is stopping in its own slot; a full pool says so before any replay is built" {
+    let s = pure_state(2)
+    let any = LaunchSpec { profile_id: "claude" }
+    let _ = acquire_in_session(mut s, conv([user("x")]), "claude", "ses", any, "")
+    finish_idle(mut s, 0, "hi", "u1")
+    // The parent's process is told to stop (an idle timeout), and is still stopping.
+    s.slots[0].status = .Stopping
+    let child = conv([user("x"), assistant("hi"), user("summarize")])
+    assert acquire_in_session(mut s, child, "claude", "ses#fork-compaction", any, "ses") == Acquired.SessionBusy
+    // Every slot busy: a request that would replay is refused as Full.
+    let t = pure_state(1)
+    let _ = acquire_in_session(mut t, conv([user("x")]), "claude", "A", any, "")
+    assert acquire_in_session(mut t, conv([user("q"), assistant("r"), user("y")]), "claude", "B", any, "") == Acquired.Full
+}

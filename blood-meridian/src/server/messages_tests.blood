@@ -64,6 +64,7 @@ priv fn with_server<R>(settings: blood_meridian.config.Settings, body: (u16) -> 
                 actors.push_linear(fork { blood_meridian.cc.slot_actor(i) })
             }
             let lane = fork { workers.run() }
+            let ticker = fork { queue_ticker() }
             let server = fork { e2e_serve(settings, workers, port) }
             let deadline = std.sys.Clock.now() + 5_000_000_000
             while port.load(.Acquire) == 0 && std.sys.Clock.now() < deadline {
@@ -75,6 +76,8 @@ priv fn with_server<R>(settings: blood_meridian.config.Settings, body: (u16) -> 
             workers.close()
             std.tasks.Task.join_ok(move lane)
             blood_meridian.cc.Pool.shutdown()
+            Flights.kick()
+            std.tasks.Task.join_ok(move ticker)
             Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move actors) { move t => std.tasks.Task.join_ok(move t) }
             r
         }
@@ -587,7 +590,10 @@ test "a request that can't get a process within the wait is refused with 503 and
                 let fr = row_of(port, "full", 2_000)
                 assert failed_row(fr, 503, "overloaded_error") && s_at(fr, ["mode"]) == "non-stream" && f_at(fr, ["queueWaitMs"]) >= 1_000.0
                 // A stream got its 200 and pings while it waited; the timeout is its error frame.
+                let t0 = std.sys.Clock.now()
                 let streamed = call(port, "POST", "/v1/messages", ocr("C", "full-s"), body_of("opus", true, [user("say:c")], ""))
+                // The error frame comes at the deadline, not at the next 5 s tick.
+                assert (std.sys.Clock.now() - t0) / 1_000_000 < 2_000
                 assert streamed.status == 200 && streamed.body.starts_with(": ping\n\n")
                 let ev = sse(streamed.body)
                 assert names(ev) == ["error"]
@@ -855,6 +861,73 @@ test "a resumed turn that misses the prompt cache raises Meridian's cache_miss a
                 // Every request's line is in the session log too; the cursor Sextant keeps sees them all.
                 let all = jv(call(port, "GET", "/telemetry/logs?limit=500", [], "").body)
                 assert all.len() == 4
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+test "the wait queue is first come first served, per session and for permits" {
+    let q = WaitQueue {}
+    let a = wq_enqueue(mut q, "S", true, 10) ?? 0
+    let b = wq_enqueue(mut q, "S", false, 10) ?? 0
+    let c = wq_enqueue(mut q, "T", true, 10) ?? 0
+    let d = wq_enqueue(mut q, "", true, 10) ?? 0
+    // Only the oldest of a session tries; one-shots wait on no session.
+    assert wq_may_try(q, a) && !wq_may_try(q, b) && wq_may_try(q, c) && wq_may_try(q, d)
+    // Permits go to the oldest waiter that can use one.
+    assert !wq_reserve(mut q, c, 2)
+    assert wq_reserve(mut q, a, 2) && wq_reserve(mut q, c, 2) && !wq_reserve(mut q, d, 2)
+    // A waiter whose session is mid-turn gives its permit back and stops claiming one.
+    wq_release(mut q, a)
+    wq_set_blocked(mut q, a, true)
+    assert wq_reserve(mut q, d, 2) && q.permits == 2
+    // Leaving moves the session's next waiter to the head.
+    let v = q.version
+    wq_leave(mut q, a)
+    assert wq_may_try(q, b) && q.version > v
+    // The queue is bounded.
+    let full = WaitQueue {}
+    assert wq_enqueue(mut full, "x", true, 1).is_some() && wq_enqueue(mut full, "y", true, 1).is_none()
+}
+
+test "waiters on one session are served in order and hold no permit; the queue is bounded" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+            let settings = blood_meridian.config.Settings { max_concurrent: 2, max_queued: 2, ..e2e_settings(root, 20_000) }
+            let ok = with_server(settings) { port =>
+                let a = send_req(port, "POST", "/v1/messages", ocr("S", "a"), body_of("opus", true, [user("sleepy:a")], ""))
+                assert poll_until(5_000) { starts(root) == 1 }
+                let b = send_req(port, "POST", "/v1/messages", ocr("S", "b"), body_of("opus", true, [user("say:b")], ""))
+                assert poll_until(5_000) { Flights.waiting() == 1 }
+                // B waits on S without a permit: another session is served at once.
+                assert Flights.permits() == 1
+                let other = call(port, "POST", "/v1/messages", ocr("T", "t"), body_of("opus", true, [user("say:t")], ""))
+                assert streamed_text(sse(other.body)).starts_with("t from ")
+                let c = send_req(port, "POST", "/v1/messages", ocr("S", "c"), body_of("opus", true, [user("say:c")], ""))
+                assert poll_until(5_000) { Flights.waiting() == 2 }
+                assert Flights.permits() == 1
+                // The queue is full: a third waiter is refused before any header.
+                let busy = call(port, "POST", "/v1/messages", ocr("S", "x"), body_of("opus", true, [user("say:x")], ""))
+                assert busy.status == 503 && std.text.lower(busy.head).contains("retry-after: 5") && s_at(jv(busy.body), ["error", "type"]) == "overloaded_error"
+                // A leaves; B then C are served, in that order.
+                close_conn(move a)
+                let rb = read_res(move b, 20_000)
+                let rc = read_res(move c, 20_000)
+                assert streamed_text(sse(rb.body)).starts_with("b from ") && streamed_text(sse(rc.body)).starts_with("c from ")
+                // The session log holds request lines newest first.
+                let lines = jv(call(port, "GET", "/telemetry/logs?category=session&limit=500", [], "").body)
+                let order: Vec<str> = []
+                for i in 0..lines.len() {
+                    let id = s_at((lines.at_view(i) ?? std.json.Value.Null).to_owned(), ["requestId"])
+                    if id == "b" || id == "c" { order.push(id) }
+                }
+                assert order == ["c", "b"]
+                assert poll_until(5_000) { Flights.permits() == 0 && Flights.waiting() == 0 }
                 true
             }?
             assert ok

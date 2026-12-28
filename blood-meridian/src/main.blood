@@ -32,6 +32,7 @@ pub fn run(settings: blood_meridian.config.Settings)
         for i in 0..blood_meridian.cc.Pool.slot_count() {
             tasks.push_linear(fork { blood_meridian.cc.slot_actor(i) })
         }
+        tasks.push_linear(fork { blood_meridian.server.queue_ticker() })
         if !home.is_empty() || !config_root.is_empty() {
             tasks.push_linear(fork { blood_meridian.cc.retention_loop(home, config_root, days, hours) })
         }
@@ -49,6 +50,7 @@ pub fn run(settings: blood_meridian.config.Settings)
             std.tasks.Task.join_ok(move lane)
         }
         blood_meridian.cc.Pool.shutdown()
+        blood_meridian.server.Flights.kick()
         Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t => std.tasks.Task.join_ok(move t) }
     }
     if move io_error is .Some(e) { fail e }
