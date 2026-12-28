@@ -36,6 +36,8 @@ Create `plugins/<name>/main.go` (a `main` package; `GetName()` must return `<nam
 
 The `quota-service` image layers and the Bun cache are small, so PRs write their own.
 
+Nothing can read a closed PR's or a released tag's caches, so `cache-cleanup.yml` deletes a PR's when it closes and the release's last job deletes its tag's (`scripts/delete-ref-caches.sh`; `DRY_RUN=1` lists instead). `main`'s expire 7 days after their last use.
+
 ```sh
 git submodule update --init       # once: the Plugins checks and the Gateway image need bifrost/
 scripts/check.sh                  # fast parts: bifrost-tags ci-changes plugins client-shared client-plugin pi-extension node quota blood-meridian
