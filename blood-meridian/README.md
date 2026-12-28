@@ -269,7 +269,7 @@ The image builds with `BLOOD_CPU=generic`, since some nodes have no AVX2 and Blo
 | `BLOOD_MERIDIAN_CLAUDE_PATH` | `/usr/local/bin/claude` | The Claude Code CLI. |
 | `BLOOD_MERIDIAN_WARM_PROCESSES` | `max(8, MERIDIAN_MAX_CONCURRENT)` | Most Claude Code processes alive at once. Parked processes hold slots, so a cap below `MERIDIAN_MAX_CONCURRENT` would leave turns waiting. Sessions with several lanes fill the pool faster, so a full pool may stop other sessions' parked processes, which then fork on their next turn. |
 | `BLOOD_MERIDIAN_LANES_PER_SESSION` | `4` | Processes (lanes) one session holds on a full pool: a conversation and its subagents and side calls sharing one id. Soft: with an empty slot a session may go past it, and its idle lanes are then the first a full pool stops. |
-| `BLOOD_MERIDIAN_PROCESS_IDLE_SECONDS` | `600` | An idle or parked process is stopped after this long unused. |
+| `BLOOD_MERIDIAN_PROCESS_IDLE_SECONDS` | `120` | An idle or parked process is stopped after this long unused. Short, because memory is the scarcer resource: tool round trips within a turn are seconds apart and stay warm, and a conversation that pauses frees its process and forks from its saved point next time. |
 | `MERIDIAN_CONFIG_DIR` | `$HOME/.config/meridian` | Each profile's `CLAUDE_CONFIG_DIR` is `<this>/profiles/<id>`, as in Meridian; the FIFOs go under `<this>/run`. |
 | `MERIDIAN_WORKDIR` | empty | The CLI's working directory (it names the transcript directory); empty inherits ours. |
 | `MERIDIAN_1M_CONTEXT_SUPPORT` | on | `0`, `false` or `no`: no `[1m]` aliases. |

@@ -11,7 +11,7 @@ pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 120_000
 pub const DEFAULT_CLAUDE_PATH: str = "/usr/local/bin/claude"
 pub const DEFAULT_WARM_PROCESSES: u64 = 8
 pub const DEFAULT_LANES_PER_SESSION: u64 = 4
-pub const DEFAULT_PROCESS_IDLE_SECONDS: u64 = 600
+pub const DEFAULT_PROCESS_IDLE_SECONDS: u64 = 120
 pub const DEFAULT_UPSTREAM_IDLE_MS: u64 = 90_000
 pub const DEFAULT_RETENTION_DAYS: u64 = 30
 pub const DEFAULT_RETENTION_INTERVAL_HOURS: u64 = 24
@@ -57,7 +57,7 @@ pub struct Settings {
     /// The most live processes (lanes) one session holds at once (`BLOOD_MERIDIAN_LANES_PER_SESSION`).
     pub lanes_per_session: u64 = DEFAULT_LANES_PER_SESSION,
     /// An idle or parked process is stopped after this long unused.
-    pub process_idle_ms: u64 = 600_000,
+    pub process_idle_ms: u64 = 120_000,
     /// A running turn fails after this long without output (`MERIDIAN_UPSTREAM_IDLE_MS`).
     pub upstream_idle_ms: u64 = DEFAULT_UPSTREAM_IDLE_MS,
     pub retention_days: u64 = DEFAULT_RETENTION_DAYS,

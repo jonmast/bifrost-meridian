@@ -13,7 +13,7 @@ pub const DEFAULT_WARM_PROCESSES: u64 = 8
 pub const SLOT_WAIT: u64 = std.u64.MAX
 /// Live processes (lanes) one session may hold at once.
 pub const DEFAULT_LANES_PER_SESSION: u64 = 4
-pub const DEFAULT_PROCESS_IDLE_MS: u64 = 600_000
+pub const DEFAULT_PROCESS_IDLE_MS: u64 = 120_000
 pub const DEFAULT_STALL_MS: u64 = 90_000
 /// Saved fork points kept for divergent requests, oldest dropped first.
 pub const MAX_CHECKPOINTS: u64 = 4096
