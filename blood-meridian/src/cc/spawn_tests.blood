@@ -1,0 +1,115 @@
+namespace blood_meridian.cc
+
+priv fn spec_with(kind: CacheKind) -> LaunchSpec {
+    LaunchSpec {
+        profile_id: "claude",
+        cache_kind: kind,
+        model: "opus[1m]",
+        system_prompt: "client prompt",
+        tools: [ToolDef { name: "bash" }, ToolDef { name: "read" }],
+        effort: .Some("medium"),
+    }
+}
+
+priv fn env_value(env: [str], key: str) -> Option<str> {
+    for kv in env {
+        if kv.starts_with("$key=") { return .Some(kv[key.len() + 1..].clone()) }
+    }
+    .None
+}
+
+test "child env is an allowlist plus Meridian's variables" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", "/usr/bin")
+        std.sys.Env.Test.set("HOME", "/home/claude")
+        std.sys.Env.Test.set("MERIDIAN_API_KEY", "secret-key")
+        std.sys.Env.Test.set("MERIDIAN_PROFILES", "[{\"oauthToken\":\"t\"}]")
+        std.sys.Env.Test.set("CLAUDE_PROXY_API_KEY", "x")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-ant")
+        std.sys.Env.Test.set("ANTHROPIC_AUTH_TOKEN", "tok")
+        std.sys.Env.Test.set("NODE_OPTIONS", "--inspect")
+        let host = host_env()
+        assert host.len() == 2
+        let extra: Vec<(str, str)> = [("MERIDIAN_HOST_ID", "m")]
+        for kv in host {
+            extra.push(kv.clone())
+        }
+        let env = child_env(spec_with(.Default), extra, "oauth-1", "/cfg/profiles/claude")
+        for kv in env {
+            assert !kv.starts_with("MERIDIAN_") && !kv.starts_with("CLAUDE_PROXY_") && !kv.starts_with("ANTHROPIC_API_KEY") && !kv.starts_with("ANTHROPIC_AUTH_TOKEN") && !kv.starts_with("NODE_OPTIONS")
+            assert !kv.contains("secret-key")
+        }
+        assert env_value(env, "PATH") == Option<str>.Some("/usr/bin")
+        assert env_value(env, "CLAUDE_CODE_OAUTH_TOKEN") == Option<str>.Some("oauth-1")
+        assert env_value(env, "CLAUDE_CONFIG_DIR") == Option<str>.Some("/cfg/profiles/claude")
+        assert env_value(env, "DISABLE_AUTO_COMPACT") == Option<str>.Some("1")
+        assert env_value(env, "CLAUDE_CODE_ENTRYPOINT") == Option<str>.Some("sdk-ts")
+        assert env_value(env, "ENABLE_TOOL_SEARCH") == Option<str>.Some("false")
+        assert env_value(env, "ENABLE_CLAUDEAI_MCP_SERVERS") == Option<str>.Some("false")
+        assert env_value(env, "CLAUDE_CODE_PROMPT_CACHE_TTL").is_none()
+        assert env_value(env, "FORCE_PROMPT_CACHING_5M").is_none()
+        assert env_value(env, "ANTHROPIC_DEFAULT_SONNET_MODEL") == Option<str>.Some("claude-sonnet-5-5")
+    }
+}
+
+test "the cache TTL follows the session kind" {
+    let none: Vec<(str, str)> = []
+    for kind in [CacheKind.Subagent, CacheKind.ForkCompaction] {
+        let env = child_env(spec_with(kind), none, "t", "/c")
+        assert env_value(env, "CLAUDE_CODE_PROMPT_CACHE_TTL") == Option<str>.Some("5m")
+        assert env_value(env, "FORCE_PROMPT_CACHING_5M").is_none()
+    }
+    let forced = child_env(spec_with(.Forced5m), none, "t", "/c")
+    assert env_value(forced, "FORCE_PROMPT_CACHING_5M") == Option<str>.Some("1")
+    assert env_value(forced, "CLAUDE_CODE_PROMPT_CACHE_TTL").is_none()
+}
+
+test "a model pin overrides the tier default once" {
+    let spec = LaunchSpec { model_pin: .Some(ModelPin { tier: "SONNET", id: "claude-sonnet-4-5" }), ..spec_with(.Default) }
+    let none: Vec<(str, str)> = []
+    let env = child_env(spec, none, "t", "/c")
+    assert env_value(env, "ANTHROPIC_DEFAULT_SONNET_MODEL") == Option<str>.Some("claude-sonnet-4-5")
+    assert env_value(env, "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK") == Option<str>.Some("1")
+    let count = env.filter { kv => kv.starts_with("ANTHROPIC_DEFAULT_SONNET_MODEL=") }.len()
+    assert count == 1
+}
+
+test "argv matches Meridian's without --max-turns, fresh and forked" {
+    let fresh = std.text.join(argv(spec_with(.Default), .Fresh { session_id: "s-new" }), " ")
+    assert fresh.starts_with("--output-format stream-json --verbose --input-format stream-json --thinking adaptive --effort medium --model opus[1m]")
+    assert fresh.contains("--allowedTools mcp__oc__bash,mcp__oc__read --disallowedTools Read,Write,")
+    assert fresh.contains("--tools  --setting-sources= --strict-mcp-config --permission-mode bypassPermissions --allow-dangerously-skip-permissions --include-partial-messages --system-prompt-snapshot off --session-id s-new --settings ")
+    assert !fresh.contains("--max-turns") && !fresh.contains("--resume")
+    let fork = std.text.join(argv(spec_with(.Default), .Fork { from: "s-old", at: .Some("u-7"), session_id: "s-new" }), " ")
+    assert fork.contains("--resume s-old --fork-session --resume-session-at u-7 --session-id s-new --settings")
+}
+
+test "the launch key ignores effort and nothing else" {
+    let a = spec_with(.Default)
+    let b = LaunchSpec { effort: .Some("max"), ..spec_with(.Default) }
+    assert launch_key(a) == launch_key(b)
+    assert launch_key(a) != launch_key(spec_with(.Subagent))
+    assert launch_key(a) != launch_key(LaunchSpec { system_prompt: "other", ..spec_with(.Default) })
+    assert launch_key(a) != launch_key(LaunchSpec { tools: [ToolDef { name: "bash" }], ..spec_with(.Default) })
+    assert launch_key(a) != launch_key(LaunchSpec { cwd: "/elsewhere", ..spec_with(.Default) })
+    assert launch_key(a) != launch_key(LaunchSpec { model: "sonnet", ..spec_with(.Default) })
+    assert launch_key(a) != launch_key(LaunchSpec { profile_id: "other", ..spec_with(.Default) })
+}
+
+test "initialize names the oc server and appends the prompt to the preset" {
+    let init = initialize_for(spec_with(.Default))
+    assert init.sdk_mcp_servers == ["oc"] && init.append_system_prompt == Option<str>.Some("client prompt") && init.system_prompt.is_none()
+    let bare = initialize_for(LaunchSpec { preset: false, tools: [], ..spec_with(.Default) })
+    assert bare.sdk_mcp_servers.is_empty() && bare.system_prompt == Option<Vec<str>>.Some(["client prompt"])
+    assert profile_config_dir("/home/claude/.config/meridian", "claude") == "/home/claude/.config/meridian/profiles/claude"
+}
+
+test "structured output and the advisor model reach the CLI's flags" {
+    let s = LaunchSpec { profile_id: "claude", json_schema: r#"{"type":"object"}"#, advisor_model: .Some("claude-opus-5-5") }
+    let a = std.text.join(argv(s, .Fresh { session_id: "sid" }), "\n")
+    assert a.contains("--model\nsonnet\n--json-schema\n{\"type\":\"object\"}\n")
+    assert a.contains("--settings\n{\"autoMemoryEnabled\":false,\"autoDreamEnabled\":false,\"skipWebFetchPreflight\":false,\"advisorModel\":\"claude-opus-5-5\"}")
+    assert !std.text.join(argv(LaunchSpec { profile_id: "claude" }, .Fresh { session_id: "sid" }), "\n").contains("--json-schema")
+    // A schema is part of the launch key.
+    assert launch_key(s) != launch_key(LaunchSpec { json_schema: "", ..s.clone() })
+}

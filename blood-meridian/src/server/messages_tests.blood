@@ -1,0 +1,936 @@
+namespace blood_meridian.server
+
+// End-to-end tests of `/v1/messages`: the real listener, worker lane and Exchange, a raw HTTP
+// client over loopback sockets, and real slot actors running `testdata/fake-claude`.
+
+priv fn e2e_pool(root: str, slots: u64, stall_ms: u64) -> blood_meridian.cc.PoolConfig needs { std.sys.Fs, std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    blood_meridian.cc.PoolConfig {
+        claude_path: std.sys.Fs.resolve("testdata/fake-claude") ?? "testdata/fake-claude",
+        config_root: root.clone(),
+        run_dir: std.path.join(root, "run"),
+        profiles: [blood_meridian.config.Profile { id: "claude", oauth_token: "tok-test" }],
+        slots,
+        stall_timeout_ns: stall_ms * 1_000_000,
+        init_timeout_ns: 10_000_000_000,
+        stop_grace_ns: 1_000_000_000,
+        host_env: [("PATH", path)],
+    }
+}
+
+priv fn e2e_settings(root: str, queue_wait_ms: u64) -> blood_meridian.config.Settings {
+    blood_meridian.config.Settings {
+        addr: http.LOOPBACK,
+        port: 0,
+        profiles: [blood_meridian.config.Profile { id: "claude", oauth_token: "tok-test" }],
+        config_root: root.clone(),
+        proxy_cwd: "/srv",
+        queue_wait_ms,
+        shutdown_grace_ms: 1_000,
+    }
+}
+
+/// Binds the server, hands its handle to `Bell` and its port to `port`, and serves until
+/// `Bell.shutdown()`.
+priv fn e2e_serve(settings: blood_meridian.config.Settings, workers: http.WorkerPool, port: std.sync.Atomic<u64>)
+    needs { blood_meridian.telemetry.Telemetry, blood_meridian.cc.Pool, Bell, Flights, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.SseHub }
+{
+    let (srv, handle) = http.BoundServer.bind(server_config(settings)) catch {
+        std.sys.IoError { .. } => return,
+    }
+    defer handle.release()
+    Bell.attach(handle.share())
+    port.store(srv.port().to_u64(), .Release)
+    provide { Exchange.Meridian(settings), http.Ticker.None, http.WorkerLane.FromPool(workers), http.PipeLane.None } {
+        let _: Option<()> = try srv.run()
+    }
+    Bell.detach()
+}
+
+/// Runs `body` against a live server with its worker lane and one actor per pool slot, then shuts
+/// everything down. `@inline` keeps `body` on the calling task, so it may assert.
+@inline
+priv fn with_server<R>(settings: blood_meridian.config.Settings, body: (u16) -> R) -> R
+    needs { blood_meridian.telemetry.Telemetry, blood_meridian.cc.Fifo, blood_meridian.cc.Pool, blood_meridian.cc.Wake, Bell, Flights, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { http.WorkerLimitExceeded }
+{
+    let workers = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 64, retry_after_secs: .Some(5) }, workers: 8 })?
+    defer workers.release()
+    let port: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let r = provide { http.SseHub.None, MessagesWorker(settings) } {
+        scope {
+            let actors = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0..blood_meridian.cc.Pool.slot_count() {
+                actors.push_linear(fork { blood_meridian.cc.slot_actor(i) })
+            }
+            let lane = fork { workers.run() }
+            let ticker = fork { queue_ticker() }
+            let server = fork { e2e_serve(settings, workers, port) }
+            let deadline = std.sys.Clock.now() + 5_000_000_000
+            while port.load(.Acquire) == 0 && std.sys.Clock.now() < deadline {
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            let r = body(port.load(.Acquire).to_u16())
+            Bell.shutdown()
+            std.tasks.Task.join_ok(move server)
+            workers.close()
+            std.tasks.Task.join_ok(move lane)
+            blood_meridian.cc.Pool.shutdown()
+            Flights.kick()
+            std.tasks.Task.join_ok(move ticker)
+            Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move actors) { move t => std.tasks.Task.join_ok(move t) }
+            r
+        }
+    }
+    r
+}
+
+// A raw HTTP/1.1 client.
+
+priv struct Res {
+    status: u64 = 0,
+    head: str = "",
+    body: str = "",
+}
+
+/// Opens a connection and sends one request; the response is read later with `read_res`.
+priv fn send_req(port: u16, method: str, path: str, headers: [(str, str)], body: str) -> Option<std.os.Fd> needs { std.sys.Net } {
+    send_req_with(port, method, path, headers, body, true)
+}
+
+/// `close: false` leaves the connection keep-alive, as Bifrost's client does.
+priv fn send_req_with(port: u16, method: str, path: str, headers: [(str, str)], body: str, close: bool) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let conn = if close { "Connection: close\r\n" } else { "" }
+    let req = "$method $path HTTP/1.1\r\nHost: localhost\r\n${conn}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n"
+    for (k, v) in headers { req.push("$k: $v\r\n") }
+    req.push("\r\n")
+    let r: Option<std.os.Fd> = try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        let sent = try {
+            std.sys.Net.send(fd, std.bytes.of_str(req))?
+            std.sys.Net.send(fd, std.bytes.of_str(body))?
+            std.sys.Net.set_nonblocking(fd, true)?
+        }
+        if sent.is_err() {
+            std.sys.Net.close_quiet(move fd)
+            fail std.sys.io(.Invalid, "send")
+        }
+        fd
+    }
+    r
+}
+
+/// Reads until the server closes the connection (or `ms` pass), then closes it.
+priv fn read_res(move conn: Option<std.os.Fd>, ms: u64) -> Res needs { std.sys.Net, std.sys.Clock } {
+    read_rest(move conn, ms, "")
+}
+
+/// `read_res` for a response whose first bytes, `head`, were already read.
+priv fn read_rest(move conn: Option<std.os.Fd>, ms: u64, head: str) -> Res needs { std.sys.Net, std.sys.Clock } {
+    let .Some(fd) = conn else { return Res {} }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(head)
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < deadline {
+        let r = try std.sys.Net.recv_upto(fd, mut buf, 1 << 20)
+        match r {
+            .Ok(n) => { if n == 0 { break } },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { break }
+                std.sys.Clock.sleep(std.time.millis(5))
+            },
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    parse_res(buf.view_of())
+}
+
+/// Bytes waiting to be read on the connection.
+priv fn pending_bytes(conn: Option<std.os.Fd>) -> u64 needs { std.sys.Net } {
+    let .Some(fd) = conn else { return 0 }
+    std.sys.Net.readable(fd) ?? 0
+}
+
+priv fn close_conn(move conn: Option<std.os.Fd>) needs { std.sys.Net } {
+    if move conn is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+/// Reads until `want` appears in what arrived (or `ms` pass), keeping the connection open.
+priv fn read_until(conn: Option<std.os.Fd>, want: str, ms: u64) -> str needs { std.sys.Net, std.sys.Clock } {
+    let .Some(fd) = conn else { return "" }
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < deadline {
+        let r = try std.sys.Net.recv_upto(fd, mut buf, 1 << 16)
+        if r is .Ok(0) { break }
+        let text: str = std.text.from_utf8_lossy(buf.view_of())
+        if text.contains(want) { return text }
+        if !(r is .Ok(_)) { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn call(port: u16, method: str, path: str, headers: [(str, str)], body: str) -> Res needs { std.sys.Net, std.sys.Clock } {
+    read_res(send_req(port, method, path, headers, body), 30_000)
+}
+
+priv fn parse_res(raw: [u8]) -> Res {
+    let text: str = std.text.from_utf8_lossy(raw)
+    let .Some(end) = (try text.find("\r\n\r\n")).ok() else { return Res { head: text } }
+    let head: str = text[0..end].clone()
+    let rest: str = text[end + 4..].clone()
+    let status = if head.len() >= 12 { std.num.parse_u64(head[9..12].clone()) ?? 0 } else { 0 }
+    let body = if std.text.lower(head).contains("transfer-encoding: chunked") { dechunk(rest) } else { rest }
+    Res { status, head, body }
+}
+
+priv fn dechunk(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let .Some(eol) = (try std.text.find_from(s, "\r\n", at)).ok() else { break }
+        let size_text: str = s[at..eol].trim()
+        let size = (try std.num.parse_u64_radix(size_text, 16)).ok() ?? 0
+        if size == 0 || eol + 2 + size > s.len() { break }
+        out.push(s[eol + 2..eol + 2 + size])
+        at = eol + 2 + size + 2
+    }
+    out
+}
+
+/// The SSE events of a body: (name, data), comments dropped.
+priv fn sse(body: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for frame in body.split("\n\n") {
+        let name = ""
+        let data = ""
+        for line in frame.lines() {
+            if line.starts_with("event: ") { name = line[7..].clone() }
+            if line.starts_with("data: ") { data = line[6..].clone() }
+        }
+        if !name.is_empty() { out.push((name, data)) }
+    }
+    out
+}
+
+priv fn names(events: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for (n, _) in events { out.push(n.clone()) }
+    out
+}
+
+priv fn jv(text: str) -> std.json.Value {
+    (try std.json.decode_value_bytes(std.bytes.of_str(text), 64)).ok() ?? std.json.Value.Null
+}
+
+priv fn at(v: std.json.Value, path: [str]) -> std.json.Value {
+    let cur = v.clone()
+    for k in path {
+        cur = if cur.get_view(k) is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+    }
+    cur
+}
+
+priv fn s_at(v: std.json.Value, path: [str]) -> str {
+    at(v, path).as_str() ?? ""
+}
+
+priv fn n_at(v: std.json.Value, path: [str]) -> u64 {
+    at(v, path).as_u64() ?? 0
+}
+
+priv fn user(text: str) -> str {
+    "{\"role\":\"user\",\"content\":${std.json.encode(text.clone())}}"
+}
+
+priv fn body_of(model: str, stream: bool, msgs: [str], extra: str) -> str {
+    "{\"model\":${std.json.encode(model.clone())},\"stream\":$stream,\"max_tokens\":1024,\"messages\":[${std.text.join(msgs.to_vec(), ",")}]$extra}"
+}
+
+priv const TOOLS: str = r#","tools":[{"name":"echo","description":"Echo","input_schema":{"type":"object","properties":{"n":{"type":"number"}}}}]"#
+
+priv fn oc(session: str) -> Vec<(str, str)> {
+    [("user-agent", "opencode/1.0"), ("x-opencode-session", session.clone())]
+}
+
+/// OpenCode headers with an `x-request-id`, which names the request's telemetry row.
+priv fn ocr(session: str, id: str) -> Vec<(str, str)> {
+    [("user-agent", "opencode/1.0"), ("x-opencode-session", session.clone()), ("x-request-id", id.clone())]
+}
+
+// Telemetry, as Sextant reads it.
+
+priv fn rows(port: u16) -> Vec<std.json.Value> needs { std.sys.Net, std.sys.Clock } {
+    let v = jv(call(port, "GET", "/telemetry/requests?limit=500&hops=1", [], "").body)
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(r) { out.push(r.to_owned()) }
+    }
+    out
+}
+
+/// The one row of request `id` (`Null` unless there is exactly one), waiting up to `ms` for it.
+priv fn row_of(port: u16, id: str, ms: u64) -> std.json.Value needs { std.sys.Net, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        let found = rows(port).filter { r => s_at(r, ["requestId"]) == id }
+        if found.len() == 1 { return found[0].clone() }
+        if found.len() > 1 || std.sys.Clock.now() >= deadline { return std.json.Value.Null }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn is_num(v: std.json.Value) -> bool {
+    v.is_number()
+}
+
+/// Whether `r` has the fields quota-service/internal/quota/meridiantelemetry.go decodes, with the
+/// types it decodes them as (optional fields may be absent or null).
+priv fn sextant_typed(r: std.json.Value) -> bool {
+    let strs = ["requestId", "model", "mode"]
+    for k in strs { if !at(r, [k.clone()]).is_str() { return false } }
+    for k in ["timestamp", "status", "queueWaitMs", "upstreamDurationMs", "totalDurationMs"] {
+        if !is_num(at(r, [k.clone()])) { return false }
+    }
+    for k in ["isResume", "isPassthrough"] { if !at(r, [k.clone()]).is_bool() { return false } }
+    for k in ["adapter", "requestSource", "lineageType", "sdkSessionId", "error", "profileId", "routeKind"] {
+        let v = at(r, [k.clone()])
+        if !(v.is_null() || v.is_str()) { return false }
+    }
+    for k in ["ttfbMs", "routeAttempt", "inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "cacheHitRate"] {
+        let v = at(r, [k.clone()])
+        if !(v.is_null() || is_num(v)) { return false }
+    }
+    // Present on every row: Meridian writes ttfbMs and error as null rather than leaving them out.
+    r.get_view("ttfbMs").is_some() && r.get_view("error").is_some()
+}
+
+priv fn f_at(v: std.json.Value, path: [str]) -> f64 {
+    at(v, path).as_f64() ?? -1.0
+}
+
+/// A failed request's row: Sextant counts status >= 400 as failed and reads the error type.
+priv fn failed_row(r: std.json.Value, status: u64, error: str) -> bool {
+    sextant_typed(r) && n_at(r, ["status"]) == status && s_at(r, ["error"]) == error && at(r, ["inputTokens"]).is_null()
+}
+
+/// The pid in a fake reply such as `hello from 1234`.
+priv fn pid_in(text: str) -> u64 {
+    let .Some(at) = (try text.find(" from ")).ok() else { return 0 }
+    let i = at + 6
+    let j = i
+    while j < text.len() && std.text.is_ascii_digit(text.byte(j)) { j += 1 }
+    std.num.parse_u64(text[i..j].clone()) ?? 0
+}
+
+/// The text of a stream's `text_delta`s.
+priv fn streamed_text(events: [(str, str)]) -> str {
+    let out = ""
+    for (n, d) in events {
+        if n == "content_block_delta" {
+            let v = jv(d)
+            if s_at(v, ["delta", "type"]) == "text_delta" { out.push(s_at(v, ["delta", "text"])) }
+        }
+    }
+    out
+}
+
+priv fn runs(pid: u64) -> bool needs { std.sys.Fs } {
+    pid != 0 && (std.sys.Fs.read_text("/proc/$pid/stat") ?? "").contains("(fake-claude)")
+}
+
+priv fn poll_until(ms: u64, check: () -> bool) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < deadline {
+        if check() { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    check()
+}
+
+priv fn argv_files(root: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list("$root/profiles/claude") ?? [] {
+        if e.name.starts_with("fake-") && e.name.ends_with(".argv") { n += 1 }
+    }
+    n
+}
+
+priv fn starts(root: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list("$root/profiles/claude") ?? [] {
+        if e.name.starts_with("slow-") { n += 1 }
+    }
+    n
+}
+
+test "streaming, JSON, thinking and hidden tool calls, through the real server" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 4, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 20_000)) { port =>
+                // 1. A streamed text reply.
+                let res = call(port, "POST", "/v1/messages", oc("s-stream"), body_of("claude-opus-4-7", true, [user("say:hello")], ""))
+                assert res.status == 200 && std.text.lower(res.head).contains("content-type: text/event-stream")
+                let ev = sse(res.body)
+                assert names(ev) == ["message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"]
+                let start = jv(ev[0].1)
+                assert s_at(start, ["message", "model"]) == "claude-opus-4-7"
+                assert n_at(start, ["message", "usage", "cache_creation", "ephemeral_1h_input_tokens"]) == 20
+                let delta = jv(ev[4].1)
+                assert s_at(delta, ["delta", "stop_reason"]) == "end_turn"
+                assert n_at(delta, ["usage", "output_tokens"]) == 5
+                assert at(delta, ["usage", "cache_creation", "ephemeral_5m_input_tokens"]).as_u64() == Option<u64>.Some(0)
+                assert n_at(delta, ["usage", "cache_creation", "ephemeral_1h_input_tokens"]) == 20
+                let pid = pid_in(streamed_text(ev))
+                assert streamed_text(ev) == "hello from $pid" && runs(pid)
+
+                // Its row, and that of a subagent stream that names its source.
+                let sub_headers: Vec<(str, str)> = [("user-agent", "opencode/1.0"), ("x-opencode-session", "T1"), ("x-meridian-source", "subagent-explore"), ("x-opencode-agent-mode", "subagent"), ("x-request-id", "row-ok")]
+                let sub = call(port, "POST", "/v1/messages", sub_headers, body_of("claude-opus-4-7", true, [user("say:sub")], ""))
+                assert sub.status == 200
+                let r = row_of(port, "row-ok", 2_000)
+                assert sextant_typed(r)
+                assert n_at(r, ["status"]) == 200 && at(r, ["error"]).is_null()
+                assert s_at(r, ["adapter"]) == "opencode" && s_at(r, ["requestSource"]) == "subagent-explore"
+                assert s_at(r, ["model"]) == "opus" && s_at(r, ["requestModel"]) == "claude-opus-4-7" && s_at(r, ["mode"]) == "stream"
+                assert at(r, ["isPassthrough"]).as_bool() == Option<bool>.Some(true) && at(r, ["isResume"]).as_bool() == Option<bool>.Some(false)
+                assert s_at(r, ["lineageType"]) == "new" && s_at(r, ["profileId"]) == "claude" && s_at(r, ["routeKind"]) == "active"
+                assert s_at(r, ["sdkSessionId"]).len() == 36
+                assert f_at(r, ["queueWaitMs"]) >= 0.0 && f_at(r, ["ttfbMs"]) > 0.0 && f_at(r, ["upstreamDurationMs"]) >= f_at(r, ["ttfbMs"])
+                assert f_at(r, ["totalDurationMs"]) >= f_at(r, ["upstreamDurationMs"])
+                assert n_at(r, ["inputTokens"]) == 3 && n_at(r, ["outputTokens"]) == 5
+                assert n_at(r, ["cacheReadInputTokens"]) == 100 && n_at(r, ["cacheCreationInputTokens"]) == 20
+                let rate = f_at(r, ["cacheHitRate"])
+                assert rate > 0.81 && rate < 0.82
+                assert n_at(r, ["contentBlocks"]) == 1 && n_at(r, ["textEvents"]) == 1 && n_at(r, ["messageCount"]) == 1
+                // A request without an x-request-id still gets exactly one row, under a UUID.
+                assert rows(port).len() == 2 && s_at(rows(port)[1], ["requestId"]).len() == 36
+
+                // 2. The same reply as one JSON message.
+                let json = call(port, "POST", "/v1/messages", oc("s-json"), body_of("sonnet", false, [user("say:hi")], ""))
+                assert json.status == 200 && std.text.lower(json.head).contains("content-type: application/json")
+                let msg = jv(json.body)
+                assert s_at(msg, ["type"]) == "message" && s_at(msg, ["role"]) == "assistant" && s_at(msg, ["model"]) == "sonnet"
+                assert s_at(msg, ["stop_reason"]) == "end_turn"
+                let content = at(msg, ["content"])
+                assert content.len() == 1 && (content.at_view(0) ?? std.json.Value.Null).get_view("text") is .Some(t) && (t.as_str() ?? "").starts_with("hi from ")
+                assert n_at(msg, ["usage", "cache_read_input_tokens"]) == 100 && n_at(msg, ["usage", "cache_creation", "ephemeral_1h_input_tokens"]) == 20
+                assert std.text.lower(json.head).contains("x-claude-session-id: ")
+
+                // 12. Thinking blocks pass through, with their signature.
+                let think = sse(call(port, "POST", "/v1/messages", oc("s-think"), body_of("opus", true, [user("think:ok")], "")).body)
+                let first = jv(think[1].1)
+                assert s_at(first, ["content_block", "type"]) == "thinking" && n_at(first, ["index"]) == 0
+                assert think.filter { e => e.1.contains("\"signature_delta\"") }.len() == 1
+                assert think.filter { e => e.1.contains("\"thinking\":\"hmm\"") }.len() == 1
+                assert streamed_text(think) == "ok"
+
+                // 11. An internal ToolSearch call never reaches the client; indexes stay contiguous.
+                let search = sse(call(port, "POST", "/v1/messages", oc("s-search"), body_of("opus", true, [user("search:found")], TOOLS)).body)
+                assert names(search) == ["message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"]
+                for (n, d) in search {
+                    assert !d.contains("ToolSearch") && !d.contains("toolu_search") && !d.contains("mcp__oc__")
+                    if n.starts_with("content_block") { assert n_at(jv(d), ["index"]) == 0 }
+                }
+                assert streamed_text(search) == "found"
+                assert s_at(jv(search[4].1), ["delta", "stop_reason"]) == "end_turn"
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+priv fn tool_ids(events: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for (n, d) in events {
+        if n != "content_block_start" { continue }
+        let v = jv(d)
+        if s_at(v, ["content_block", "type"]) == "tool_use" { out.push(s_at(v, ["content_block", "id"])) }
+    }
+    out
+}
+
+priv fn tool_turn(ids: [str]) -> str {
+    let calls: Vec<str> = []
+    let results: Vec<str> = []
+    let k: u64 = 0
+    for id in ids {
+        k += 1
+        calls.push("{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"echo\",\"input\":{\"n\":$k}}")
+        results.push("{\"type\":\"tool_result\",\"tool_use_id\":\"$id\",\"content\":\"r$k\"}")
+    }
+    "{\"role\":\"assistant\",\"content\":[${std.text.join(calls, ",")}]},{\"role\":\"user\",\"content\":[${std.text.join(results, ",")}]}"
+}
+
+test "tool calls end the reply and their results continue the same process" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 20_000)) { port =>
+                // 3. One call: stop_reason tool_use, the client's name, then its result on the same process.
+                let r1 = call(port, "POST", "/v1/messages", ocr("t1", "tool-1"), body_of("opus", true, [user("tools:1")], TOOLS))
+                let ev1 = sse(r1.body)
+                let ids = tool_ids(ev1)
+                assert r1.status == 200 && ids.len() == 1
+                let start = ev1.filter { e => e.0 == "content_block_start" }
+                assert s_at(jv(start[0].1), ["content_block", "name"]) == "echo" && !r1.body.contains("mcp__oc__")
+                assert ev1.filter { e => e.1.contains("\"partial_json\":\"{\\\"n\\\":1}\"") }.len() == 1
+                let last = ev1[ev1.len() - 2]
+                assert last.0 == "message_delta" && s_at(jv(last.1), ["delta", "stop_reason"]) == "tool_use"
+                assert ev1[ev1.len() - 1].0 == "message_stop"
+                let r2 = call(port, "POST", "/v1/messages", ocr("t1", "tool-2"), body_of("opus", true, [user("tools:1"), tool_turn(ids)], TOOLS))
+                assert r2.status == 200 && streamed_text(sse(r2.body)) == "got r1;"
+                assert argv_files(root) == 1
+                // The tool-use turn is new; its continuation resumes the same CLI session.
+                let row1 = row_of(port, "tool-1", 2_000)
+                let row2 = row_of(port, "tool-2", 2_000)
+                assert sextant_typed(row1) && sextant_typed(row2)
+                assert n_at(row1, ["status"]) == 200 && s_at(row1, ["lineageType"]) == "new" && at(row1, ["isResume"]).as_bool() == Option<bool>.Some(false)
+                assert n_at(row1, ["toolCount"]) == 1 && n_at(row1, ["contentBlocks"]) == 1 && n_at(row1, ["outputTokens"]) == 9
+                assert n_at(row2, ["status"]) == 200 && s_at(row2, ["lineageType"]) == "continuation" && at(row2, ["isResume"]).as_bool() == Option<bool>.Some(true)
+                assert s_at(row1, ["sdkSessionId"]) == s_at(row2, ["sdkSessionId"]) && n_at(row2, ["messageCount"]) == 3
+
+                // 4. Two calls at once, both answered in one follow-up (as JSON this time).
+                let p1 = call(port, "POST", "/v1/messages", oc("t2"), body_of("opus", false, [user("tools:2")], TOOLS))
+                let msg = jv(p1.body)
+                assert s_at(msg, ["stop_reason"]) == "tool_use"
+                let content = at(msg, ["content"])
+                assert content.len() == 2
+                let two: Vec<str> = []
+                for i in 0..2 {
+                    let b = (content.at_view(i) ?? std.json.Value.Null).to_owned()
+                    assert s_at(b, ["type"]) == "tool_use" && s_at(b, ["name"]) == "echo" && n_at(b, ["input", "n"]) == i + 1
+                    two.push(s_at(b, ["id"]))
+                }
+                let p2 = call(port, "POST", "/v1/messages", oc("t2"), body_of("opus", false, [user("tools:2"), tool_turn(two)], TOOLS))
+                let reply = jv(p2.body)
+                assert s_at(reply, ["stop_reason"]) == "end_turn"
+                assert ((at(reply, ["content"]).at_view(0) ?? std.json.Value.Null).get_view("text") ?? std.json.Value.Null).as_str() == Option<str>.Some("got r1;r2;")
+                assert argv_files(root) == 2
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+test "every request needs a session, sessions run side by side, and one session waits its turn" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 3, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 20_000)) { port =>
+                // No session id: 400, before any process starts.
+                let none = call(port, "POST", "/v1/messages", [("user-agent", "Anthropic/Python"), ("x-request-id", "missing")], body_of("opus", false, [user("say:x")], ""))
+                assert none.status == 400 && s_at(jv(none.body), ["error", "type"]) == "invalid_request_error"
+                assert s_at(jv(none.body), ["error", "message"]).starts_with("A session id is required")
+                assert argv_files(root) == 0
+                let missing = row_of(port, "missing", 2_000)
+                assert failed_row(missing, 400, "invalid_request_error") && s_at(missing, ["adapter"]) == "generic" && s_at(missing, ["mode"]) == "non-stream"
+                assert at(missing, ["sdkSessionId"]).is_null()
+
+                // A detached title call needs none; its process stops after the reply.
+                let title_headers: Vec<(str, str)> = [("user-agent", "opencode/1.0"), ("x-meridian-source", "subagent-title"), ("x-opencode-agent-mode", "subagent"), ("x-request-id", "title")]
+                let title = call(port, "POST", "/v1/messages", title_headers, body_of("haiku", false, [user("say:title")], ""))
+                assert title.status == 200 && title.body.contains("title from ")
+                assert poll_until(5_000) { blood_meridian.cc.Pool.counts().warm == 0 }
+                let title_row = row_of(port, "title", 2_000)
+                assert sextant_typed(title_row) && n_at(title_row, ["status"]) == 200 && s_at(title_row, ["requestSource"]) == "subagent-title"
+                assert s_at(title_row, ["lineageType"]) == "new" && s_at(title_row, ["model"]) == "haiku" && s_at(title_row, ["sdkSessionId"]).len() == 36
+
+                // Two sessions run at once.
+                let a = send_req(port, "POST", "/v1/messages", oc("A"), body_of("opus", true, [user("slow:a")], ""))
+                let b = send_req(port, "POST", "/v1/messages", oc("B"), body_of("opus", true, [user("slow:b")], ""))
+                assert poll_until(5_000) { starts(root) == 2 && blood_meridian.cc.Pool.counts().busy == 2 }
+                let ra = read_res(a, 20_000)
+                let rb = read_res(b, 20_000)
+                assert streamed_text(sse(ra.body)).starts_with("a from ") && streamed_text(sse(rb.body)).starts_with("b from ")
+                assert pid_in(streamed_text(sse(ra.body))) != pid_in(streamed_text(sse(rb.body)))
+
+                // A second request on a session mid-turn waits for it, then is served.
+                let s1 = send_req(port, "POST", "/v1/messages", oc("S"), body_of("opus", true, [user("slow:first")], ""))
+                assert poll_until(5_000) { starts(root) == 3 }
+                let warm = blood_meridian.cc.Pool.counts().warm
+                let s2 = send_req(port, "POST", "/v1/messages", oc("S"), body_of("opus", true, [user("say:second")], ""))
+                // It doesn't open a second process for the session while the first runs.
+                std.sys.Clock.sleep(std.time.millis(300))
+                assert blood_meridian.cc.Pool.counts().warm == warm && blood_meridian.cc.Pool.counts().busy == 1
+                let r1 = read_res(s1, 20_000)
+                let r2 = read_res(s2, 20_000)
+                assert streamed_text(sse(r1.body)).starts_with("first from ")
+                assert r2.status == 200 && streamed_text(sse(r2.body)).starts_with("second from ")
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+test "a request that can't get a process within the wait is refused with 503 and a retry hint" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 1, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 1_000)) { port =>
+                let hold = send_req(port, "POST", "/v1/messages", oc("A"), body_of("opus", true, [user("hang")], ""))
+                assert poll_until(5_000) { blood_meridian.cc.Pool.counts().busy == 1 }
+                // Without a stream: the status itself.
+                let full = call(port, "POST", "/v1/messages", ocr("B", "full"), body_of("opus", false, [user("say:b")], ""))
+                assert full.status == 503 && std.text.lower(full.head).contains("retry-after: 5")
+                let err = jv(full.body)
+                assert s_at(err, ["type"]) == "error" && s_at(err, ["error", "type"]) == "overloaded_error" && n_at(err, ["error", "retry_after"]) == 5
+                let fr = row_of(port, "full", 2_000)
+                assert failed_row(fr, 503, "overloaded_error") && s_at(fr, ["mode"]) == "non-stream" && f_at(fr, ["queueWaitMs"]) >= 1_000.0
+                // A stream got its 200 and pings while it waited; the timeout is its error frame.
+                let t0 = std.sys.Clock.now()
+                let streamed = call(port, "POST", "/v1/messages", ocr("C", "full-s"), body_of("opus", true, [user("say:c")], ""))
+                // The error frame comes at the deadline, not at the next 5 s tick.
+                assert (std.sys.Clock.now() - t0) / 1_000_000 < 2_000
+                assert streamed.status == 200 && streamed.body.starts_with(": ping\n\n")
+                let ev = sse(streamed.body)
+                assert names(ev) == ["error"]
+                assert s_at(jv(ev[0].1), ["error", "type"]) == "overloaded_error" && n_at(jv(ev[0].1), ["error", "retry_after"]) == 5
+                let sr = row_of(port, "full-s", 2_000)
+                assert failed_row(sr, 503, "overloaded_error") && s_at(sr, ["mode"]) == "stream" && f_at(sr, ["queueWaitMs"]) >= 1_000.0
+                close_conn(move hold)
+                assert call(port, "GET", "/health", [], "").status == 200
+                assert poll_until(5_000) { Flights.permits() == 0 }
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+test "a stream waiting for a process answers 200 and pings at once, then is served" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 1, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 20_000)) { port =>
+                let a = send_req(port, "POST", "/v1/messages", oc("A"), body_of("opus", true, [user("sleepy:a")], ""))
+                assert poll_until(5_000) { starts(root) == 1 }
+                let b = send_req(port, "POST", "/v1/messages", ocr("B", "queued"), body_of("opus", true, [user("say:b")], ""))
+                // B's head and first ping arrive while A still holds the only process.
+                let early = read_until(b, ": ping", 5_000)
+                assert early.starts_with("HTTP/1.1 200") && early.contains(": ping")
+                assert blood_meridian.cc.Pool.counts().busy == 1 && starts(root) == 1
+                // A leaves, which frees the process; B is then served.
+                close_conn(move a)
+                let rb = read_rest(move b, 20_000, early)
+                assert streamed_text(sse(rb.body)).starts_with("b from ")
+                let row = row_of(port, "queued", 2_000)
+                assert n_at(row, ["status"]) == 200 && f_at(row, ["queueWaitMs"]) > 0.0
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+test "a one-off child turn gives its process back; a repaired tool input still continues" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 3, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 20_000)) { port =>
+                let first = call(port, "POST", "/v1/messages", oc("G"), body_of("opus", true, [user("say:main")], ""))
+                assert streamed_text(sse(first.body)).starts_with("main from ")
+                let warm = blood_meridian.cc.Pool.counts().warm
+                let gen_headers: Vec<(str, str)> = [("user-agent", "opencode/1.0"), ("x-opencode-session", "G"), ("x-meridian-source", "subagent-generate"), ("x-opencode-agent-mode", "subagent")]
+                let gen = call(port, "POST", "/v1/messages", gen_headers, body_of("opus", true, [user("say:generated")], ""))
+                assert streamed_text(sse(gen.body)).starts_with("generated from ")
+                assert poll_until(5_000) { blood_meridian.cc.Pool.counts().warm == warm }
+
+                // The streamed input `{"n":"1"}` reaches the client as `{"n":1}`, and the next request continues.
+                let r1 = call(port, "POST", "/v1/messages", oc("R"), body_of("opus", true, [user("slips:1")], TOOLS))
+                let ev = sse(r1.body)
+                assert ev.filter { e => e.1.contains("\"partial_json\":\"{\\\"n\\\":1}\"") }.len() == 1
+                assert !r1.body.contains("\\\"1\\\"")
+                let ids = tool_ids(ev)
+                let argv_before = argv_files(root)
+                let r2 = call(port, "POST", "/v1/messages", ocr("R", "slip-2"), body_of("opus", true, [user("slips:1"), tool_turn(ids)], TOOLS))
+                assert streamed_text(sse(r2.body)) == "got r1;" && argv_files(root) == argv_before
+                assert s_at(row_of(port, "slip-2", 2_000), ["lineageType"]) == "continuation"
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+test "a client that leaves mid-stream cancels its turn and leaves nothing behind" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 20_000)) { port =>
+                let fd = send_req(port, "POST", "/v1/messages", ocr("D", "gone"), body_of("opus", true, [user("slow:x")], ""))
+                let head = read_until(fd, "\r\n\r\n", 5_000)
+                assert head.starts_with("HTTP/1.1 200")
+                assert poll_until(5_000) { starts(root) == 1 }
+                let pid = if blood_meridian.cc.Pool.slot_info(0) is .Some(i) { i.pid } else { 0 }
+                close_conn(move fd)
+                assert poll_until(10_000) { !runs(pid) }
+                assert poll_until(5_000) { blood_meridian.cc.Pool.counts().busy == 0 && blood_meridian.cc.Pool.open_turns() == 0 && Flights.permits() == 0 }
+                assert call(port, "GET", "/health", [], "").status == 200
+                let gr = row_of(port, "gone", 5_000)
+                assert failed_row(gr, 499, "request_cancelled") && s_at(gr, ["sdkSessionId"]).len() == 36
+                let again = call(port, "POST", "/v1/messages", oc("D2"), body_of("opus", true, [user("say:after")], ""))
+                assert streamed_text(sse(again.body)).starts_with("after from ")
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+test "a stalled turn is a 504 before headers and an error frame after them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 1_500)), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 20_000)) { port =>
+                let streamed = call(port, "POST", "/v1/messages", ocr("st1", "stall-s"), body_of("opus", true, [user("hang")], ""))
+                let ev = sse(streamed.body)
+                assert streamed.status == 200 && names(ev) == ["error"]
+                assert s_at(jv(ev[0].1), ["error", "type"]) == "upstream_timeout" && at(jv(ev[0].1), ["error", "retry_after"]).is_null()
+                let plain = call(port, "POST", "/v1/messages", ocr("st2", "stall-j"), body_of("opus", false, [user("hang")], ""))
+                assert plain.status == 504 && s_at(jv(plain.body), ["error", "type"]) == "upstream_timeout"
+                // The stream answered 200 on the wire, but its row says what happened.
+                assert failed_row(row_of(port, "stall-s", 2_000), 504, "upstream_timeout")
+                assert failed_row(row_of(port, "stall-j", 2_000), 504, "upstream_timeout")
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+test "rate limits and auth failures reach the client as Meridian reports them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 20_000)) { port =>
+                // 9. A rate limit on a stream: HTTP 200 and one error frame with retry_after.
+                let rl = call(port, "POST", "/v1/messages", ocr("rl", "rl-s"), body_of("opus", true, [user("ratelimit")], ""))
+                let ev = sse(rl.body)
+                assert rl.status == 200 && names(ev) == ["error"]
+                let frame = jv(ev[0].1)
+                assert s_at(frame, ["type"]) == "error" && s_at(frame, ["error", "type"]) == "rate_limit_error"
+                let wait = n_at(frame, ["error", "retry_after"])
+                assert wait >= 60 && wait <= 180
+                assert failed_row(row_of(port, "rl-s", 2_000), 429, "rate_limit_error")
+                // Without a stream: the status itself, and a Retry-After header.
+                let rl2 = call(port, "POST", "/v1/messages", oc("rl2"), body_of("opus", false, [user("ratelimit")], ""))
+                assert rl2.status == 429 && std.text.lower(rl2.head).contains("retry-after: ")
+                // 10. Not logged in.
+                let auth = call(port, "POST", "/v1/messages", oc("au"), body_of("opus", false, [user("authfail")], ""))
+                assert auth.status == 401 && s_at(jv(auth.body), ["error", "type"]) == "authentication_error"
+                assert s_at(jv(auth.body), ["error", "message"]).starts_with("Claude OAuth token has expired")
+                let auth_s = sse(call(port, "POST", "/v1/messages", oc("au2"), body_of("opus", true, [user("authfail")], "")).body)
+                assert names(auth_s) == ["error"] && s_at(jv(auth_s[0].1), ["error", "type"]) == "authentication_error"
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+test "bad and huge bodies never stop the server, and a big body parses off the reactor" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 20_000)) { port =>
+                // 13. Malformed, deeply nested and over-limit bodies.
+                let bad = call(port, "POST", "/v1/messages", oc("x"), "{\"messages\":")
+                assert bad.status == 400 && s_at(jv(bad.body), ["error", "message"]) == "Request body must be valid JSON"
+                let deep = call(port, "POST", "/v1/messages", oc("x"), "{\"messages\":${"[".repeat(50_000)}}")
+                assert deep.status == 400
+                let binary = call(port, "POST", "/v1/messages", oc("x"), "\u{fffd}\u{0}{")
+                assert binary.status == 400
+                let huge = "POST /v1/messages HTTP/1.1\r\nHost: x\r\nConnection: close\r\nx-opencode-session: x\r\nContent-Length: 100000000\r\n\r\n{"
+                let conn: Option<std.os.Fd> = (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)).ok()
+                if conn is .Some(fd) {
+                    std.sys.Net.send(fd, std.bytes.of_str(huge)) ?? ()
+                    std.sys.Net.set_nonblocking(fd, true) ?? ()
+                }
+                assert read_res(move conn, 10_000).status == 413
+                assert call(port, "GET", "/health", [], "").status == 200
+
+                // 14. A body that takes long to parse (a few million JSON values, refused for its missing
+                // session once parsed): /health is answered while a worker parses it, so before it.
+                let pad = ",\"metadata\":{\"pad\":[${"0,".repeat(4_000_000)}0]}"
+                let slow_body = body_of("opus", true, [user("say:big")], pad)
+                let big = send_req(port, "POST", "/v1/messages", [("user-agent", "Anthropic/Python")], slow_body)
+                let health = call(port, "GET", "/health", [], "")
+                let t_health = std.sys.Clock.now()
+                let unanswered = pending_bytes(big) == 0
+                let res = read_res(move big, 60_000)
+                let t_done = std.sys.Clock.now()
+                assert health.status == 200 && res.status == 400
+                assert unanswered && t_health < t_done
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+test "a non-streaming client that leaves mid-turn cancels it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 20_000)) { port =>
+                let fd = send_req_with(port, "POST", "/v1/messages", ocr("N", "gone-json"), body_of("opus", false, [user("sleepy:late")], ""), false)
+                assert poll_until(5_000) { starts(root) == 1 }
+                let pid = if blood_meridian.cc.Pool.slot_info(0) is .Some(i) { i.pid } else { 0 }
+                let t0 = std.sys.Clock.now()
+                close_conn(move fd)
+                // The scripted turn lasts 6 s; an interrupt ends it in a fraction of that.
+                assert poll_until(4_000) { blood_meridian.cc.Pool.counts().busy == 0 && blood_meridian.cc.Pool.open_turns() == 0 && Flights.permits() == 0 }
+                assert (std.sys.Clock.now() - t0) / 1_000_000 < 4_000
+                assert poll_until(5_000) { !runs(pid) }
+                let gr = row_of(port, "gone-json", 5_000)
+                assert failed_row(gr, 499, "request_cancelled") && s_at(gr, ["mode"]) == "non-stream"
+                assert call(port, "GET", "/health", [], "").status == 200
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+test "a routed turn's mapping onto Meridian's resume and lineage fields" {
+    assert lineage_of(.Continued) == (true, "continuation")
+    assert lineage_of(.Forked) == (true, "continuation")
+    assert lineage_of(.Fresh) == (false, "new")
+    assert lineage_of(.Replayed) == (false, "diverged")
+}
+
+priv fn reply(text: str) -> str {
+    "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text.clone())}}]}"
+}
+
+test "a resumed turn that misses the prompt cache raises Meridian's cache_miss alert, and a healthy one doesn't" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 20_000)) { port =>
+                let first = streamed_text(sse(call(port, "POST", "/v1/messages", ocr("C", "c1"), body_of("opus", true, [user("say:a")], "")).body))
+                let history: Vec<str> = [user("say:a"), reply(first), user("say:b")]
+                let second = streamed_text(sse(call(port, "POST", "/v1/messages", ocr("C", "c2"), body_of("opus", true, history, "")).body))
+                assert second.starts_with("b from ")
+                // A healthy continuation (81% from the cache) raises nothing.
+                let healthy = jv(call(port, "GET", "/telemetry/logs?category=token", [], "").body)
+                assert healthy.len() == 0
+                let c2 = row_of(port, "c2", 2_000)
+                assert at(c2, ["isResume"]).as_bool() == Option<bool>.Some(true) && f_at(c2, ["cacheHitRate"]) > 0.5
+                // The next turn of the same session reads nothing from the cache.
+                history.push(reply(second))
+                history.push(user("cold:c"))
+                let third = call(port, "POST", "/v1/messages", ocr("C", "c3"), body_of("opus", true, history, ""))
+                assert streamed_text(sse(third.body)) == "c"
+                let c3 = row_of(port, "c3", 2_000)
+                assert at(c3, ["isResume"]).as_bool() == Option<bool>.Some(true) && f_at(c3, ["cacheHitRate"]) == 0.0 && n_at(c3, ["inputTokens"]) == 5000
+                let logs = jv(call(port, "GET", "/telemetry/logs?category=token", [], "").body)
+                assert logs.len() == 1
+                let entry = (logs.at_view(0) ?? std.json.Value.Null).to_owned()
+                assert s_at(entry, ["category"]) == "token" && s_at(entry, ["level"]) == "error" && s_at(entry, ["requestId"]) == "c3"
+                assert s_at(entry, ["message"]) == "c3 cache_miss: Cache hit rate 0% on resume (expected >50%). Prompt caching likely invalidated — check tool ordering or system prompt changes."
+                // Every request's line is in the session log too; the cursor Sextant keeps sees them all.
+                let all = jv(call(port, "GET", "/telemetry/logs?limit=500", [], "").body)
+                assert all.len() == 4
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+test "the wait queue is first come first served, per session and for permits" {
+    let q = WaitQueue {}
+    let a = wq_enqueue(mut q, "S", true, 10) ?? 0
+    let b = wq_enqueue(mut q, "S", false, 10) ?? 0
+    let c = wq_enqueue(mut q, "T", true, 10) ?? 0
+    let d = wq_enqueue(mut q, "", true, 10) ?? 0
+    // Only the oldest of a session tries; one-shots wait on no session.
+    assert wq_may_try(q, a) && !wq_may_try(q, b) && wq_may_try(q, c) && wq_may_try(q, d)
+    // Permits go to the oldest waiter that can use one.
+    assert !wq_reserve(mut q, c, 2)
+    assert wq_reserve(mut q, a, 2) && wq_reserve(mut q, c, 2) && !wq_reserve(mut q, d, 2)
+    // A waiter whose session is mid-turn gives its permit back and stops claiming one.
+    wq_release(mut q, a)
+    wq_set_blocked(mut q, a, true)
+    assert wq_reserve(mut q, d, 2) && q.permits == 2
+    // Leaving moves the session's next waiter to the head.
+    let v = q.version
+    wq_leave(mut q, a)
+    assert wq_may_try(q, b) && q.version > v
+    // The queue is bounded.
+    let full = WaitQueue {}
+    assert wq_enqueue(mut full, "x", true, 1).is_some() && wq_enqueue(mut full, "y", true, 1).is_none()
+}
+
+test "waiters on one session are served in order and hold no permit; the queue is bounded" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+            let settings = blood_meridian.config.Settings { max_concurrent: 2, max_queued: 2, ..e2e_settings(root, 20_000) }
+            let ok = with_server(settings) { port =>
+                let a = send_req(port, "POST", "/v1/messages", ocr("S", "a"), body_of("opus", true, [user("sleepy:a")], ""))
+                assert poll_until(5_000) { starts(root) == 1 }
+                let b = send_req(port, "POST", "/v1/messages", ocr("S", "b"), body_of("opus", true, [user("say:b")], ""))
+                assert poll_until(5_000) { Flights.waiting() == 1 }
+                // B waits on S without a permit: another session is served at once.
+                assert Flights.permits() == 1
+                let other = call(port, "POST", "/v1/messages", ocr("T", "t"), body_of("opus", true, [user("say:t")], ""))
+                assert streamed_text(sse(other.body)).starts_with("t from ")
+                let c = send_req(port, "POST", "/v1/messages", ocr("S", "c"), body_of("opus", true, [user("say:c")], ""))
+                assert poll_until(5_000) { Flights.waiting() == 2 }
+                assert Flights.permits() == 1
+                // The queue is full: a third waiter is refused before any header.
+                let busy = call(port, "POST", "/v1/messages", ocr("S", "x"), body_of("opus", true, [user("say:x")], ""))
+                assert busy.status == 503 && std.text.lower(busy.head).contains("retry-after: 5") && s_at(jv(busy.body), ["error", "type"]) == "overloaded_error"
+                // A leaves; B then C are served, in that order.
+                close_conn(move a)
+                let rb = read_res(move b, 20_000)
+                let rc = read_res(move c, 20_000)
+                assert streamed_text(sse(rb.body)).starts_with("b from ") && streamed_text(sse(rc.body)).starts_with("c from ")
+                // The session log holds request lines newest first.
+                let lines = jv(call(port, "GET", "/telemetry/logs?category=session&limit=500", [], "").body)
+                let order: Vec<str> = []
+                for i in 0..lines.len() {
+                    let id = s_at((lines.at_view(i) ?? std.json.Value.Null).to_owned(), ["requestId"])
+                    if id == "b" || id == "c" { order.push(id) }
+                }
+                assert order == ["c", "b"]
+                assert poll_until(5_000) { Flights.permits() == 0 && Flights.waiting() == 0 }
+                true
+            }?
+            assert ok
+        }
+    }
+}

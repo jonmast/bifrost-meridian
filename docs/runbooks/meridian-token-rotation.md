@@ -1,6 +1,6 @@
 # Runbook: rotate Meridian's Claude setup-token
 
-Meridian holds one Claude credential for inference ([ADR 0004](../adr/0004-meridian-setup-token-for-inference-login-for-usage.md)): a long-lived token from `claude setup-token`, held in the `meridian-claude-token` Secret (key `token`) and fed to Meridian as its one `MERIDIAN_PROFILES` setup-token profile. Rotate it before it expires, or when Meridian starts returning auth errors. Claude Quota uses a separate Claude Login that Sextant holds ([ADR 0009](../adr/0009-sextant-holds-the-claude-login-for-quota.md), [runbook](claude-login.md)). Rotating the setup-token doesn't affect it.
+Meridian holds one Claude credential for inference ([ADR 0004](../adr/0004-meridian-setup-token-for-inference-login-for-usage.md)): a long-lived token from `claude setup-token`, held in the `meridian-claude-token` Secret (key `token`) and fed to Meridian (and Blood Meridian, if enabled) as its one `MERIDIAN_PROFILES` setup-token profile. Rotate it before it expires, or when Meridian starts returning auth errors. Claude Quota uses a separate Claude Login that Sextant holds ([ADR 0009](../adr/0009-sextant-holds-the-claude-login-for-quota.md), [runbook](claude-login.md)). Rotating the setup-token doesn't affect it.
 
 1. **Mint a new token on the workstation:**
 
@@ -46,6 +46,8 @@ Meridian holds one Claude credential for inference ([ADR 0004](../adr/0004-merid
 
    The Deployment uses `Recreate`, so Meridian is briefly unavailable while the pod swaps. Sessions survive: they live on the `meridian` PVC.
 
+   If Blood Meridian is enabled, it reads the same Secret: restart `deploy/blood-meridian` the same way. It is also briefly unavailable, and each Session replays once afterwards.
+
 6. **Verify a Claude request succeeds through Meridian.** `/health` is not enough: it reports `loggedIn: true` even when the token is truncated. Send a real request (use `127.0.0.1`: Meridian listens on IPv4 only):
 
    ```sh
@@ -55,6 +57,8 @@ Meridian holds one Claude credential for inference ([ADR 0004](../adr/0004-merid
      body: JSON.stringify({ model: "sonnet", max_tokens: 16, messages: [{ role: "user", content: "Say ok" }] }) })
    console.log(res.status, await res.text())'
    ```
+
+   To check Blood Meridian, whose image has no `node`, run the same command in the Meridian pod with `http://blood-meridian:3456/v1/messages` and an added `"x-session-id": "token-check"` header (it refuses requests without a session id).
 
    It should print `200` and a message with Claude's reply. A `401` with `authentication_error` (here, or on every Claude request afterwards) most likely means the saved token is truncated: check its length as in step 4, then go back to step 1 and copy both lines.
 

@@ -1,0 +1,99 @@
+/// `GET /v1/models` in Anthropic's list shape, over the Claude models Meridian 1.101.0 serves.
+namespace blood_meridian.api
+
+pub const CONTEXT_1M: u64 = 1_000_000
+pub const CONTEXT_200K: u64 = 200_000
+pub const MODELS_DEFAULT_LIMIT: u64 = 20
+pub const MODELS_MAX_LIMIT: u64 = 1000
+
+pub struct KnownModel {
+    pub id: str,
+    pub display_name: str,
+    /// Whether the model has a 1M-token context window when 1M context isn't disabled.
+    pub long_context: bool,
+}
+
+/// Meridian 1.101.0's Claude list, in its order. Meridian gives `claude-opus-4-6` 1M only on
+/// Max, Team and Enterprise plans, which needs `claude auth status`; this says 200k.
+pub const KNOWN_MODELS: [KnownModel; 15] = [
+    KnownModel { id: "claude-sonnet-5-6", display_name: "Claude Sonnet 5.6", long_context: true },
+    KnownModel { id: "claude-opus-5-6", display_name: "Claude Opus 5.6", long_context: true },
+    KnownModel { id: "claude-sonnet-5-5", display_name: "Claude Sonnet 5.5", long_context: true },
+    KnownModel { id: "claude-sonnet-5", display_name: "Claude Sonnet 5", long_context: true },
+    KnownModel { id: "claude-sonnet-4-6", display_name: "Claude Sonnet 4.6", long_context: false },
+    KnownModel { id: "claude-opus-5-5", display_name: "Claude Opus 5.5", long_context: true },
+    KnownModel { id: "claude-opus-5", display_name: "Claude Opus 5", long_context: true },
+    KnownModel { id: "claude-opus-4-6", display_name: "Claude Opus 4.6", long_context: false },
+    KnownModel { id: "claude-opus-4-7", display_name: "Claude Opus 4.7", long_context: true },
+    KnownModel { id: "claude-opus-4-8", display_name: "Claude Opus 4.8", long_context: true },
+    KnownModel { id: "claude-fable-5-2", display_name: "Claude Fable 5.2", long_context: true },
+    KnownModel { id: "claude-fable-5-1", display_name: "Claude Fable 5.1", long_context: true },
+    KnownModel { id: "claude-fable-5", display_name: "Claude Fable 5", long_context: true },
+    KnownModel { id: "claude-haiku-5-5", display_name: "Claude Haiku 5.5", long_context: true },
+    KnownModel { id: "claude-haiku-4-5", display_name: "Claude Haiku 4.5", long_context: false },
+]
+
+@derive(std.Json)
+pub struct ModelInfo {
+    pub r#type: str = "model",
+    pub id: str,
+    pub display_name: str,
+    /// RFC 3339. Meridian reports the time of the request, and so does this.
+    pub created_at: str,
+    pub max_input_tokens: u64,
+}
+
+@derive(std.Json)
+pub struct ModelList {
+    pub data: Vec<ModelInfo>,
+    pub has_more: bool,
+    pub first_id: Option<str>,
+    pub last_id: Option<str>,
+}
+
+/// Which page of the list to answer: Anthropic's `limit`, `after_id` and `before_id`.
+pub struct ModelPage {
+    pub limit: u64 = MODELS_DEFAULT_LIMIT,
+    pub after_id: Option<str> = .None,
+    pub before_id: Option<str> = .None,
+}
+
+/// The page of models `page` asks for. An `after_id` or `before_id` that names no model gives an
+/// empty page.
+pub fn list_models(page: ModelPage, created_at: str, disable_1m: bool) -> ModelList {
+    let n = KNOWN_MODELS.len()
+    let from: u64 = 0
+    let to: u64 = n
+    if page.after_id is .Some(id) {
+        from = index_of(id) ?? n
+        if from < n { from += 1 }
+    }
+    if page.before_id is .Some(id) {
+        to = index_of(id) ?? 0
+    }
+    if from > to { from = to }
+    let limit = std.num.clamp(page.limit, 1, MODELS_MAX_LIMIT)
+    // Before an id, the page ends at it; otherwise it starts after the cursor.
+    let (lo, hi): (u64, u64) = if page.before_id.is_some() && page.after_id.is_none() {
+        (if to - from > limit { to - limit } else { from }, to)
+    } else {
+        (from, if to - from > limit { from + limit } else { to })
+    }
+    let data: Vec<ModelInfo> = []
+    for i in lo..hi {
+        let m = KNOWN_MODELS[i]
+        let context = if m.long_context && !disable_1m { CONTEXT_1M } else { CONTEXT_200K }
+        data.push(ModelInfo { id: m.id.clone(), display_name: m.display_name.clone(), created_at: created_at.clone(), max_input_tokens: context })
+    }
+    let has_more = if page.before_id.is_some() && page.after_id.is_none() { lo > from } else { hi < to }
+    let first_id: Option<str> = if data.get_view(0) is .Some(m) { .Some(m.id.clone()) } else { .None }
+    let last_id: Option<str> = if hi > lo { .Some(KNOWN_MODELS[hi - 1].id.clone()) } else { .None }
+    ModelList { data, has_more, first_id, last_id }
+}
+
+pub fn index_of(id: str) -> Option<u64> {
+    for i in 0..KNOWN_MODELS.len() {
+        if KNOWN_MODELS[i].id == id { return .Some(i) }
+    }
+    .None
+}

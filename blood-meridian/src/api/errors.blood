@@ -1,0 +1,278 @@
+/// Anthropic-style error bodies: `{"type":"error","error":{"type":..,"message":..}}`.
+namespace blood_meridian.api
+
+@derive(std.Json)
+pub struct ErrorDetail {
+    pub r#type: str,
+    pub message: str,
+}
+
+@derive(std.Json)
+pub struct ErrorBody {
+    pub r#type: str = "error",
+    pub error: ErrorDetail,
+}
+
+/// Meridian's catch-all 404 has no top-level `type`.
+@derive(std.Json)
+pub struct NotFoundBody {
+    pub error: ErrorDetail,
+}
+
+pub fn error_response(status: u16, kind: str, message: str) -> http.Response {
+    http.Response.json(status, ErrorBody { error: ErrorDetail { r#type: kind.clone(), message: message.clone() } })
+}
+
+pub fn unauthorized() -> http.Response {
+    error_response(401, "authentication_error", "Invalid or missing API key")
+}
+
+pub fn invalid_request(message: str) -> http.Response {
+    error_response(400, "invalid_request_error", message)
+}
+
+/// The longest request path echoed back in a 404 message.
+pub const MAX_ECHOED_PATH: u64 = 256
+
+/// `404 {"error":{"type":"not_found","message":"Endpoint not supported: GET /x"}}`, as Meridian
+/// answers every route it doesn't serve.
+pub fn not_found(method: http.Method, path: [u8]) -> http.Response {
+    let shown: str = std.text.from_utf8_lossy(path)
+    if shown.len() > MAX_ECHOED_PATH {
+        let cut = shown.floor_char_boundary(MAX_ECHOED_PATH)
+        let head: str = shown[0..cut]
+        shown = "$head..."
+    }
+    let message = "Endpoint not supported: ${http.method_name(method)} $shown"
+    http.Response.json(404, NotFoundBody { error: ErrorDetail { r#type: "not_found", message } })
+}
+
+/// A failed request as the client sees it: the status before headers (or in telemetry), the error
+/// type and message, and the wait for retryable failures.
+@derive(Eq, Show)
+pub struct Failure {
+    pub status: u16,
+    pub kind: str,
+    pub message: str,
+    pub retry_after: Option<u64> = .None,
+}
+
+@derive(std.Json)
+pub struct FailureDetail {
+    pub r#type: str,
+    pub message: str,
+    @std.Json(omit_empty: true)
+    pub retry_after: Option<u64> = .None,
+}
+
+@derive(std.Json)
+pub struct FailureBody {
+    pub r#type: str = "error",
+    pub error: FailureDetail,
+}
+
+/// `{"type":"error","error":{"type","message"[,"retry_after"]}}`.
+pub fn failure_json(f: Failure) -> str {
+    std.json.encode(FailureBody { error: FailureDetail { r#type: f.kind.clone(), message: f.message.clone(), retry_after: f.retry_after } })
+}
+
+/// The JSON error reply, with `Retry-After` when the failure carries a wait.
+pub fn failure_response(f: Failure) -> http.Response {
+    let res = http.Response.bytes(f.status, std.bytes.of_str(failure_json(f))).with_content_type("application/json")
+    if f.retry_after is .Some(s) { res = res.with_header("Retry-After", "$s") }
+    res
+}
+
+pub const RETRY_AFTER_MAX_SECONDS: u64 = 86_400
+
+/// Meridian's `retryAfterSeconds`: only for 429, 503 and 529; a `retry-after: N` in the error text,
+/// else the reported reset, else 60 s for 429 and 5 s otherwise; clamped to 1 s .. 24 h.
+pub fn retry_after(status: u16, text: str, resets_at_ms: u64, now_ms: u64) -> Option<u64> {
+    if status != 429 && status != 503 && status != 529 { return .None }
+    let secs: u64 = if retry_after_in(text) is .Some(n) {
+        n
+    } else if resets_at_ms > now_ms {
+        let d = resets_at_ms - now_ms
+        d / 1000 + (if d % 1000 > 0 { 1 } else { 0 })
+    } else if status == 429 { 60 } else { 5 }
+    .Some(std.num.clamp(secs, 1, RETRY_AFTER_MAX_SECONDS))
+}
+
+/// `/retry[-_ ]?after"?\s*[:=]\s*"?(\d+)/i`.
+pub fn retry_after_in(text: str) -> Option<u64> {
+    let t = std.text.lower(text)
+    let from: u64 = 0
+    while (try std.text.find_from(t, "retry", from)).ok() is .Some(at) {
+        from = at + 1
+        let i = at + 5
+        if i < t.len() && (t.byte(i) == '-' || t.byte(i) == '_' || t.byte(i) == ' ') { i += 1 }
+        if !bytes_at(t, i, "after") { continue }
+        i += 5
+        if i < t.len() && t.byte(i) == '"' { i += 1 }
+        while i < t.len() && std.text.is_ascii_space(t.byte(i)) { i += 1 }
+        if i >= t.len() || !(t.byte(i) == ':' || t.byte(i) == '=') { continue }
+        i += 1
+        while i < t.len() && std.text.is_ascii_space(t.byte(i)) { i += 1 }
+        if i < t.len() && t.byte(i) == '"' { i += 1 }
+        let j = i
+        while j < t.len() && std.text.is_ascii_digit(t.byte(j)) { j += 1 }
+        if j > i && j - i <= 12 { return (try std.num.parse_u64(t[i..j].clone())).ok() }
+    }
+    .None
+}
+
+/// Whether `needle` is at byte `at` of `s`, compared byte by byte (never slicing `s`, which may
+/// hold multibyte text there).
+priv fn bytes_at(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() { return false }
+    for k in 0..needle.len() {
+        if s.byte(at + k) != needle.byte(k) { return false }
+    }
+    true
+}
+
+/// Meridian's HTTP-code test: `/(?:^|[^0-9a-f])CODE(?![0-9a-f]|:\d)/` on lower-case text.
+pub fn has_code(t: str, code: str) -> bool {
+    let from: u64 = 0
+    while (try std.text.find_from(t, code, from)).ok() is .Some(at) {
+        from = at + 1
+        if at > 0 && std.text.is_ascii_hexdigit(t.byte(at - 1)) { continue }
+        let end = at + code.len()
+        if end < t.len() && std.text.is_ascii_hexdigit(t.byte(end)) { continue }
+        if end + 1 < t.len() && t.byte(end) == ':' && std.text.is_ascii_digit(t.byte(end + 1)) { continue }
+        return true
+    }
+    false
+}
+
+/// Meridian's `classifyError`, in its order, for the text of a failed turn (the CLI's result and
+/// synthetic messages, or why the process ended). Anchored phrase rules are matched as substrings.
+pub fn classify(text: str) -> Failure {
+    let t = std.text.lower(text)
+    if t.contains("oauth token has expired") || t.contains("oauth access token has expired") || t.contains("not logged in") {
+        return Failure { status: 401, kind: "authentication_error", message: "Claude OAuth token has expired and could not be refreshed automatically. Run 'claude login' in your terminal to re-authenticate." }
+    }
+    if t.contains("has disabled claude subscription access") {
+        return Failure { status: 402, kind: "billing_error", message: "This account's organization has disabled Claude subscription access for Claude Code. Ask the organization admin to re-enable it, or serve this request from an API-key profile — an identical retry on this account fails the same way." }
+    }
+    if has_code(t, "401") || t.contains("authentication") || t.contains("invalid auth") || t.contains("credentials") {
+        return Failure { status: 401, kind: "authentication_error", message: "Claude authentication expired or invalid. Run 'claude login' in your terminal to re-authenticate, then restart the proxy." }
+    }
+    if reached_tier_limit(t) {
+        return Failure { status: 429, kind: "rate_limit_error", message: "Claude reported a model usage limit. Switch to another model or manage usage credits." }
+    }
+    if has_code(t, "429") || t.contains("rate limit") || t.contains("too many requests") || hit_your_limit(t)
+        || t.contains("usage limit reached") || t.contains("out of usage credits") {
+        return Failure { status: 429, kind: "rate_limit_error", message: "Claude Max rate limit reached. Wait a moment and try again." }
+    }
+    if has_code(t, "402") || t.contains("billing_error") || t.contains("billing error") || t.contains("credit balance is too low")
+        || t.contains("payment required") || t.contains("update your payment") {
+        return Failure { status: 402, kind: "billing_error", message: "Claude Max subscription issue. Check your subscription status at https://claude.ai/settings/subscription" }
+    }
+    if t.contains("prompt is too long") || t.contains("input length and max_tokens exceed context limit") || t.contains("context_length_exceeded") || t.contains("prompt_too_long") {
+        return Failure { status: 400, kind: "invalid_request_error", message: "Prompt is too long for the model's context window. Compact or trim the conversation before retrying — an identical retry fails the same way." }
+    }
+    if t.contains("does not support this model") {
+        return Failure { status: 400, kind: "invalid_request_error", message: "${text.trim()} (Meridian: the Claude Code CLI it resolved is older than the requested model.)" }
+    }
+    if t.contains("exited with code") || t.contains("process exited") || t.contains("process terminated by signal") {
+        return process_exit(text, t)
+    }
+    if t.contains("timeout") || t.contains("timed out") {
+        return Failure { status: 504, kind: "timeout_error", message: "Request timed out. The operation may have been too complex. Try a simpler request." }
+    }
+    if has_code(t, "500") || t.contains("server error") || t.contains("internal error") {
+        return Failure { status: 502, kind: "api_error", message: "Claude API returned a server error. This is usually temporary — try again in a moment." }
+    }
+    if has_code(t, "503") || has_code(t, "529") || t.contains("overloaded") {
+        return Failure { status: 503, kind: "overloaded_error", message: "Claude is temporarily overloaded. Try again in a few seconds." }
+    }
+    let raw = text.trim()
+    Failure { status: 500, kind: "api_error", message: if raw.is_empty() { "Unknown error" } else { raw } }
+}
+
+/// Meridian's process-exit rule: a stop by signal (exit 143 or 137) is transient (503); stderr
+/// naming authentication is 401, as is a bare exit 1 with no tool or MCP mention; anything else 502.
+pub fn process_exit(text: str, t: str) -> Failure {
+    let code = exit_code(t) ?? "unknown"
+    let head = (try t.find("subprocess stderr:")).ok() ?? t.len()
+    let before: str = t[0..head].clone()
+    let signal = if before.contains("process terminated by signal sigterm") { "SIGTERM" } else if before.contains("process terminated by signal sigkill") { "SIGKILL" } else { "" }
+    if code == "143" || code == "137" || !signal.is_empty() {
+        let why = if signal.is_empty() { "exit code $code" } else { "signal $signal" }
+        return Failure { status: 503, kind: "api_error", message: "Service temporarily unavailable: the Claude Code process serving this request was stopped by a signal ($why), as happens when Meridian restarts or the process is killed for memory. Retry the request." }
+    }
+    let stderr: str = if head < t.len() { t[head + 18..].trim() } else { "" }
+    if stderr.contains("authentication") || stderr.contains("401") || stderr.contains("oauth") {
+        return Failure { status: 401, kind: "authentication_error", message: "Claude authentication expired or invalid. Run 'claude login' in your terminal to re-authenticate, then restart the proxy." }
+    }
+    if code == "1" && !t.contains("tool") && !t.contains("mcp") {
+        let hint = if stderr.is_empty() { " Run with CLAUDE_PROXY_DEBUG=1 for more detail." } else {
+            let cut = stderr.floor_char_boundary(std.num.min(200, stderr.len()))
+            " Subprocess output: ${stderr[0..cut]}"
+        }
+        return Failure { status: 401, kind: "authentication_error", message: "Claude Code process exited (code 1). This is often an authentication issue — try 'claude login' and restart the proxy.$hint" }
+    }
+    let _ = text
+    Failure { status: 502, kind: "api_error", message: "Claude Code process exited unexpectedly (code $code). Check proxy logs for details. If this persists, try 'claude login' to refresh authentication." }
+}
+
+/// The `N` of `exited with code N`.
+priv fn exit_code(t: str) -> Option<str> {
+    let at = (try t.find("exited with code ")).ok()?
+    let i = at + 17
+    let j = i
+    while j < t.len() && std.text.is_ascii_digit(t.byte(j)) { j += 1 }
+    if j == i { return .None }
+    .Some(t[i..j].clone())
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+/// `hit your (?:[\w-]+ )?limit`, or the spend/usage variant
+/// `you've hit your (?:[\w'’-]+ ){0,4}(?:spend|usage) limit`, each checked where it occurs.
+priv fn hit_your_limit(t: str) -> bool {
+    let from: u64 = 0
+    while (try std.text.find_from(t, "hit your ", from)).ok() is .Some(at) {
+        from = at + 1
+        let i = at + 9
+        if bytes_at(t, i, "limit") { return true }
+        // One word of [\w-], one space, then `limit`.
+        let j = i
+        while j < t.len() && (is_word_byte(t.byte(j)) || t.byte(j) == '-') { j += 1 }
+        if j > i && j < t.len() && t.byte(j) == ' ' && bytes_at(t, j + 1, "limit") { return true }
+        if spend_limit_after(t, i) { return true }
+    }
+    false
+}
+
+/// Up to four words of `[\w'’-]`, each followed by a space, then `spend limit` or `usage limit`.
+priv fn spend_limit_after(t: str, start: u64) -> bool {
+    let i = start
+    for _ in 0..5 {
+        if bytes_at(t, i, "spend limit") || bytes_at(t, i, "usage limit") { return true }
+        let j = i
+        while j < t.len() {
+            let b = t.byte(j)
+            if is_word_byte(b) || b == '-' || b == '\'' { j += 1 } else if bytes_at(t, j, "\u{2019}") { j += 3 } else { break }
+        }
+        if j == i || j >= t.len() || t.byte(j) != ' ' { return false }
+        i = j + 1
+    }
+    false
+}
+
+/// "You've reached your <claude> <fable|mythos|opus|sonnet|haiku> [version] limit".
+priv fn reached_tier_limit(t: str) -> bool {
+    for apostrophe in ["you've reached your ", "you\u{2019}ve reached your "] {
+        let .Some(at) = (try t.find(apostrophe)).ok() else { continue }
+        let rest: str = t[at + apostrophe.len()..].clone()
+        if rest.starts_with("claude ") { rest = rest[7..].clone() }
+        for tier in ["fable", "mythos", "opus", "sonnet", "haiku"] {
+            if rest.starts_with(tier) && rest.contains(" limit") { return true }
+        }
+    }
+    false
+}

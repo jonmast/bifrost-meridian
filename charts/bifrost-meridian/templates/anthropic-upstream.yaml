@@ -1,0 +1,34 @@
+{{- /*
+The Service the Gateway's anthropic provider calls. anthropicUpstream picks
+which Upstream's pods it selects; the other keeps running behind its own
+Service, so switching back is one value.
+*/ -}}
+{{- $upstreams := dict "meridian" "meridian" "bloodMeridian" "blood-meridian" }}
+{{- $u := .Values.anthropicUpstream }}
+{{- if not (hasKey $upstreams $u) }}
+{{- fail (printf "anthropicUpstream is %q, want meridian or bloodMeridian" $u) }}
+{{- end }}
+{{- if not (index .Values $u).enabled }}
+{{- fail (printf "anthropicUpstream is %s, but %s.enabled is false" $u $u) }}
+{{- end }}
+{{- $name := get $upstreams $u }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: anthropic-upstream
+  labels:
+    app.kubernetes.io/name: anthropic-upstream
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
+spec:
+  type: ClusterIP
+  # The selector app-template gives the chosen Upstream's pods.
+  selector:
+    app.kubernetes.io/name: {{ $name }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/controller: {{ $name }}
+  ports:
+    - name: http
+      port: 3456
+      targetPort: 3456
+      protocol: TCP

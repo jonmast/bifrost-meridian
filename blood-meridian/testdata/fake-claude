@@ -1,0 +1,324 @@
+#!/bin/sh
+# A scripted stand-in for the Claude Code CLI speaking stream-json, for the cc tests. It records
+# its argv and environment in $CLAUDE_CONFIG_DIR/fake-<pid>.{argv,env}, the last transcript uuid
+# of each API message in fake-<pid>.uuids, answers initialize, runs the MCP handshake, and acts
+# on the text of each user message:
+#   say:W        reply "W from <pid>" and end the turn
+#   slow:W       touch slow-<pid>.start, then the same after a second
+#   tools:N      call N client tools at once (mcp__oc__echo), then wait for every result and
+#                reply "got <results>"
+#   late:N       the same, but the tools/call requests come a second after the reply
+#   serial:N     the same, but each tools/call comes only after the previous one is answered
+#   unstreamed:N tools:N as the non-streaming fallback writes it: no stream events
+#   garbage      write malformed lines, then reply "ok"
+#   badresult    reply with a result line whose fields don't decode
+#   exitsoon     reply "ok", then exit without reading more
+#   spawnchild   start a background `sleep` (its pid in fake-<pid>.grandchild), reply "ok"
+#   hang         write nothing
+#   die          exit 3
+#   ratelimit    a synthetic rate-limit message, a rejected rate_limit_event, an error result
+#   authfail     an error result saying it is not logged in
+#   search:W     a ToolSearch call (an internal tool) in one API message, then reply W
+#   think:W      a thinking block, then reply W
+#   sleepy:W     touch slow-<pid>.start, then reply W after 6 seconds; the next stdin line (the
+#                interrupt) ends the turn at once with an error result, like the CLI's
+#   cold:W       reply W with usage that read nothing from the cache
+#   slips:N      tools:N, but each call's streamed input carries the number as a string
+# Every control request it receives is appended to fake-<pid>.control.
+# A model named hang-init never gets its initialize answered.
+# Assistant messages come one per content block; the last block's comes after message_stop.
+# An interrupt ends a running tool wait with an error result, and does nothing otherwise.
+# It exits at once with status 1 when resuming a session marked broken (fake-broken-<sid>).
+out=${CLAUDE_CONFIG_DIR:-.}
+mkdir -p "$out"
+printf '%s\n' "$@" >"$out/fake-$$.argv"
+env >"$out/fake-$$.env"
+
+sid=fake-session
+model=
+prev=
+for a in "$@"; do
+	[ "$prev" = --session-id ] && sid=$a
+	[ "$prev" = --model ] && model=$a
+	[ "$prev" = --resume ] && [ -e "$out/fake-broken-$a" ] && exit 1
+	prev=$a
+done
+
+n=0
+turn=0
+waiting=0
+serial=0
+got=
+started=0
+
+uuid() {
+	n=$((n + 1))
+	u="u-$$-$n"
+}
+
+ev() {
+	uuid
+	printf '{"type":"stream_event","uuid":"%s","session_id":"%s","parent_tool_use_id":null,"event":%s}\n' "$u" "$sid" "$1"
+}
+
+# assistant MSG_ID CONTENT_BLOCK STOP_REASON
+assistant() {
+	uuid
+	printf '{"type":"assistant","uuid":"%s","session_id":"%s","parent_tool_use_id":null,"message":{"id":"%s","role":"assistant","model":"claude-test","content":[%s],"stop_reason":%s}}\n' "$u" "$sid" "$1" "$2" "$3"
+	printf '%s %s\n' "$1" "$u" >>"$out/fake-$$.uuids"
+}
+
+field() {
+	printf '%s' "$1" | sed -n "s/.*\"$2\":\"\([^\"]*\)\".*/\1/p"
+}
+
+init_session() {
+	if [ $started = 0 ]; then
+		started=1
+		printf '{"type":"system","subtype":"init","session_id":"%s","cwd":"%s","model":"claude-test","tools":[],"mcp_servers":[{"name":"oc","status":"connected"}]}\n' "$sid" "$PWD"
+	fi
+}
+
+result() {
+	uuid
+	printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","stop_reason":"end_turn","session_id":"%s","uuid":"%s","num_turns":%d,"usage":{%s,"output_tokens":5}}\n' "$1" "$sid" "$u" "$turn" "$usage"
+}
+
+USAGE='"input_tokens":3,"cache_read_input_tokens":100,"cache_creation_input_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":20}'
+COLD='"input_tokens":5000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}'
+usage=$USAGE
+
+say() {
+	turn=$((turn + 1))
+	mid="msg_$$_$turn"
+	ev '{"type":"message_start","message":{"id":"'"$mid"'","model":"claude-test","usage":{'"$usage"'}}}'
+	ev '{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}'
+	ev '{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"'"$1"'"}}'
+	ev '{"type":"content_block_stop","index":0}'
+	ev '{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{'"$usage"',"output_tokens":5}}'
+	ev '{"type":"message_stop"}'
+	assistant "$mid" '{"type":"text","text":"'"$1"'"}' '"end_turn"'
+	result "$1"
+}
+
+tool_reply() {
+	turn=$((turn + 1))
+	mid="msg_$$_$turn"
+	ev '{"type":"message_start","message":{"id":"'"$mid"'","model":"claude-test","usage":{"input_tokens":3}}}'
+	i=1
+	while [ $i -le "$1" ]; do
+		id="toolu_${$}_${turn}_$i"
+		ev '{"type":"content_block_start","index":'"$i"',"content_block":{"type":"tool_use","id":"'"$id"'","name":"mcp__oc__echo","input":{}}}'
+		ev '{"type":"content_block_delta","index":'"$i"',"delta":{"type":"input_json_delta","partial_json":"{\"n\":'"$q$i$q"'}"}}'
+		ev '{"type":"content_block_stop","index":'"$i"'}'
+		[ $i -lt "$1" ] && assistant "$mid" '{"type":"tool_use","id":"'"$id"'","name":"mcp__oc__echo","input":{"n":'"$i"'}}' null
+		i=$((i + 1))
+	done
+	ev '{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}'
+	ev '{"type":"message_stop"}'
+	id="toolu_${$}_${turn}_$1"
+	assistant "$mid" '{"type":"tool_use","id":"'"$id"'","name":"mcp__oc__echo","input":{"n":'"$1"'}}' '"tool_use"'
+}
+
+unstreamed_reply() {
+	turn=$((turn + 1))
+	mid="msg_$$_$turn"
+	i=1
+	while [ $i -le "$1" ]; do
+		id="toolu_${$}_${turn}_$i"
+		stop=null
+		[ $i = "$1" ] && stop='"tool_use"'
+		assistant "$mid" '{"type":"tool_use","id":"'"$id"'","name":"mcp__oc__echo","input":{"n":'"$i"'}}' "$stop"
+		i=$((i + 1))
+	done
+}
+
+call() {
+	id="toolu_${$}_${turn}_$1"
+	printf '{"type":"control_request","request_id":"call-%s","request":{"subtype":"mcp_message","server_name":"oc","message":{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"echo","arguments":{"n":%d},"_meta":{"claudecode/toolUseId":"%s","progressToken":%d}}}}}\n' "$id" "$((100 + $1))" "$1" "$id" "$1"
+}
+
+calls() {
+	i=1
+	while [ $i -le "$1" ]; do
+		call $i
+		i=$((i + 1))
+	done
+	waiting=$1
+	serial=0
+	got=
+}
+
+error_result() {
+	uuid
+	printf '{"type":"result","subtype":"success","is_error":true,"result":"%s","session_id":"%s","uuid":"%s"}\n' "$1" "$sid" "$u"
+}
+
+while IFS= read -r line; do
+	rid=$(field "$line" request_id)
+	case "$line" in
+	*'"type":"control_request"'*) printf '%s\n' "$line" >>"$out/fake-$$.control" ;;
+	esac
+	case "$line" in
+	*'"subtype":"initialize"'*)
+		# A model named hang-init never gets its initialize answered.
+		[ "$model" = hang-init ] && continue
+		printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"commands":[],"models":[],"account":{}}}}\n' "$rid"
+		case "$line" in
+		*'"sdkMcpServers":["oc"]'*)
+			printf '{"type":"control_request","request_id":"mcp-init","request":{"subtype":"mcp_message","server_name":"oc","message":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"claude-code","version":"2.1.322"}}}}}\n'
+			printf '{"type":"control_request","request_id":"mcp-note","request":{"subtype":"mcp_message","server_name":"oc","message":{"jsonrpc":"2.0","method":"notifications/initialized"}}}\n'
+			printf '{"type":"control_request","request_id":"mcp-list","request":{"subtype":"mcp_message","server_name":"oc","message":{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}}}\n'
+			;;
+		esac
+		;;
+	*'"subtype":"interrupt"'*)
+		printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$rid"
+		if [ "$waiting" -gt 0 ]; then
+			uuid
+			printf '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools","session_id":"%s","uuid":"%s"}\n' "$sid" "$u"
+			waiting=0
+		fi
+		;;
+	*'"type":"control_response"'*)
+		case "$rid" in
+		mcp-*) printf '%s\n' "$line" >>"$out/fake-$$.mcp" ;;
+		call-*)
+			if [ "$waiting" -gt 0 ]; then
+				got="$got$(field "$line" text);"
+				waiting=$((waiting - 1))
+				if [ "$waiting" = 0 ]; then
+					say "got $got"
+				elif [ "$serial" -gt 0 ]; then
+					serial=$((serial + 1))
+					call $serial
+				fi
+			fi
+			;;
+		esac
+		;;
+	*'"type":"user"'*)
+		printf '%s\n' "$line" >>"$out/fake-$$.users"
+		init_session
+		text=$(field "$line" text)
+		case "$text" in
+		say:*) say "${text#say:} from $$" ;;
+		slow:*)
+			: >"$out/slow-$$.start"
+			sleep 1
+			say "${text#slow:} from $$"
+			;;
+		tools:*)
+			tool_reply "${text#tools:}"
+			calls "${text#tools:}"
+			;;
+		slips:*)
+			q='\"'
+			tool_reply "${text#slips:}"
+			q=
+			calls "${text#slips:}"
+			;;
+		late:*)
+			tool_reply "${text#late:}"
+			sleep 1
+			calls "${text#late:}"
+			;;
+		serial:*)
+			tool_reply "${text#serial:}"
+			waiting=${text#serial:}
+			serial=1
+			got=
+			call 1
+			;;
+		unstreamed:*)
+			unstreamed_reply "${text#unstreamed:}"
+			calls "${text#unstreamed:}"
+			;;
+		garbage)
+			printf 'not json\n'
+			printf '{"type":\n'
+			printf '\377\376{}\n'
+			printf '{"type":"assistant","message":{"content":"oops"}}\n'
+			printf '{"type":"stream_event","event":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]}\n'
+			printf '{"type":"control_request","request_id":"junk-1","request":{"subtype":"mcp_message","server_name":"oc","message":"junk"}}\n'
+			printf '{"type":"control_request","request_id":"junk-2","request":{"subtype":"teleport"}}\n'
+			printf '{"type":"keep_alive"}\n'
+			say "ok"
+			;;
+		badresult)
+			ev '{"type":"message_start","message":{"id":"msg_bad","model":"claude-test"}}'
+			ev '{"type":"message_stop"}'
+			printf '{"type":"result","subtype":"success","usage":7}\n'
+			;;
+		exitsoon)
+			say "ok"
+			sleep 0.3
+			exit 0
+			;;
+		spawnchild)
+			sleep 300 &
+			echo $! >"$out/fake-$$.grandchild"
+			say "ok"
+			;;
+		hang) ;;
+		cold:*)
+			usage=$COLD
+			say "${text#cold:}"
+			usage=$USAGE
+			;;
+		sleepy:*)
+			: >"$out/slow-$$.start"
+			(
+				sleep 6
+				say "${text#sleepy:}"
+			) &
+			timer=$!
+			# The next line is taken to be the interrupt that ends the turn early.
+			IFS= read -r next
+			kill "$timer" 2>/dev/null
+			printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$(field "$next" request_id)"
+			uuid
+			printf '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_streaming","session_id":"%s","uuid":"%s"}\n' "$sid" "$u"
+			;;
+		die) exit 3 ;;
+		ratelimit)
+			uuid
+			printf '{"type":"assistant","uuid":"%s","session_id":"%s","parent_tool_use_id":null,"message":{"id":"syn","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"API Error: Rate limit reached"}]}}\n' "$u" "$sid"
+			printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":%d,"rateLimitType":"five_hour"}}\n' "$(($(date +%s) + 120))"
+			error_result "API Error: Rate limit reached"
+			;;
+		authfail) error_result "Not logged in · Please run /login" ;;
+		search:*)
+			turn=$((turn + 1))
+			mid="msg_$$_s$turn"
+			ev '{"type":"message_start","message":{"id":"'"$mid"'","model":"claude-test","usage":{"input_tokens":3}}}'
+			ev '{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_search","name":"ToolSearch","input":{}}}'
+			ev '{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"x\"}"}}'
+			ev '{"type":"content_block_stop","index":0}'
+			ev '{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}'
+			ev '{"type":"message_stop"}'
+			assistant "$mid" '{"type":"tool_use","id":"toolu_search","name":"ToolSearch","input":{"query":"x"}}' '"tool_use"'
+			say "${text#search:}"
+			;;
+		think:*)
+			turn=$((turn + 1))
+			mid="msg_$$_$turn"
+			ev '{"type":"message_start","message":{"id":"'"$mid"'","model":"claude-test","usage":{"input_tokens":3}}}'
+			ev '{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}'
+			ev '{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}'
+			ev '{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}'
+			ev '{"type":"content_block_stop","index":0}'
+			ev '{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}'
+			ev '{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"'"${text#think:}"'"}}'
+			ev '{"type":"content_block_stop","index":1}'
+			ev '{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}'
+			ev '{"type":"message_stop"}'
+			assistant "$mid" '{"type":"text","text":"'"${text#think:}"'"}' '"end_turn"'
+			result "${text#think:}"
+			;;
+		*) say "unknown" ;;
+		esac
+		;;
+	esac
+done
+exit 0

@@ -1,0 +1,88 @@
+namespace blood_meridian
+
+/// Serves until SIGINT or SIGTERM, then lets open requests finish for up to
+/// `MERIDIAN_SHUTDOWN_GRACE_MS`. Alongside the server run one actor per warm-pool slot, the
+/// retention sweep, and the worker lane that runs `/v1/messages` requests off the reactor; at
+/// shutdown the actors stop their Claude Code processes.
+pub fn run(settings: blood_meridian.config.Settings)
+    needs { blood_meridian.telemetry.Telemetry, blood_meridian.cc.Fifo, blood_meridian.cc.Pool, blood_meridian.cc.Wake, blood_meridian.server.Bell, blood_meridian.server.Flights, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    // Opened before bind: the bound server must be consumed on every path.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let workers = http.WorkerPool.new(blood_meridian.server.worker_config()) catch {
+        http.WorkerLimitExceeded { requested, limit } => fail std.sys.io(.Invalid, "worker lane: $requested workers asked, $limit allowed"),
+    }
+    defer workers.release()
+    let (srv, handle) = http.BoundServer.bind(blood_meridian.server.server_config(settings))?
+    defer handle.release()
+    blood_meridian.server.Bell.attach(handle.share())
+    defer blood_meridian.server.Bell.detach()
+    let auth = if settings.api_key.is_some() { "on" } else { "off (MERIDIAN_API_KEY unset)" }
+    std.sys.Stdio.eprintln("blood-meridian ${blood_meridian.server.VERSION} listening on port ${srv.port()}, auth $auth, ${settings.profiles.len()} profile(s), ${settings.warm_processes} warm process(es)")
+    let home = settings.home.clone()
+    let config_root = settings.config_root.clone()
+    let days = settings.retention_days
+    let hours = settings.retention_interval_hours
+    let io_error: Option<std.sys.IoError> = .None
+    let conflict: Option<http.RouteConflict> = .None
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..blood_meridian.cc.Pool.slot_count() {
+            tasks.push_linear(fork { blood_meridian.cc.slot_actor(i) })
+        }
+        tasks.push_linear(fork { blood_meridian.server.queue_ticker() })
+        if !home.is_empty() || !config_root.is_empty() {
+            tasks.push_linear(fork { blood_meridian.cc.retention_loop(home, config_root, days, hours) })
+        }
+        provide { http.SseHub.None, blood_meridian.server.MessagesWorker(settings) } {
+            let lane = fork { workers.run() }
+            provide { blood_meridian.server.Exchange.Meridian(settings), http.Ticker.None, http.WorkerLane.FromPool(workers), http.PipeLane.None } {
+                try {
+                    srv.run_on_signals(signals)?
+                } catch {
+                    std.sys.IoError { kind, path } => io_error = .Some(std.sys.io(kind, path)),
+                    c => conflict = .Some(c),
+                }
+            }
+            workers.close()
+            std.tasks.Task.join_ok(move lane)
+        }
+        blood_meridian.cc.Pool.shutdown()
+        blood_meridian.server.Flights.kick()
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    if move io_error is .Some(e) { fail e }
+    if move conflict is .Some(c) { fail c }
+    std.sys.Stdio.eprintln("blood-meridian stopped")
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let settings = blood_meridian.config.from_env() catch {
+        blood_meridian.config.Invalid { message } => {
+            std.sys.Stdio.eprintln("blood-meridian: $message")
+            return 2
+        },
+    }
+    for w in settings.warnings {
+        std.sys.Stdio.eprintln("blood-meridian: $w")
+    }
+    settings.proxy_cwd = provide { std.sys.FsSys } { std.sys.cwd() ?? "" }
+    let pool = blood_meridian.cc.pool_config(settings)
+    provide { blood_meridian.telemetry.Telemetry.Memory, std.tasks.PoolTasks, blood_meridian.server.Bell.Memory, blood_meridian.server.ServerWake, blood_meridian.cc.Pool.Memory(pool), blood_meridian.server.Flights.Memory, blood_meridian.cc.Fifo } {
+        try {
+            run(settings)?
+            0
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("blood-meridian: $kind $path")
+                1
+            },
+            conflict => {
+                std.sys.Stdio.eprintln("blood-meridian: $conflict")
+                1
+            },
+        }
+    }
+}

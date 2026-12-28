@@ -1,0 +1,465 @@
+/// The three scrub plugins Meridian ran (opencode-scrub 0.3.0, pi-scrub 0.2.3, hermes-scrub 0.2.0),
+/// as pure functions over the client's system prompt. Each regex of the plugins is matched by hand
+/// with the same JavaScript semantics: leftmost match, lazy `[\s\S]*?`, ASCII `\b`, and the
+/// global or first-only replacement the plugin used. Comments quote the regex they implement.
+namespace blood_meridian.adapt
+
+pub const ENV_PREAMBLE: str = "Here is some useful information about the environment you are running in:"
+pub const OPENCODE_GENERIC_IDENTITY: str = "You are an expert coding assistant. You help users with software engineering tasks by reading files, executing commands, editing code, and writing new files.\n"
+pub const PI_GENERIC_IDENTITY: str = "You are an expert coding assistant. You help users by reading files, executing commands, editing code, and writing new files.\n"
+pub const HERMES_TOOL_IDENTIFIERS: [str; 8] = ["session_search", "session_dump", "skill_manage", "skill_view", "skill_create", "skill_search", "skills_list", "memory_search"]
+
+// Matching helpers. Offsets are bytes; every needle here is ASCII, so every match boundary is a
+// character boundary.
+
+priv fn find_at(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() { return .None }
+    (try std.text.find_from(s, needle, from)).ok()
+}
+
+priv fn starts_at(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() { return false }
+    for k in 0..needle.len() {
+        if s.byte(at + k) != needle.byte(k) { return false }
+    }
+    true
+}
+
+/// `needle` (lower-case ASCII) at `at`, ignoring ASCII case.
+priv fn starts_at_ci(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() { return false }
+    for k in 0..needle.len() {
+        if std.text.ascii_lower(s.byte(at + k)) != needle.byte(k) { return false }
+    }
+    true
+}
+
+priv fn find_ci(s: str, needle: str, from: u64) -> Option<u64> {
+    let i = from
+    while i + needle.len() <= s.len() {
+        if starts_at_ci(s, i, needle) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_word(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+/// The end of the line starting the search at `at` (the offset of its `\n`, or the end).
+priv fn line_end(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) != '\n' { i += 1 }
+    i
+}
+
+/// `\n+` at `at`: where the run ends, or `None` if there is none.
+priv fn newlines_plus(s: str, at: u64) -> Option<u64> {
+    if at >= s.len() || s.byte(at) != '\n' { return .None }
+    .Some(newlines_star(s, at))
+}
+
+/// `\n*` at `at`.
+priv fn newlines_star(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) == '\n' { i += 1 }
+    i
+}
+
+/// `[^\n]*\n+` at `at`.
+priv fn rest_of_line_newlines(s: str, at: u64) -> Option<u64> {
+    newlines_plus(s, line_end(s, at))
+}
+
+priv fn splice(s: str, from: u64, to: u64, with: str) -> str {
+    let head: str = s[0..from]
+    let tail: str = s[to..]
+    "$head$with$tail"
+}
+
+/// The tail a lazy match needs after its closing literal.
+@derive(Copy, Eq)
+priv enum Tail { None, Newlines, LineNewlines }
+
+priv fn tail_end(s: str, at: u64, tail: Tail) -> Option<u64> {
+    match tail {
+        .None => .Some(at),
+        .Newlines => .Some(newlines_star(s, at)),
+        .LineNewlines => rest_of_line_newlines(s, at),
+    }
+}
+
+/// The leftmost match of `open[\s\S]*?close<tail>` at or after `from`.
+priv fn lazy_span(s: str, open: str, close: str, tail: Tail, from: u64) -> Option<(u64, u64)> {
+    let a = find_at(s, open, from)?
+    let at = a + open.len()
+    loop {
+        let b = find_at(s, close, at)?
+        if tail_end(s, b + close.len(), tail) is .Some(end) { return .Some((a, end)) }
+        at = b + 1
+    }
+}
+
+priv fn replace_lazy_first(s: str, open: str, close: str, tail: Tail, with: str) -> str {
+    let .Some((a, b)) = lazy_span(s, open, close, tail, 0) else { return s.clone() }
+    splice(s, a, b, with)
+}
+
+/// Every match, in one pass over `s` (a replacement is never searched again).
+priv fn replace_lazy_all(s: str, open: str, close: str, tail: Tail, with: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let cursor: u64 = 0
+    while lazy_span(s, open, close, tail, cursor) is .Some((a, b)) {
+        out.push_str(s[cursor..a])
+        out.push_str(with)
+        cursor = if b > a { b } else { a + 1 }
+    }
+    out.push_str(s[cursor..])
+    out.to_str() ?? s.clone()
+}
+
+/// `literal[^\n]*\n+`, first match.
+priv fn replace_line_first(s: str, literal: str, with: str) -> str {
+    let from: u64 = 0
+    while find_at(s, literal, from) is .Some(a) {
+        let eol = line_end(s, a + literal.len())
+        if eol < s.len() { return splice(s, a, newlines_star(s, eol), with) }
+        // No newline after this one, so none after any later one either.
+        return s.clone()
+    }
+    s.clone()
+}
+
+priv fn replace_first(s: str, literal: str, with: str) -> str {
+    let .Some(a) = find_at(s, literal, 0) else { return s.clone() }
+    splice(s, a, a + literal.len(), with)
+}
+
+/// `\bword\b` → `with`, every match, in one pass over `s`.
+priv fn replace_word_all(s: str, word: str, with: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let cursor: u64 = 0
+    let from: u64 = 0
+    while find_at(s, word, from) is .Some(a) {
+        let end = a + word.len()
+        let before = a == 0 || !is_word(s.byte(a - 1))
+        let after = end >= s.len() || !is_word(s.byte(end))
+        if before && after {
+            out.push_str(s[cursor..a])
+            out.push_str(with)
+            cursor = end
+            from = end
+        } else {
+            from = a + 1
+        }
+    }
+    if cursor == 0 { return s.clone() }
+    out.push_str(s[cursor..])
+    out.to_str() ?? s.clone()
+}
+
+/// `/\n{3,}/g` → `"\n\n"`.
+pub fn collapse_blank_lines(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let run: u64 = 0
+    for k in 0..s.len() {
+        let b = s.byte(k)
+        if b == '\n' {
+            run += 1
+            if run <= 2 { out.push_byte(b) }
+        } else {
+            run = 0
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// JavaScript's `\s`, which includes Unicode spaces.
+priv fn js_space(c: u32) -> bool {
+    c == 9 || c == 10 || c == 11 || c == 12 || c == 13 || c == 32 || c == 0xA0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F
+        || c == 0x3000 || c == 0xFEFF
+}
+
+priv fn utf8_len(c: u32) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+/// `/\s+$/` → `""`.
+pub fn trim_end_js(s: str) -> str {
+    let pos: u64 = 0
+    let keep: u64 = 0
+    for c in s.chars() {
+        pos += utf8_len(c)
+        if !js_space(c) { keep = pos }
+    }
+    if keep >= s.len() { return s.clone() }
+    s[0..keep].clone()
+}
+
+// opencode-scrub 0.3.0
+
+/// `CLIENT_CWD_ENV_BLOCK` (`gi`): the preamble plus `<env>…</env>`, or a bare
+/// `<env>\n  Working directory: X\n</env>`, leftmost at or after `from`.
+priv fn next_cwd_env_block(s: str, from: u64) -> Option<(u64, u64)> {
+    let pre: str = std.text.lower(ENV_PREAMBLE)
+    let i = from
+    // Set once no `</env>` remains, so later preambles don't search for one again.
+    let unclosed = false
+    while i < s.len() {
+        let b = std.text.ascii_lower(s.byte(i))
+        if b == 'h' && !unclosed && starts_at_ci(s, i, pre) {
+            // `PREAMBLE\r?\n<env>[\s\S]*?<\/env>`
+            let j = i + pre.len()
+            if j < s.len() && s.byte(j) == '\r' { j += 1 }
+            if j < s.len() && s.byte(j) == '\n' && starts_at_ci(s, j + 1, "<env>") {
+                if find_ci(s, "</env>", j + 6) is .Some(e) { return .Some((i, e + 6)) }
+                unclosed = true
+            }
+        }
+        if b == '<' && bare_cwd_env_end(s, i) is .Some(e) { return .Some((i, e)) }
+        i += 1
+    }
+    .None
+}
+
+/// `<env>\r?\n[ \t]*(?:Primary[ \t]+)?Working[ \t]+directory:[^\r\n<]+\r?\n<\/env>` at `at`.
+priv fn bare_cwd_env_end(s: str, at: u64) -> Option<u64> {
+    if !starts_at_ci(s, at, "<env>") { return .None }
+    let j = at + 5
+    if j < s.len() && s.byte(j) == '\r' { j += 1 }
+    if j >= s.len() || s.byte(j) != '\n' { return .None }
+    j = skip_blanks(s, j + 1)
+    let k = working_directory_end(s, j)?
+    let v = k
+    while v < s.len() && s.byte(v) != '\r' && s.byte(v) != '\n' && s.byte(v) != '<' { v += 1 }
+    if v == k { return .None }
+    if v < s.len() && s.byte(v) == '\r' { v += 1 }
+    if v >= s.len() || s.byte(v) != '\n' { return .None }
+    if !starts_at_ci(s, v + 1, "</env>") { return .None }
+    .Some(v + 7)
+}
+
+priv fn skip_blanks(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    i
+}
+
+/// `(?:Primary[ \t]+)?Working[ \t]+directory:` (case-insensitive) at `at`: where it ends.
+priv fn working_directory_end(s: str, at: u64) -> Option<u64> {
+    let j = at
+    if starts_at_ci(s, j, "primary") {
+        let k = skip_blanks(s, j + 7)
+        if k > j + 7 && starts_at_ci(s, k, "working") { j = k }
+    }
+    if !starts_at_ci(s, j, "working") { return .None }
+    let k = skip_blanks(s, j + 7)
+    if k == j + 7 || !starts_at_ci(s, k, "directory:") { return .None }
+    .Some(k + 10)
+}
+
+/// opencode-scrub's `clientCwd`: `(?:^|\n)[ \t]*(?:Primary[ \t]+)?Working[ \t]+directory:[ \t]*([^\n<]+)`
+/// (case-insensitive), trimmed; `None` when absent or blank.
+pub fn block_client_cwd(block: str) -> Option<str> {
+    let start: u64 = 0
+    loop {
+        let j = skip_blanks(block, start)
+        if working_directory_end(block, j) is .Some(k) {
+            // `[ \t]*([^\n<]+)`: the capture needs one character, and may take blanks back.
+            let v = k
+            while v < block.len() && block.byte(v) != '\n' && block.byte(v) != '<' { v += 1 }
+            if v > k {
+                // The first line that matches decides, even when its value is blank.
+                let cwd: str = block[k..v].trim()
+                return if cwd.is_empty() { .None } else { .Some(cwd) }
+            }
+        }
+        let nl = find_at(block, "\n", start)?
+        start = nl + 1
+    }
+}
+
+priv fn keep_client_cwd(block: str) -> str {
+    if block_client_cwd(block) is .Some(cwd) { "\n<env>\n  Working directory: $cwd\n</env>\n" } else { "\n" }
+}
+
+/// `scrubProse`: the opencode-scrub rewrites, applied to the text between canonical env blocks.
+pub fn scrub_opencode_prose(text: str, minimal: bool) -> str {
+    let s = replace_line_first(text, "You are OpenCode, the best coding agent on the planet.", if minimal { "" } else { OPENCODE_GENERIC_IDENTITY })
+    s = replace_lazy_first(s, "If the user asks for help or wants to give feedback", "github.com/anomalyco/opencode", .LineNewlines, "")
+    s = replace_lazy_first(s, "When the user directly asks about OpenCode", "opencode.ai/docs", .LineNewlines, "")
+    s = replace_first(s, "It is best for the user if OpenCode honestly applies", "It is best for the user if the assistant honestly applies")
+    s = replace_lazy_all(s, "<agent-identity>", "</agent-identity>", .Newlines, "")
+    s = remove_omo_identity_lines(s)
+    s = replace_lazy_first(s, "<omo-env>", "</omo-env>", .Newlines, "")
+    s = remove_powered_by_line(s)
+    s = replace_opencode_env_block(s)
+    if minimal { return s }
+    s = replace_word_all(s, "OpenCode", "the assistant")
+    replace_word_all(s, "OhMyOpenCode", "the assistant")
+}
+
+/// `You are ("|\*\*)Sisyphus("|\*\*)[^\n]*OhMyOpenCode[^\n]*\n+`, every match.
+priv fn remove_omo_identity_lines(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let cursor: u64 = 0
+    let from: u64 = 0
+    while find_at(s, "You are ", from) is .Some(a) {
+        if omo_identity_end(s, a + 8) is .Some(e) {
+            out.push_str(s[cursor..a])
+            cursor = e
+            from = e
+        } else {
+            from = a + 1
+        }
+    }
+    if cursor == 0 { return s.clone() }
+    out.push_str(s[cursor..])
+    out.to_str() ?? s.clone()
+}
+
+priv fn omo_identity_end(s: str, at: u64) -> Option<u64> {
+    let j = quote_mark_end(s, at)?
+    if !starts_at(s, j, "Sisyphus") { return .None }
+    let k = quote_mark_end(s, j + 8)?
+    let eol = line_end(s, k)
+    // Only this line may hold the brand.
+    let line: str = s[k..eol]
+    if !line.contains("OhMyOpenCode") { return .None }
+    newlines_plus(s, eol)
+}
+
+/// `("|\*\*)` at `at`.
+priv fn quote_mark_end(s: str, at: u64) -> Option<u64> {
+    if starts_at(s, at, "\"") { return .Some(at + 1) }
+    if starts_at(s, at, "**") { return .Some(at + 2) }
+    .None
+}
+
+/// `You are powered by the model named [^\n]+\n`, first match.
+priv fn remove_powered_by_line(s: str) -> str {
+    let literal = "You are powered by the model named "
+    let from: u64 = 0
+    while find_at(s, literal, from) is .Some(a) {
+        let start = a + literal.len()
+        let eol = line_end(s, start)
+        if eol > start && eol < s.len() { return splice(s, a, eol + 1, "") }
+        if eol >= s.len() { return s.clone() }
+        from = a + 1
+    }
+    s.clone()
+}
+
+/// `(?:\r?\n)?PREAMBLE\r?\n<env>[\s\S]*?<\/env>(?:\r?\n)?` → `keepClientCwd`, first match.
+priv fn replace_opencode_env_block(s: str) -> str {
+    let from: u64 = 0
+    while find_at(s, ENV_PREAMBLE, from) is .Some(p) {
+        let j = p + ENV_PREAMBLE.len()
+        if j < s.len() && s.byte(j) == '\r' { j += 1 }
+        if j < s.len() && s.byte(j) == '\n' && starts_at(s, j + 1, "<env>") {
+            if find_at(s, "</env>", j + 6) is .Some(e) {
+                let start = p
+                if start >= 1 && s.byte(start - 1) == '\n' {
+                    start -= 1
+                    if start >= 1 && s.byte(start - 1) == '\r' { start -= 1 }
+                }
+                let end = e + 6
+                if end < s.len() && s.byte(end) == '\r' && end + 1 < s.len() && s.byte(end + 1) == '\n' {
+                    end += 2
+                } else if end < s.len() && s.byte(end) == '\n' {
+                    end += 1
+                }
+                let block: str = s[start..end].clone()
+                return splice(s, start, end, keep_client_cwd(block))
+            }
+        }
+        from = p + 1
+    }
+    s.clone()
+}
+
+/// opencode-scrub 0.3.0's `scrubOpencodeFingerprints`: every env block naming a working directory
+/// becomes the canonical `<env>\n  Working directory: X\n</env>`, the prose between them is scrubbed,
+/// blank-line runs collapse and trailing whitespace goes, even when nothing else matched.
+pub fn scrub_opencode(prompt: str, minimal: bool) -> str {
+    if prompt.is_empty() { return prompt.clone() }
+    let out = ""
+    let cursor: u64 = 0
+    let at: u64 = 0
+    while next_cwd_env_block(prompt, at) is .Some((a, b)) {
+        let block: str = prompt[a..b].clone()
+        if block_client_cwd(block) is .Some(cwd) {
+            let prose: str = prompt[cursor..a].clone()
+            out.push(scrub_opencode_prose(prose, minimal))
+            out.push("<env>\n  Working directory: $cwd\n</env>")
+            cursor = b
+        }
+        at = if b > a { b } else { a + 1 }
+    }
+    let rest: str = prompt[cursor..].clone()
+    out.push(scrub_opencode_prose(rest, minimal))
+    trim_end_js(collapse_blank_lines(out))
+}
+
+/// opencode-scrub's marker for the LiteLLM `passthrough` adapter (unused here, kept for reference
+/// in tests): any OpenCode or OhMyOpenCode prompt matches it.
+pub fn has_opencode_marker(prompt: str) -> bool {
+    prompt.contains("You are OpenCode, the best coding agent on the planet.") || prompt.contains("You are powered by the model named ")
+        || prompt.contains("<omo-env>") || prompt.contains("<agent-identity>")
+}
+
+// pi-scrub 0.2.3
+
+/// `scrubPiFingerprints`: identity line, the `<docs>` section or bare Pi docs block, and a
+/// duplicate env preamble block; whitespace is normalized only when something matched.
+pub fn scrub_pi(prompt: str) -> str {
+    if prompt.is_empty() { return prompt.clone() }
+    let s = replace_line_first(prompt, "You are an expert coding assistant operating inside pi, a coding agent harness.", PI_GENERIC_IDENTITY)
+    s = remove_pi_docs_section(s)
+    s = remove_pi_docs_block(s)
+    s = replace_lazy_first(s, "\n$ENV_PREAMBLE\n<env>", "</env>\n", .None, "\n")
+    if s == prompt { return prompt.clone() }
+    trim_end_js(collapse_blank_lines(s))
+}
+
+/// `<docs>\s*Pi documentation \(read only when[\s\S]*?<\/docs>`, first match.
+priv fn remove_pi_docs_section(s: str) -> str {
+    let from: u64 = 0
+    while find_at(s, "<docs>", from) is .Some(a) {
+        let j = a + 6
+        while j < s.len() && std.text.is_ascii_space(s.byte(j)) { j += 1 }
+        if starts_at(s, j, "Pi documentation (read only when") {
+            if find_at(s, "</docs>", j) is .Some(e) { return splice(s, a, e + 7, "") }
+            return s.clone()
+        }
+        from = a + 1
+    }
+    s.clone()
+}
+
+/// `Pi documentation \(read only when[\s\S]*?(?=\n\n|\nCurrent date:|$)`, first match.
+priv fn remove_pi_docs_block(s: str) -> str {
+    let literal = "Pi documentation (read only when"
+    let .Some(a) = find_at(s, literal, 0) else { return s.clone() }
+    let i = a + literal.len()
+    while i < s.len() {
+        if starts_at(s, i, "\n\n") || starts_at(s, i, "\nCurrent date:") { break }
+        i += 1
+    }
+    splice(s, a, i, "")
+}
+
+// hermes-scrub 0.2.0
+
+/// `\b(?:session_search|…|memory_search)\b` → the identifier with spaces for underscores, every
+/// match; nothing else changes.
+pub fn scrub_hermes(prompt: str) -> str {
+    let out = prompt.clone()
+    for id in HERMES_TOOL_IDENTIFIERS {
+        out = replace_word_all(out, id, id.replace("_", " "))
+    }
+    out
+}

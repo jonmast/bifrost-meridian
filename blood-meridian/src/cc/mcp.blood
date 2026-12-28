@@ -1,0 +1,245 @@
+/// The in-process ("SDK") MCP server that carries the client's tools. Claude Code is the MCP
+/// client and sends each JSON-RPC message as an `mcp_message` control request; `tools/call` is
+/// never answered here but parked until the client sends its `tool_result`.
+namespace blood_meridian.cc
+
+pub const MCP_PROTOCOL_VERSION: str = "2025-06-18"
+/// What a tool call with empty output returns, so the model never sees an empty result.
+pub const EMPTY_TOOL_OUTPUT: str = "(no output)"
+
+/// What to do with one `mcp_message`.
+@derive(Eq, Show)
+pub enum McpAction {
+    /// Answer now with this control-response payload (`{"mcp_response": ...}`).
+    Reply { response: str },
+    /// A `tools/call` to park until the client's result for `tool_use_id` arrives.
+    Call { tool_use_id: str, jsonrpc_id: str, name: str },
+}
+
+@derive(std.Json)
+priv struct McpRequestIn {
+    server_name: str = "",
+    message: JsonRpcIn,
+}
+
+@derive(std.Json)
+priv struct JsonRpcIn {
+    @std.Json(raw: true)
+    id: str = "",
+    method: str = "",
+    @std.Json(raw: true)
+    params: str = "{}",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct InitParamsIn {
+    protocol_version: str = "",
+}
+
+@derive(std.Json)
+priv struct CallMetaIn {
+    @std.Json(rename: "claudecode/toolUseId")
+    tool_use_id: str = "",
+}
+
+@derive(std.Json)
+priv struct CallParamsIn {
+    name: str = "",
+    @std.Json(rename: "_meta")
+    meta: Option<CallMetaIn> = .None,
+}
+
+@derive(std.Json)
+priv struct McpResponseOut {
+    @std.Json(raw: true)
+    mcp_response: str,
+}
+
+@derive(std.Json)
+priv struct JsonRpcResultOut {
+    jsonrpc: str = "2.0",
+    @std.Json(raw: true)
+    id: str,
+    @std.Json(raw: true)
+    result: str,
+}
+
+@derive(std.Json)
+priv struct JsonRpcErrorOut {
+    jsonrpc: str = "2.0",
+    @std.Json(raw: true)
+    id: str,
+    error: JsonRpcError,
+}
+
+@derive(std.Json)
+priv struct JsonRpcError {
+    code: i64,
+    message: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct InitResultOut {
+    protocol_version: str,
+    @std.Json(raw: true)
+    capabilities: str = r#"{"tools":{}}"#,
+    server_info: ServerInfo = ServerInfo {},
+}
+
+@derive(std.Json)
+priv struct ServerInfo {
+    name: str = MCP_SERVER,
+    version: str = "1.0.0",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ToolOut {
+    name: str,
+    description: str,
+    @std.Json(raw: true)
+    input_schema: str,
+    @std.Json(rename: "_meta", omit_empty: true)
+    meta: Option<ToolMeta> = .None,
+}
+
+@derive(std.Json)
+priv struct ToolMeta {
+    @std.Json(rename: "anthropic/alwaysLoad")
+    always_load: bool = true,
+}
+
+@derive(std.Json)
+priv struct ToolsOut {
+    tools: Vec<ToolOut>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CallResultOut {
+    @std.Json(raw: true)
+    content: str,
+    is_error: bool,
+}
+
+/// What to do with the `mcp_message` control request `request` (its JSON), serving `tools`.
+pub fn handle_mcp(request: str, tools: [ToolDef]) -> McpAction {
+    let parsed: Option<McpRequestIn> = (try std.json.decode<McpRequestIn>(request)).ok()
+    let .Some(req) = parsed else {
+        return .Reply { response: rpc_error("null", -32700, "malformed mcp_message") }
+    }
+    let msg = req.message
+    // A notification has no id; the CLI still wants an answer, as the SDK gives one.
+    if msg.id.is_empty() {
+        return .Reply { response: rpc_result("0", "{}") }
+    }
+    if req.server_name != MCP_SERVER {
+        return .Reply { response: rpc_error(msg.id, -32601, "unknown MCP server") }
+    }
+    match msg.method {
+        "initialize" => {
+            let asked = (try std.json.decode<InitParamsIn>(msg.params)).ok()
+            let version = if asked is .Some(p) && !p.protocol_version.is_empty() { p.protocol_version.clone() } else { MCP_PROTOCOL_VERSION.clone() }
+            .Reply { response: rpc_result(msg.id, std.json.encode(InitResultOut { protocol_version: version })) }
+        },
+        "tools/list" => .Reply { response: rpc_result(msg.id, tools_list(tools)) },
+        "ping" => .Reply { response: rpc_result(msg.id, "{}") },
+        "tools/call" => {
+            let params = (try std.json.decode<CallParamsIn>(msg.params)).ok()
+            let .Some(p) = params else {
+                return .Reply { response: rpc_error(msg.id, -32602, "malformed tools/call") }
+            }
+            let id = if p.meta is .Some(m) { m.tool_use_id.clone() } else { "" }
+            if id.is_empty() {
+                return .Reply { response: call_result(msg.id, text_content("tool call without a tool_use id"), true) }
+            }
+            .Call { tool_use_id: id, jsonrpc_id: msg.id.clone(), name: p.name }
+        },
+        _ => .Reply { response: rpc_error(msg.id, -32601, "method not found") },
+    }
+}
+
+/// The `tools/list` result: the client's tools sorted by name, schemas verbatim.
+pub fn tools_list(tools: [ToolDef]) -> str {
+    let out: Vec<ToolOut> = []
+    for t in tools {
+        let description = if t.description.is_empty() { t.name.clone() } else { t.description.clone() }
+        let meta: Option<ToolMeta> = if t.always_load { .Some(ToolMeta {}) } else { .None }
+        out.push(ToolOut { name: t.name.clone(), description, input_schema: t.input_schema.clone(), meta })
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    std.json.encode(ToolsOut { tools: out })
+}
+
+/// The control-response payload answering a parked `tools/call` with `content` (an MCP content
+/// array as JSON).
+pub fn call_result(jsonrpc_id: str, content: str, is_error: bool) -> str {
+    rpc_result(jsonrpc_id, std.json.encode(CallResultOut { content: content.clone(), is_error }))
+}
+
+priv fn rpc_result(id: str, result: str) -> str {
+    std.json.encode(McpResponseOut { mcp_response: std.json.encode(JsonRpcResultOut { id: id.clone(), result: result.clone() }) })
+}
+
+priv fn rpc_error(id: str, code: i64, message: str) -> str {
+    std.json.encode(McpResponseOut { mcp_response: std.json.encode(JsonRpcErrorOut { id: id.clone(), error: JsonRpcError { code, message: message.clone() } }) })
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct McpBlock {
+    r#type: str,
+    @std.Json(omit_empty: true)
+    text: str = "",
+    @std.Json(omit_empty: true)
+    data: str = "",
+    @std.Json(omit_empty: true)
+    mime_type: str = "",
+}
+
+pub fn text_content(text: str) -> str {
+    let blocks: Vec<McpBlock> = [McpBlock { r#type: "text", text: text.clone() }]
+    std.json.encode(blocks)
+}
+
+/// An Anthropic `tool_result.content` (a string, an array of blocks, or absent: `""`) as MCP
+/// content. Text and base64 images map directly; any other block is passed on as its JSON text.
+pub fn mcp_content(anthropic: str) -> str {
+    if anthropic.trim().is_empty() {
+        return text_content(EMPTY_TOOL_OUTPUT)
+    }
+    let parsed: Option<std.json.Value> = (try std.json.Value.parse(anthropic)).ok()
+    let .Some(v) = parsed else { return text_content(anthropic) }
+    if v.as_str_view() is .Some(s) {
+        return text_content(if s.is_empty() { EMPTY_TOOL_OUTPUT.clone() } else { s.to_owned() })
+    }
+    if !v.is_array() {
+        return text_content(anthropic)
+    }
+    let blocks: Vec<McpBlock> = []
+    for i in 0..v.len() {
+        let .Some(b) = v.at_view(i) else { continue }
+        let kind = (b.get_view("type") ?? std.json.Value.Null).as_str() ?? ""
+        if kind == "text" {
+            let text = (b.get_view("text") ?? std.json.Value.Null).as_str() ?? ""
+            blocks.push(McpBlock { r#type: "text", text })
+            continue
+        }
+        if kind == "image" && b.get_view("source") is .Some(src) {
+            let stype = (src.get_view("type") ?? std.json.Value.Null).as_str() ?? ""
+            if stype == "base64" {
+                let data = (src.get_view("data") ?? std.json.Value.Null).as_str() ?? ""
+                let mime = (src.get_view("media_type") ?? std.json.Value.Null).as_str() ?? ""
+                blocks.push(McpBlock { r#type: "image", data, mime_type: mime })
+                continue
+            }
+        }
+        blocks.push(McpBlock { r#type: "text", text: b.encode() })
+    }
+    if blocks.is_empty() {
+        return text_content(EMPTY_TOOL_OUTPUT)
+    }
+    std.json.encode(blocks)
+}

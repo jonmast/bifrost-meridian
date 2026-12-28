@@ -1,0 +1,201 @@
+/// The HTTP surface: routing, `MERIDIAN_API_KEY` auth, and the answers for each route.
+namespace blood_meridian.server
+
+pub const VERSION: str = "0.1.0"
+
+pub const ROUTE_ROOT: u32 = 1
+pub const ROUTE_HEALTH: u32 = 2
+pub const ROUTE_MODELS: u32 = 3
+pub const ROUTE_MESSAGES: u32 = 4
+pub const ROUTE_MESSAGES_ALIAS: u32 = 5
+pub const ROUTE_TELEMETRY_REQUESTS: u32 = 6
+pub const ROUTE_TELEMETRY_LOGS: u32 = 7
+
+/// Messages bodies carry images and long histories; Anthropic's own limit is 32 MB.
+pub const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024
+/// Claude Code and Stainless clients send many `anthropic-*` and `x-stainless-*` headers.
+pub const MAX_HEAD_BYTES: u64 = 64 * 1024
+pub const MAX_HEADERS: u64 = 256
+/// How often the reactor wakes with nothing to do, so idle streams get their `: ping`.
+pub const TICK_MS: u64 = 5000
+
+pub fn server_config(s: blood_meridian.config.Settings) -> http.ServerConfig {
+    http.ServerConfig {
+        addr: s.addr,
+        port: s.port,
+        config: http.Config {
+            max_body: MAX_BODY_BYTES,
+            max_head: MAX_HEAD_BYTES,
+            max_headers: MAX_HEADERS,
+            idle_ms: s.idle_timeout_ms,
+        },
+        tick_ms: .Some(TICK_MS),
+        drain_ms: s.shutdown_grace_ms,
+    }
+}
+
+pub layer Exchange.Meridian(settings: blood_meridian.config.Settings): http.Exchange needs { blood_meridian.telemetry.Telemetry, blood_meridian.cc.Pool, Flights, Bell, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", ROUTE_ROOT)?
+        b.add(.Get, "/health", ROUTE_HEALTH)?
+        b.add(.Get, "/v1/models", ROUTE_MODELS)?
+        // Parsing, planning and waiting for a process run on the worker lane, off the reactor.
+        let worker = http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY_BYTES) }
+        b.add_with_plan(.Post, "/v1/messages", ROUTE_MESSAGES, worker)?
+        b.add_with_plan(.Post, "/messages", ROUTE_MESSAGES_ALIAS, worker)?
+        b.add(.Get, "/telemetry/requests", ROUTE_TELEMETRY_REQUESTS)?
+        b.add(.Get, "/telemetry/logs", ROUTE_TELEMETRY_LOGS)?
+    }
+
+    /// Refuses a request without the key before its body is read.
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if needs_auth(meta, req) && !authorized(settings.api_key, req) {
+            return http.ExchangeHeadVerdict.Reply(blood_meridian.api.unauthorized())
+        }
+        http.ExchangeHeadVerdict.Proceed
+    }
+
+    /// Without a worker lane (tests), Messages requests run here, on the reactor.
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.match_status == 200 && (meta.route_id == ROUTE_MESSAGES || meta.route_id == ROUTE_MESSAGES_ALIAS) {
+            if needs_auth(meta, req) && !authorized(settings.api_key, req) {
+                return http.Outcome.Reply(blood_meridian.api.unauthorized())
+            }
+            return handle_messages(settings, meta.request_id, req)
+        }
+        http.Outcome.Reply(respond(settings, meta, req))
+    }
+
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        pull_flight(meta.request_id, mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if meta.route_id == ROUTE_MESSAGES || meta.route_id == ROUTE_MESSAGES_ALIAS {
+            close_flight(meta.request_id)
+        }
+    }
+}
+
+pub fn respond(settings: blood_meridian.config.Settings, meta: http.RequestMeta, req: http.Request) -> http.Response
+    needs { blood_meridian.telemetry.Telemetry, blood_meridian.cc.Pool, std.sys.Clock }
+{
+    if needs_auth(meta, req) && !authorized(settings.api_key, req) {
+        return blood_meridian.api.unauthorized()
+    }
+    if meta.match_status != 200 {
+        return blood_meridian.api.not_found(req.method(), req.path())
+    }
+    match meta.route_id {
+        ROUTE_ROOT => http.Response.json(200, Root {}),
+        ROUTE_HEALTH => health(settings, blood_meridian.cc.Pool.counts()),
+        ROUTE_MODELS => models(settings, req),
+        ROUTE_TELEMETRY_REQUESTS => telemetry_requests(req),
+        ROUTE_TELEMETRY_LOGS => telemetry_logs(req),
+        _ => blood_meridian.api.not_found(req.method(), req.path()),
+    }
+}
+
+/// Every route needs the key but `/` and `/health`. Unrouted paths under the prefixes Meridian
+/// guards need it too, so a stranger can't tell which of them exist.
+pub fn needs_auth(meta: http.RequestMeta, req: http.Request) -> bool {
+    if meta.match_status == 200 {
+        return meta.route_id != ROUTE_ROOT && meta.route_id != ROUTE_HEALTH
+    }
+    let path = req.path()
+    path.starts_with("/v1/") || path.starts_with("/telemetry") || path.eq("/messages") || path.eq("/v1")
+}
+
+/// Meridian's rule: `x-api-key` if it is set, else `Authorization: Bearer <key>`.
+pub fn authorized(key: Option<str>, req: http.Request) -> bool {
+    let .Some(want) = key else { return true }
+    let given = req.header("x-api-key") ?? ""
+    if given.is_empty() {
+        let auth = req.header("authorization") ?? ""
+        if !auth.starts_with("Bearer ") { return false }
+        given = auth[7..].clone()
+    }
+    std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(want))
+}
+
+@derive(std.Json)
+pub struct Root {
+    pub status: str = "ok",
+    pub service: str = "blood-meridian",
+    pub format: str = "anthropic",
+    pub endpoints: Vec<str> = ["/v1/messages", "/v1/models", "/health", "/telemetry/requests", "/telemetry/logs"],
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Health {
+    pub status: str = "healthy",
+    pub version: str = VERSION,
+    pub backend: str = "claude",
+    pub mode: str = "passthrough",
+    pub claude_executable: blood_meridian.cc.Executable,
+    /// Claude Code processes: warm (alive), busy, parked, idle, and the warm cap (`slots`).
+    pub processes: blood_meridian.cc.Counts,
+}
+
+pub fn health(settings: blood_meridian.config.Settings, processes: blood_meridian.cc.Counts) -> http.Response {
+    let body = Health { claude_executable: blood_meridian.cc.Executable.from_settings(settings), processes }
+    http.Response.json(200, body).with_header("Cache-Control", "no-store")
+}
+
+pub fn models(settings: blood_meridian.config.Settings, req: http.Request) -> http.Response needs { std.sys.Clock } {
+    let .Some(pairs) = query_pairs(req) else { return blood_meridian.api.invalid_request("malformed query string") }
+    let page = blood_meridian.api.ModelPage {
+        limit: query_u64(pairs, "limit") ?? blood_meridian.api.MODELS_DEFAULT_LIMIT,
+        after_id: query_str(pairs, "after_id"),
+        before_id: query_str(pairs, "before_id"),
+    }
+    let ns = std.sys.Clock.wall().ns
+    let created_at = std.time.format_rfc3339(std.time.Timestamp { ns: ns - ns % 1_000_000_000 })
+    http.Response.json(200, blood_meridian.api.list_models(page, created_at, settings.disable_1m))
+}
+
+pub fn telemetry_requests(req: http.Request) -> http.Response needs { blood_meridian.telemetry.Telemetry } {
+    let .Some(q) = telemetry_query(req, blood_meridian.telemetry.DEFAULT_REQUEST_LIMIT, "model") else {
+        return blood_meridian.api.invalid_request("malformed query string")
+    }
+    http.Response.json(200, blood_meridian.telemetry.Telemetry.requests(q))
+}
+
+pub fn telemetry_logs(req: http.Request) -> http.Response needs { blood_meridian.telemetry.Telemetry } {
+    let .Some(q) = telemetry_query(req, blood_meridian.telemetry.DEFAULT_LOG_LIMIT, "category") else {
+        return blood_meridian.api.invalid_request("malformed query string")
+    }
+    http.Response.json(200, blood_meridian.telemetry.Telemetry.logs(q))
+}
+
+/// `limit` (default `default_limit`), `since` (epoch ms) and the `filter` parameter. Values that
+/// aren't whole numbers count as absent. `hops` is accepted and has no effect: with one profile
+/// there are no route chains to collapse.
+pub fn telemetry_query(req: http.Request, default_limit: u64, filter: str) -> Option<blood_meridian.telemetry.Query> {
+    let pairs = query_pairs(req)?
+    .Some(blood_meridian.telemetry.Query {
+        limit: query_u64(pairs, "limit") ?? default_limit,
+        since: query_u64(pairs, "since") ?? 0,
+        filter: query_str(pairs, filter),
+    })
+}
+
+pub fn query_pairs(req: http.Request) -> Option<Vec<(str, str)>> {
+    let raw = std.bytes.to_str(req.query()) ?? return .None
+    (try http.parse_query_pairs(raw)).ok()
+}
+
+/// The last value of `key`, if present and non-empty.
+pub fn query_str(pairs: [(str, str)], key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for (k, v) in pairs {
+        if k == key && !v.is_empty() { found = .Some(v.clone()) }
+    }
+    found
+}
+
+pub fn query_u64(pairs: [(str, str)], key: str) -> Option<u64> {
+    let raw = query_str(pairs, key)?
+    (try std.num.parse_u64(raw)).ok()
+}

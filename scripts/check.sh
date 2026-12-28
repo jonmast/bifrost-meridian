@@ -10,8 +10,10 @@
 #   pi-extension   Pi extension typecheck and tests
 #   node           Meridian retention sweep and patch tests
 #   quota          Quota Service vet and tests (Postgres testcontainer)
-#   images         build the Gateway, Meridian and Quota Service :dev images,
-#                  smoke test them and check the chart against them
+#   blood-meridian Blood Meridian check, tests and build (fetches the pinned
+#                  Blood release on first use)
+#   images         build the Gateway, Meridian, Blood Meridian and Quota Service
+#                  :dev images, smoke test them and check the chart against them
 #   e2e            e2e tests against $E2E_IMAGE (default bifrost-meridian:dev,
 #                  which the images part builds)
 # With no parts it runs every part but images and e2e; `all` runs them all.
@@ -22,7 +24,7 @@
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-fast="bifrost-tags plugins client-shared client-plugin pi-extension node quota"
+fast="bifrost-tags plugins client-shared client-plugin pi-extension node quota blood-meridian"
 every="$fast images e2e"
 
 case "${1:-}" in
@@ -42,7 +44,8 @@ for part in "$@"; do
 	client-shared | client-plugin | pi-extension) tools="$tools bun" ;;
 	node) tools="$tools node" ;;
 	quota) tools="$tools go docker" ;;
-	images) tools="$tools docker git helm kubeconform yq" ;;
+	blood-meridian) tools="$tools curl git clang ld.lld" ;;
+	images) tools="$tools docker git curl helm kubeconform yq" ;;
 	e2e) tools="$tools go docker helm" ;;
 	*)
 		echo "unknown part: $part (want one of: $every, all)" >&2
@@ -111,14 +114,26 @@ run_part() {
 		# The Quota Service is its own module, outside go.work.
 		(cd "$root/quota-service" && GOWORK=off go vet ./... && GOWORK=off go test ./...)
 		;;
+	blood-meridian)
+		# scripts/blood runs the pinned Blood; it compiles with clang and links with ld.lld.
+		(
+			out=$(mktemp -d)
+			trap 'rm -rf "$out"' EXIT
+			cd "$root/blood-meridian"
+			./scripts/blood pkg fetch && ./scripts/blood check && ./scripts/blood test && ./scripts/blood build -o "$out/blood-meridian"
+		)
+		;;
 	images)
 		need_submodule
 		docker build --load --build-arg BIFROST_VERSION="$("$root/scripts/bifrost-version.sh")" -t bifrost-meridian:dev "$root"
 		"$root/scripts/smoke-test.sh" bifrost-meridian:dev
 		docker build --load -t ghcr.io/jonmast/meridian:dev "$root/meridian"
 		"$root/scripts/smoke-test-meridian.sh" ghcr.io/jonmast/meridian:dev
+		docker build --load -t ghcr.io/jonmast/blood-meridian:dev "$root/blood-meridian"
+		"$root/scripts/smoke-test-blood-meridian.sh" ghcr.io/jonmast/blood-meridian:dev
 		docker build --load -t ghcr.io/jonmast/quota-service:dev "$root/quota-service"
 		QUOTA_IMAGE=ghcr.io/jonmast/quota-service:dev MERIDIAN_IMAGE=ghcr.io/jonmast/meridian:dev \
+			BLOOD_MERIDIAN_IMAGE=ghcr.io/jonmast/blood-meridian:dev \
 			"$root/scripts/check-chart.sh" bifrost-meridian:dev "$root/charts/bifrost-meridian/ci/plugins-values.yaml"
 		;;
 	e2e)

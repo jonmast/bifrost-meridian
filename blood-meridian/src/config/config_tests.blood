@@ -1,0 +1,140 @@
+namespace blood_meridian.config
+
+test "with no env the settings are Meridian's defaults on every IPv4 address" {
+    provide { std.sys.Env.Test } {
+        let s = from_env()?
+        assert s.addr == http.ANY_ADDR && s.port == 3456
+        assert s.api_key.is_none() && s.profiles.len() == 0 && s.host_id.is_none()
+        assert s.max_concurrent == 10 && s.file_changes && !s.disable_1m
+        assert s.claude_path == DEFAULT_CLAUDE_PATH && !s.claude_path_from_env
+        assert s.shutdown_grace_ms == 30_000 && s.idle_timeout_ms == 120_000
+        assert s.warnings.len() == 0
+    }
+}
+
+test "the chart's Meridian env is read" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("MERIDIAN_API_KEY", "k1")
+        std.sys.Env.Test.set("MERIDIAN_PROFILES", r#"[{"id":"claude","oauthToken":"sk-ant-oat01-secret"}]"#)
+        std.sys.Env.Test.set("MERIDIAN_HOST_ID", "meridian")
+        std.sys.Env.Test.set("MERIDIAN_MAX_CONCURRENT", "15")
+        std.sys.Env.Test.set("MERIDIAN_NO_FILE_CHANGES", "1")
+        std.sys.Env.Test.set("BLOOD_MERIDIAN_CLAUDE_PATH", "/opt/claude")
+        std.sys.Env.Test.set("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1")
+        let s = from_env()?
+        assert s.api_key == Option<str>.Some("k1")
+        assert s.profiles.len() == 1 && s.profiles[0].id == "claude" && s.profiles[0].oauth_token == "sk-ant-oat01-secret"
+        assert s.host_id == Option<str>.Some("meridian")
+        assert s.max_concurrent == 15 && !s.file_changes && s.disable_1m
+        assert s.claude_path == "/opt/claude" && s.claude_path_from_env
+    }
+}
+
+test "CLAUDE_PROXY_ names stand in for unset MERIDIAN_ ones" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("CLAUDE_PROXY_PORT", "8080")
+        std.sys.Env.Test.set("CLAUDE_PROXY_HOST", "127.0.0.1")
+        std.sys.Env.Test.set("CLAUDE_PROXY_MAX_CONCURRENT", "3")
+        std.sys.Env.Test.set("MERIDIAN_MAX_CONCURRENT", "4")
+        let s = from_env()?
+        assert s.port == 8080 && s.addr == http.LOOPBACK && s.max_concurrent == 4
+    }
+}
+
+test "an empty MERIDIAN_API_KEY turns auth off" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("MERIDIAN_API_KEY", "")
+        assert from_env()?.api_key.is_none()
+    }
+}
+
+test "a bad number falls back to its default with a warning" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("MERIDIAN_MAX_CONCURRENT", "-1")
+        std.sys.Env.Test.set("MERIDIAN_SHUTDOWN_GRACE_MS", "soon")
+        std.sys.Env.Test.set("MERIDIAN_IDLE_TIMEOUT_SECONDS", "0")
+        let s = from_env()?
+        assert s.max_concurrent == 10 && s.shutdown_grace_ms == 30_000 && s.idle_timeout_ms == 120_000
+        assert s.warnings.len() == 3
+        assert s.warnings[0].contains("MERIDIAN_MAX_CONCURRENT")
+    }
+}
+
+priv fn invalid_message() -> str needs { std.sys.Env } {
+    try {
+        let _ = from_env()?
+        ""
+    } catch {
+        Invalid { message } => message,
+    }
+}
+
+test "a bad port or host stops startup" {
+    for (name, value) in [("MERIDIAN_PORT", "0"), ("MERIDIAN_PORT", "70000"), ("MERIDIAN_PORT", "x"), ("MERIDIAN_HOST", "::"), ("MERIDIAN_HOST", "1.2.3.256"), ("MERIDIAN_HOST", "1.2.3")] {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(name, value)
+            assert invalid_message().contains(name)
+        }
+    }
+}
+
+test "bad MERIDIAN_PROFILES stop startup without quoting the tokens" {
+    let cases: Vec<str> = [
+        "secret-not-json",
+        r#"{"id":"claude","oauthToken":"secret"}"#,
+        r#"[{"id":"claude"}]"#,
+        r#"[{"id":"","oauthToken":"secret"}]"#,
+        r#"[{"id":"a","oauthToken":"secret"},{"id":"a","oauthToken":"secret"}]"#,
+    ]
+    for raw in cases {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MERIDIAN_PROFILES", raw)
+            let message = invalid_message()
+            assert message.starts_with("MERIDIAN_PROFILES")
+            assert !message.contains("secret")
+        }
+    }
+}
+
+test "IPv4 addresses parse to the big-endian u32 the server binds" {
+    assert parse_ipv4("0.0.0.0") == Option<u32>.Some(http.ANY_ADDR)
+    assert parse_ipv4("127.0.0.1") == Option<u32>.Some(http.LOOPBACK)
+    assert parse_ipv4("10.1.2.3") == Option<u32>.Some(167838211)
+    assert parse_ipv4("1..2.3").is_none() && parse_ipv4("1.2.3.4.5").is_none() && parse_ipv4("0001.2.3.4").is_none()
+}
+
+test "process pool, paths and retention settings" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/claude")
+        let d = from_env()?
+        assert d.home == "/home/claude" && d.config_root == "/home/claude/.config/meridian" && d.workdir == ""
+        assert d.warm_processes == 10 && d.process_idle_ms == 600_000 && d.upstream_idle_ms == 90_000
+        assert d.retention_days == 30 && d.retention_interval_hours == 24
+        std.sys.Env.Test.set("MERIDIAN_CONFIG_DIR", "/cfg")
+        std.sys.Env.Test.set("MERIDIAN_WORKDIR", "/app")
+        std.sys.Env.Test.set("BLOOD_MERIDIAN_WARM_PROCESSES", "3")
+        std.sys.Env.Test.set("BLOOD_MERIDIAN_PROCESS_IDLE_SECONDS", "60")
+        std.sys.Env.Test.set("MERIDIAN_UPSTREAM_IDLE_MS", "1000")
+        std.sys.Env.Test.set("MERIDIAN_RETENTION_DAYS", "7")
+        std.sys.Env.Test.set("MERIDIAN_RETENTION_INTERVAL_HOURS", "nope")
+        let s = from_env()?
+        assert s.config_root == "/cfg" && s.workdir == "/app"
+        assert s.warm_processes == 3 && s.process_idle_ms == 60_000 && s.upstream_idle_ms == 1000
+        assert s.retention_days == 7 && s.retention_interval_hours == 24
+        assert s.warnings.len() == 1 && s.warnings[0].contains("MERIDIAN_RETENTION_INTERVAL_HOURS")
+    }
+}
+
+test "the warm cap covers MERIDIAN_MAX_CONCURRENT unless set" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("MERIDIAN_MAX_CONCURRENT", "15")
+        assert from_env()?.warm_processes == 15
+        std.sys.Env.Test.set("MERIDIAN_MAX_CONCURRENT", "4")
+        assert from_env()?.warm_processes == 8
+        std.sys.Env.Test.set("CLAUDE_PROXY_MAX_CONCURRENT", "20")
+        assert from_env()?.warm_processes == 8
+        std.sys.Env.Test.set("MERIDIAN_MAX_CONCURRENT", "15")
+        std.sys.Env.Test.set("BLOOD_MERIDIAN_WARM_PROCESSES", "6")
+        assert from_env()?.warm_processes == 6
+    }
+}

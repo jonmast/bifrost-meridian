@@ -1,0 +1,165 @@
+namespace blood_meridian.cc
+
+test "control requests we write decode back to the same request" {
+    let init = Initialize { sdk_mcp_servers: ["oc"], system_prompt: .None, append_system_prompt: .Some("be brief") }
+    let line = encode_initialize("init-1", init)
+    let .ControlRequest { request_id, subtype, request } = decode_line(std.bytes.of_str(line)) else {
+        assert false
+        return
+    }
+    assert request_id == "init-1" && subtype == "initialize"
+    let back = std.json.decode<Initialize>(request)?
+    assert back == init
+    assert request.contains(r#""sdkMcpServers":["oc"]"#) && request.contains(r#""appendSystemPrompt":"be brief""#)
+    assert !request.contains("systemPrompt\":") && !request.contains("agents")
+
+    let checks: Vec<(str, str)> = [
+        (encode_interrupt("i1"), "interrupt"),
+        (encode_set_model("m1", .Some("opus")), "set_model"),
+        (encode_set_max_thinking_tokens("t1", .None), "set_max_thinking_tokens"),
+        (encode_set_effort("e1", "high"), "apply_flag_settings"),
+    ]
+    for (text, want) in checks {
+        let decoded = decode_line(std.bytes.of_str(text))
+        assert decoded is .ControlRequest { subtype, .. } && subtype == want
+    }
+    assert encode_set_effort("e1", "high").contains(r#""settings":{"effortLevel":"high"}"#)
+    assert encode_set_max_thinking_tokens("t1", .None).contains(r#""max_thinking_tokens":null"#)
+}
+
+test "control responses round-trip, success and error" {
+    let ok = decode_line(std.bytes.of_str(encode_control_success("r1", r#"{"mcp_response":{"jsonrpc":"2.0","id":3,"result":{}}}"#)))
+    assert ok == Inbound.ControlResponse { request_id: "r1", ok: true, error: "", response: r#"{"mcp_response":{"jsonrpc":"2.0","id":3,"result":{}}}"# }
+    let bad = decode_line(std.bytes.of_str(encode_control_error("r2", "no such tool")))
+    assert bad is .ControlResponse { ok, error, .. } && !ok && error == "no such tool"
+}
+
+test "user messages carry raw content, priority and client_composed" {
+    let line = encode_user(r#"[{"type":"text","text":"hi"}]"#, .Some("next"), .None)
+    assert decode_line(std.bytes.of_str(line)) is .User { parent_tool_use_id, .. } && parent_tool_use_id.is_none()
+    let back = std.json.decode<UserMsgIn>(line)?
+    assert back.r#type == "user" && back.client_composed && back.priority == Option<str>.Some("next")
+    assert back.message.role == "user" && back.message.content == r#"[{"type":"text","text":"hi"}]"#
+    assert line.contains(r#""parent_tool_use_id":null"#) && !line.contains("uuid")
+}
+
+test "result and usage round-trip, with the 5m/1h cache split" {
+    let r = ResultMsg {
+        subtype: "success",
+        result: .Some("Done."),
+        stop_reason: .Some("end_turn"),
+        terminal_reason: .Some("completed"),
+        session_id: "s1",
+        uuid: "u1",
+        num_turns: .Some(2),
+        duration_ms: .Some(5120),
+        duration_api_ms: .None,
+        usage: .Some(Usage {
+            input_tokens: .Some(3),
+            output_tokens: .Some(57),
+            cache_read_input_tokens: .Some(21000),
+            cache_creation_input_tokens: .Some(420),
+            cache_creation: .Some(CacheCreation { ephemeral_5m_input_tokens: .Some(20), ephemeral_1h_input_tokens: .Some(400) }),
+        }),
+    }
+    let line = std.json.encode(r)
+    let .Result { msg, .. } = decode_line(std.bytes.of_str(line)) else {
+        assert false
+        return
+    }
+    assert msg == r
+    let real = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"s","uuid":"u","usage":{"input_tokens":1,"cache_creation":null,"server_tool_use":{"web_search_requests":0}},"modelUsage":{"x":{}},"permission_denials":[]}"#
+    let .Result { msg: m2, .. } = decode_line(std.bytes.of_str(real)) else {
+        assert false
+        return
+    }
+    assert m2.is_error && m2.subtype == "error_during_execution"
+    assert m2.usage == Option<Usage>.Some(Usage { input_tokens: .Some(1) })
+}
+
+test "CLI messages decode into their kinds" {
+    let init = r#"{"type":"system","subtype":"init","session_id":"6f1c","cwd":"/app","model":"claude-opus-5-5","tools":["mcp__oc__bash"]}"#
+    assert decode_line(std.bytes.of_str(init)) is .Init { session_id, model, .. } && session_id == "6f1c" && model == "claude-opus-5-5"
+    let status = r#"{"type":"system","subtype":"status","status":"requesting"}"#
+    assert decode_line(std.bytes.of_str(status)) is .System { subtype, .. } && subtype == "status"
+    let asst = r#"{"type":"assistant","uuid":"e1","session_id":"s","parent_tool_use_id":null,"message":{"id":"msg_1","role":"assistant","model":"m","content":[{"type":"thinking","thinking":"x","signature":"y"},{"type":"tool_use","id":"toolu_A","name":"mcp__oc__bash","input":{"cmd":"ls"}}],"stop_reason":"tool_use","usage":{"output_tokens":5}}}"#
+    let .Assistant { msg, .. } = decode_line(std.bytes.of_str(asst)) else {
+        assert false
+        return
+    }
+    assert msg.uuid == "e1" && msg.message.id == "msg_1" && msg.message.stop_reason == Option<str>.Some("tool_use")
+    assert msg.message.content.len() == 2
+    let tool = msg.message.content.get_view(1)
+    assert tool is .Some(b) && b.id == "toolu_A" && b.name == "mcp__oc__bash"
+    let ev = r#"{"type":"stream_event","uuid":"x","session_id":"s","parent_tool_use_id":null,"event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_A","name":"mcp__oc__bash","input":{}}}}"#
+    let .Stream { head, event, parent_tool_use_id } = decode_line(std.bytes.of_str(ev)) else {
+        assert false
+        return
+    }
+    assert parent_tool_use_id.is_none() && head.r#type == "content_block_start" && head.index == Option<u64>.Some(1)
+    assert head.content_block is .Some(cb) && cb.id == "toolu_A"
+    assert event.starts_with(r#"{"type":"content_block_start""#)
+    let delta = r#"{"type":"stream_event","parent_tool_use_id":"toolu_P","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":57}}}"#
+    assert decode_line(std.bytes.of_str(delta)) is .Stream { head, parent_tool_use_id, .. } && parent_tool_use_id.is_some() && head.delta is .Some(d) && d.stop_reason == Option<str>.Some("tool_use")
+    let mcp = r#"{"type":"control_request","request_id":"m4","request":{"subtype":"mcp_message","server_name":"oc","message":{"jsonrpc":"2.0","id":2,"method":"tools/call"}}}"#
+    assert decode_line(std.bytes.of_str(mcp)) is .ControlRequest { request_id, subtype, .. } && request_id == "m4" && subtype == "mcp_message"
+    assert decode_line(std.bytes.of_str(r#"{"type":"control_cancel_request","request_id":"m4"}"#)) == Inbound.ControlCancel { request_id: "m4" }
+    assert decode_line(std.bytes.of_str(r#"{"type":"keep_alive"}"#)) == Inbound.KeepAlive
+    assert decode_line(std.bytes.of_str(r#"{"type":"rate_limit_event","status":"allowed"}"#)) is .Other { r#type, .. } && r#type == "rate_limit_event"
+}
+
+test "malformed lines never fail" {
+    let bad: Vec<Vec<u8>> = [
+        std.bytes.of_str("not json"),
+        std.bytes.of_str(""),
+        std.bytes.of_str("[1,2]"),
+        std.bytes.of_str(r#"{"type":"assistant","message":{"content":"oops"}}"#),
+        std.bytes.of_str(r#"{"type":"stream_event","event":7}"#),
+        std.bytes.of_str(r#"{"type":"control_request","request":{"subtype":["x"]}}"#),
+        [0xff, 0xfe, '{'],
+    ]
+    for line in bad {
+        assert decode_line(line) is .Malformed { .. }
+    }
+    let deep = std.bytes.Bytes.new()
+    deep.push_str(r#"{"type":"x","a":"#)
+    for _ in 0..100_000 {
+        deep.push_byte('[')
+    }
+    assert decode_line(deep.view_of()) is .Malformed { .. }
+    // A result that doesn't decode is still a result.
+    assert decode_line(std.bytes.of_str(r#"{"type":"result","is_error":"yes"}"#)) is .BadResult { raw } && raw.contains("is_error")
+}
+
+test "line buffer splits lines and drops an overlong one" {
+    let lb = LineBuffer {}
+    lb.buf.push_str("{\"a\":1}\n{\"b\"")
+    assert lb.next() == Option<Vec<u8>>.Some(std.bytes.of_str("{\"a\":1}"))
+    assert lb.next().is_none()
+    lb.buf.push_str(":2}\n")
+    assert lb.next() == Option<Vec<u8>>.Some(std.bytes.of_str("{\"b\":2}"))
+    assert lb.next().is_none()
+}
+
+test "hash_hex is 64 lowercase hex digits" {
+    let h = hash_hex(std.bytes.of_str("abc"))
+    assert h.len() == 64 && h == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+}
+
+test "a multi-megabyte line arriving in small pieces costs linear time" {
+    let lb = LineBuffer {}
+    let piece = std.bytes.Bytes.new()
+    for _ in 0..4096 {
+        piece.push_byte('x')
+    }
+    // 8 MiB in 4 KiB reads: rescanning from the start each time would be ~8 billion steps.
+    for _ in 0..2048 {
+        lb.buf.push_bytes(piece.view_of())
+        assert lb.next().is_none()
+    }
+    lb.buf.push_str("\n{}\n")
+    let line = lb.next() ?? []
+    assert line.len() == 8 * 1024 * 1024
+    assert lb.next() == Option<Vec<u8>>.Some(std.bytes.of_str("{}"))
+    assert lb.scanned == 0 && lb.buf.is_empty()
+}

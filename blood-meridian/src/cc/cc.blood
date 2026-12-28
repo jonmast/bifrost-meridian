@@ -1,0 +1,28 @@
+/// The Claude Code CLI this server runs.
+namespace blood_meridian.cc
+
+/// Where the `claude` binary is and how that was decided, as `/health` reports it.
+@derive(std.Json)
+pub struct Executable {
+    pub path: str,
+    /// `env` (`BLOOD_MERIDIAN_CLAUDE_PATH`) or `default`.
+    pub source: str,
+}
+
+pub fn Executable.from_settings(s: blood_meridian.config.Settings) -> Executable {
+    Executable { path: s.claude_path.clone(), source: if s.claude_path_from_env { "env" } else { "default" } }
+}
+
+/// The pool's settings from ours, with the allowlisted part of our environment.
+pub fn pool_config(s: blood_meridian.config.Settings) -> PoolConfig needs { std.sys.Env } {
+    PoolConfig {
+        claude_path: s.claude_path.clone(),
+        config_root: s.config_root.clone(),
+        run_dir: if s.config_root.is_empty() { "/tmp/blood-meridian" } else { std.path.join(s.config_root, "run") },
+        profiles: s.profiles.clone(),
+        slots: s.warm_processes,
+        idle_timeout_ns: s.process_idle_ms * 1_000_000,
+        stall_timeout_ns: s.upstream_idle_ms * 1_000_000,
+        host_env: host_env(),
+    }
+}

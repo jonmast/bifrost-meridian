@@ -1,0 +1,434 @@
+/// Turning a turn's pool events into the client's Anthropic stream, as Meridian shapes it: the
+/// first `message_start` with the requested model echoed, content blocks renumbered so internal
+/// tool calls (ToolSearch, other MCP servers) vanish, client tool names without `mcp__oc__`,
+/// `message_delta` held back to the end, and one `message_stop`. The same events build the
+/// non-streaming message. The pool's own reply digest never sees any of this.
+namespace blood_meridian.api
+
+/// The idle gap after which a stream gets a `: ping` comment, as Meridian sends every 15 s.
+pub const PING_INTERVAL_NS: u64 = 15_000_000_000
+/// Meridian's non-streaming answer when the reply has no content.
+pub const EMPTY_REPLY_TEXT: str = "I can help with that. Could you provide more details about what you'd like me to do?"
+
+/// One client stream event: its SSE name and JSON.
+@derive(Eq, Show)
+pub struct ClientEvent {
+    pub name: str,
+    pub data: str,
+}
+
+/// A content block of the non-streaming reply, as its events build it.
+pub struct BlockBuild {
+    pub start: std.json.Value,
+    pub kind: str,
+    pub text: str = "",
+    pub thinking: str = "",
+    pub signature: Option<str> = .None,
+    pub json: str = "",
+}
+
+pub struct Translator {
+    /// The model the client asked for, echoed in `message_start` and the JSON reply.
+    pub model: str,
+    /// The client's tool names: a bare tool_use with one of them is a client call.
+    pub tool_names: Vec<str> = [],
+    pub started: bool = false,
+    /// This API message's block indexes: CLI index → client index; skipped ones.
+    pub index: Map<u64, u64> = Map.new(),
+    pub skip: Vec<u64> = [],
+    pub next: u64 = 0,
+    pub open: Vec<u64> = [],
+    /// Whether the current API message called an internal or a client tool.
+    pub internal_tool: bool = false,
+    pub client_tool: bool = false,
+    /// The last `message_delta` the client may see, withheld until the end, and its stop reason.
+    pub pending_delta: str = "",
+    pub pending_stop: str = "",
+    pub usage: blood_meridian.cc.Usage = blood_meridian.cc.Usage {},
+    pub streamed_tools: u64 = 0,
+    pub text_events: u64 = 0,
+    pub content_blocks: u64 = 0,
+    /// The message id of the first `message_start`.
+    pub message_id: str = "",
+    /// Text from the CLI's synthetic messages and retries, for classifying a failure.
+    pub notes: Vec<str> = [],
+    /// When a `rate_limit_event` said the limit resets (epoch ms), or 0.
+    pub resets_at_ms: u64 = 0,
+    /// The JSON reply's blocks, when building one.
+    pub building: bool = false,
+    /// Client tools' input schemas and OpenCode's Task agents, for repairing streamed tool inputs.
+    pub schemas: Vec<(str, std.json.Value)> = [],
+    pub agents: Vec<str> = [],
+    /// Client tool blocks whose input is held until their stop: client index → (name, JSON so far).
+    pub buffered: Map<u64, (str, str)> = Map.new(),
+    /// Structured output: no stream event reaches the client; the result's `structured_output`
+    /// becomes one text block.
+    pub structured: bool = false,
+    /// When the turn ended (epoch ms): a synthetic message is `msg_<this>`, as Meridian names it.
+    pub ended_ms: u64 = 0,
+    pub blocks: Vec<BlockBuild> = [],
+}
+
+/// How a turn ended for the client.
+@derive(Eq, Show)
+pub enum Ending {
+    Reply { stop: str, result_text: str },
+    Error { failure: Failure },
+}
+
+priv fn parse(text: str) -> Option<std.json.Value> {
+    (try std.json.decode_value_bytes(std.bytes.of_str(text), blood_meridian.cc.MAX_MESSAGE_DEPTH)).ok()
+}
+
+priv fn str_at(v: std.json.Value, key: str) -> str {
+    blood_meridian.adapt.str_of(v, key)
+}
+
+priv fn u64_at(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_u64()
+}
+
+/// A shallow merge: every usage field present in `next` replaces ours.
+pub fn merge_usage(mut u: blood_meridian.cc.Usage, next: blood_meridian.cc.Usage) {
+    if next.input_tokens.is_some() { u.input_tokens = next.input_tokens }
+    if next.output_tokens.is_some() { u.output_tokens = next.output_tokens }
+    if next.cache_read_input_tokens.is_some() { u.cache_read_input_tokens = next.cache_read_input_tokens }
+    if next.cache_creation_input_tokens.is_some() { u.cache_creation_input_tokens = next.cache_creation_input_tokens }
+    if next.cache_creation.is_some() { u.cache_creation = next.cache_creation.clone() }
+}
+
+priv fn merge_usage_value(mut u: blood_meridian.cc.Usage, v: std.json.Value) {
+    if (try std.json.decode<blood_meridian.cc.Usage>(v.encode())).ok() is .Some(next) { merge_usage(mut u, next) }
+}
+
+/// Feeds one pool event; appends what the client sees.
+pub fn Translator.on_event(mut t: Translator, e: blood_meridian.cc.Event, mut out: Vec<ClientEvent>) {
+    match e {
+        .Stream { event } => t.on_stream(event, mut out),
+        .Notice { r#type, raw } => t.on_notice(r#type, raw),
+        _ => {},
+    }
+}
+
+priv fn Translator.emit(mut t: Translator, name: str, data: str, mut out: Vec<ClientEvent>) {
+    if t.building { t.build(name, data) }
+    out.push(ClientEvent { name: name.clone(), data: data.clone() })
+}
+
+priv fn Translator.on_stream(mut t: Translator, raw: str, mut out: Vec<ClientEvent>) {
+    let .Some(ev) = parse(raw) else { return }
+    let kind = str_at(ev, "type")
+    if t.structured {
+        // Meridian keeps only the usage of a structured-output turn's events.
+        if kind == "message_start" && ev.get_view("message") is .Some(msg) && msg.get_view("usage") is .Some(u) { merge_usage_value(mut t.usage, u) }
+        if kind == "message_delta" && ev.get_view("usage") is .Some(u) { merge_usage_value(mut t.usage, u) }
+        return
+    }
+    match kind {
+        "message_start" => {
+            t.index = Map.new()
+            t.skip = []
+            t.internal_tool = false
+            t.client_tool = false
+            let .Some(msg) = ev.get_view("message") else { return }
+            if msg.get_view("usage") is .Some(u) { merge_usage_value(mut t.usage, u) }
+            if t.started { return }
+            t.started = true
+            t.message_id = str_at(msg, "id")
+            let echoed = blood_meridian.adapt.rewrite_object(msg, [("model", std.json.encode(t.model.clone()))], [])
+            t.emit("message_start", blood_meridian.adapt.rewrite_object(ev, [("message", echoed)], []), mut out)
+        },
+        "content_block_start" => {
+            let .Some(i) = u64_at(ev, "index") else { return }
+            let .Some(block) = ev.get_view("content_block") else { return }
+            let block_json: str = block.encode()
+            if str_at(block, "type") == "tool_use" {
+                let name = str_at(block, "name")
+                let client: Option<str> = if name.starts_with(blood_meridian.cc.MCP_PREFIX) {
+                    .Some(name[blood_meridian.cc.MCP_PREFIX.len()..].clone())
+                } else if t.tool_names.contains(name) { .Some(name.clone()) } else { .None }
+                let .Some(client_name) = client else {
+                    t.skip.push(i)
+                    t.internal_tool = true
+                    return
+                }
+                block_json = blood_meridian.adapt.rewrite_object(block, [("name", std.json.encode(client_name.clone()))], [])
+                t.client_tool = true
+                t.streamed_tools += 1
+                // Meridian holds `task` input, and input whose schema has fields to repair, until
+                // the block's stop, then sends it repaired in one delta.
+                let schema = t.schema_of(client_name)
+                if std.text.lower(client_name) == "task" || blood_meridian.adapt.has_repairable_input(schema) {
+                    t.buffered.insert(t.next, (client_name.clone(), ""))
+                }
+            }
+            let c = t.next
+            t.next += 1
+            t.index.insert(i, c)
+            t.open.push(c)
+            t.content_blocks += 1
+            t.emit("content_block_start", blood_meridian.adapt.rewrite_object(ev, [("index", "$c"), ("content_block", block_json)], []), mut out)
+        },
+        "content_block_delta" | "content_block_stop" => {
+            let .Some(i) = u64_at(ev, "index") else { return }
+            if t.skip.contains(i) { return }
+            let .Some(c) = t.index.lookup(i) else { return }
+            if kind == "content_block_delta" && t.buffered.contains(c) {
+                if ev.get_view("delta") is .Some(d) && str_at(d, "type") == "input_json_delta" {
+                    let part = str_at(d, "partial_json")
+                    if move t.buffered.remove(c) is .Some((name, json)) { t.buffered.insert(c, (name, "$json$part")) }
+                    return
+                }
+            }
+            if kind == "content_block_stop" {
+                t.flush_input(c, mut out)
+                t.open.retain { x => x != c }
+            } else if ev.get_view("delta") is .Some(d) && str_at(d, "type") == "text_delta" && !str_at(d, "text").is_empty() {
+                t.text_events += 1
+            }
+            t.emit(kind, blood_meridian.adapt.rewrite_object(ev, [("index", "$c")], []), mut out)
+        },
+        "message_delta" => {
+            if ev.get_view("usage") is .Some(u) { merge_usage_value(mut t.usage, u) }
+            let stop: str = if ev.get_view("delta") is .Some(d) { str_at(d, "stop_reason") } else { "" }
+            // The turn of an internal tool call (ToolSearch) continues inside the CLI.
+            if stop == "tool_use" && t.internal_tool && !t.client_tool { return }
+            let delta: str = if ev.get_view("delta") is .Some(d) { blood_meridian.adapt.rewrite_object(d, [], ["context_management"]) } else { "{}" }
+            t.pending_delta = blood_meridian.adapt.rewrite_object(ev, [("delta", delta)], ["context_management"])
+            t.pending_stop = stop
+        },
+        _ => {},
+    }
+}
+
+priv fn Translator.on_notice(mut t: Translator, kind: str, raw: str) {
+    let .Some(v) = parse(raw) else { return }
+    if kind == "assistant" {
+        // A synthetic message (`model: "<synthetic>"`): API errors and limit notices.
+        let .Some(msg) = v.get_view("message") else { return }
+        let .Some(content) = msg.get_view("content") else { return }
+        if content.as_str_view() is .Some(s) { t.notes.push(s.to_owned()) }
+        for i in 0..content.len() {
+            if content.at_view(i) is .Some(b) && str_at(b, "type") == "text" { t.notes.push(str_at(b, "text")) }
+        }
+    } else if kind == "rate_limit_event" {
+        let .Some(info) = v.get_view("rate_limit_info") else { return }
+        if str_at(info, "status") != "rejected" { return }
+        if u64_at(info, "resetsAt") is .Some(at) {
+            t.resets_at_ms = if at < 100_000_000_000 { at * 1000 } else { at }
+        }
+    } else if kind == "system/api_retry" {
+        let status = u64_at(v, "error_status") ?? 0
+        if status > 0 { t.notes.push("api retry: HTTP $status") }
+    }
+}
+
+priv fn Translator.schema_of(t: Translator, name: str) -> Option<std.json.Value> {
+    for (n, sch) in t.schemas {
+        if n == name { return .Some(sch.clone()) }
+    }
+    .None
+}
+
+/// The ending for a final pool event.
+pub fn Translator.ending(mut t: Translator, e: blood_meridian.cc.Event, now_ms: u64) -> Ending {
+    t.ended_ms = now_ms
+    match e {
+        .Parked { .. } => .Reply { stop: "tool_use", result_text: "" },
+        .Done { result, raw } => {
+            if result.usage is .Some(u) { merge_usage(mut t.usage, u) }
+            let text: str = if result.result is .Some(r) { r.clone() } else { "" }
+            if result.is_error || result.subtype.starts_with("error") {
+                let parts: Vec<str> = t.notes.clone()
+                parts.push(text.clone())
+                parts.push(result.subtype.clone())
+                if result.terminal_reason is .Some(r) { parts.push(r.clone()) }
+                let all = std.text.join(parts, "\n")
+                let f = classify(all)
+                f.retry_after = retry_after(f.status, all, t.resets_at_ms, now_ms)
+                return .Error { failure: f }
+            }
+            if t.structured {
+                let found: Option<str> = if parse(raw) is .Some(v) && v.get_view("structured_output") is .Some(so) { .Some(so.encode()) } else { .None }
+                let .Some(json) = found else {
+                    return .Error { failure: Failure { status: 500, kind: "api_error", message: "Structured output was requested but the SDK returned no structured_output result" } }
+                }
+                return .Reply { stop: "end_turn", result_text: json }
+            }
+            let stop = if t.streamed_tools > 0 { "tool_use" } else if t.pending_stop.is_empty() { "end_turn" } else { t.pending_stop.clone() }
+            .Reply { stop, result_text: text }
+        },
+        .Failed { kind, reason } => .Error { failure: failed(kind, reason, t.resets_at_ms, now_ms) },
+        _ => .Reply { stop: "end_turn", result_text: "" },
+    }
+}
+
+/// The client failure for a turn the pool failed.
+pub fn failed(kind: blood_meridian.cc.FailKind, reason: str, resets_at_ms: u64, now_ms: u64) -> Failure {
+    let f: Failure = match kind {
+        .Interrupted => Failure { status: 499, kind: "request_cancelled", message: "The request was cancelled" },
+        .Stalled => Failure { status: 504, kind: "upstream_timeout", message: "Upstream stalled: $reason" },
+        .Shutdown => Failure { status: 503, kind: "overloaded_error", message: "Meridian is shutting down and is not accepting new requests. Retry against another instance." },
+        .Replaced => Failure { status: 503, kind: "overloaded_error", message: "The Claude Code process serving this request was stopped. Retry the request." },
+        .Overflow => Failure { status: 500, kind: "api_error", message: "The reply outran its reader ($reason)" },
+        .SpawnFailed => Failure { status: 500, kind: "api_error", message: "Claude Code could not be started: $reason" },
+        .InitFailed | .Crashed => {
+            let c = classify(reason)
+            if c.status != 500 { c } else if reason.contains("signal") {
+                process_exit(reason, "process terminated by signal sigterm")
+            } else { Failure { status: 502, kind: "api_error", message: "Claude Code process exited unexpectedly ($reason). Check proxy logs for details." } }
+        },
+    }
+    f.retry_after = retry_after(f.status, reason, resets_at_ms, now_ms)
+    f
+}
+
+// Stream frames.
+
+pub fn sse_frame(name: str, data: str) -> str {
+    "event: $name\ndata: $data\n\n"
+}
+
+pub fn ping_frame() -> str {
+    ": ping\n\n"
+}
+
+/// The events that end the client's message: open blocks closed, the stop reason and usage, then
+/// `message_stop`; for a failure after `message_start`, `max_tokens` and the error frame before it.
+pub fn Translator.finish(mut t: Translator, ending: Ending, mut out: Vec<ClientEvent>) {
+    match ending {
+        .Reply { stop, result_text } => {
+            if !t.started {
+                t.synthesize_start(result_text, mut out)
+            }
+            t.close_open(mut out)
+            let delta: str = if !t.pending_delta.is_empty() && t.pending_stop == stop { t.pending_delta.clone() } else {
+                "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":${std.json.encode(stop.clone())},\"stop_sequence\":null},\"usage\":{\"output_tokens\":${t.usage.output_tokens ?? 0}}}"
+            }
+            t.emit("message_delta", delta, mut out)
+            t.emit("message_stop", "{\"type\":\"message_stop\"}", mut out)
+        },
+        .Error { failure } => {
+            if t.started {
+                t.close_open(mut out)
+                t.emit("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":0}}", mut out)
+                out.push(ClientEvent { name: "error", data: failure_json(failure) })
+                t.emit("message_stop", "{\"type\":\"message_stop\"}", mut out)
+            } else {
+                out.push(ClientEvent { name: "error", data: failure_json(failure) })
+            }
+        },
+    }
+}
+
+priv fn Translator.close_open(mut t: Translator, mut out: Vec<ClientEvent>) {
+    for c in std.mem.take(mut t.open) {
+        // Input held for repair goes out before its block closes, as Meridian flushes held args.
+        t.flush_input(c, mut out)
+        t.emit("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":$c}", mut out)
+    }
+}
+
+/// Sends the repaired input held for block `c`, if any.
+priv fn Translator.flush_input(mut t: Translator, c: u64, mut out: Vec<ClientEvent>) {
+    let .Some((name, json)) = t.buffered.remove(c) else { return }
+    if json.is_empty() { return }
+    let fixed = blood_meridian.adapt.repair_tool_input(name, json, t.schema_of(name), t.agents)
+    let delta = "{\"type\":\"input_json_delta\",\"partial_json\":${std.json.encode(fixed)}}"
+    t.emit("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":$c,\"delta\":$delta}", mut out)
+}
+
+/// No API message was streamed: a synthetic envelope, carrying the result text if there is any.
+priv fn Translator.synthesize_start(mut t: Translator, text: str, mut out: Vec<ClientEvent>) {
+    t.started = true
+    let usage = "{\"input_tokens\":${t.usage.input_tokens ?? 0},\"output_tokens\":0}"
+    t.emit("message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_${t.ended_ms}\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":${std.json.encode(t.model.clone())},\"stop_reason\":null,\"stop_sequence\":null,\"usage\":$usage}}", mut out)
+    if text.is_empty() { return }
+    let c = t.next
+    t.next += 1
+    t.content_blocks += 1
+    t.text_events += 1
+    t.emit("content_block_start", "{\"type\":\"content_block_start\",\"index\":$c,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}", mut out)
+    t.emit("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":$c,\"delta\":{\"type\":\"text_delta\",\"text\":${std.json.encode(text.clone())}}}", mut out)
+    t.emit("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":$c}", mut out)
+}
+
+// The non-streaming message.
+
+priv fn Translator.build(mut t: Translator, name: str, data: str) {
+    let .Some(ev) = parse(data) else { return }
+    match name {
+        "content_block_start" => {
+            let .Some(block) = ev.get_view("content_block") else { return }
+            t.blocks.push(BlockBuild { start: block.to_owned(), kind: str_at(block, "type") })
+        },
+        "content_block_delta" => {
+            let .Some(i) = u64_at(ev, "index") else { return }
+            let .Some(d) = ev.get_view("delta") else { return }
+            if i >= t.blocks.len() { return }
+            match str_at(d, "type") {
+                "text_delta" => t.blocks[i].text.push(str_at(d, "text")),
+                "thinking_delta" => t.blocks[i].thinking.push(str_at(d, "thinking")),
+                "signature_delta" => t.blocks[i].signature = .Some(str_at(d, "signature")),
+                "input_json_delta" => t.blocks[i].json.push(str_at(d, "partial_json")),
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn block_json(b: BlockBuild) -> str {
+    match b.kind {
+        "text" => blood_meridian.adapt.rewrite_object(b.start, [("text", std.json.encode(b.text.clone()))], []),
+        "thinking" => {
+            let sig = if b.signature is .Some(s) { s.clone() } else { str_at(b.start, "signature") }
+            blood_meridian.adapt.rewrite_object(b.start, [("thinking", std.json.encode(b.thinking.clone())), ("signature", std.json.encode(sig))], [])
+        },
+        "tool_use" | "server_tool_use" => {
+            if b.json.is_empty() { return b.start.encode() }
+            let input: str = if parse(b.json) is .Some(v) && v.is_object() { v.encode() } else { "{}" }
+            blood_meridian.adapt.rewrite_object(b.start, [("input", input)], [])
+        },
+        _ => b.start.encode(),
+    }
+}
+
+@derive(std.Json)
+pub struct ReplyUsage {
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    @std.Json(omit_empty: true)
+    pub cache_read_input_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub cache_creation_input_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub cache_creation: Option<blood_meridian.cc.CacheCreation> = .None,
+}
+
+/// Meridian's non-streaming body: `{id, type, role, content, model, stop_reason, usage}` with the
+/// requested model. A reply with no content gets Meridian's fallback text. Unlike Meridian, usage
+/// keeps `cache_creation` (the 5m/1h split): Bifrost and Sextant read it.
+pub fn Translator.message_json(t: Translator, stop: str, id: str) -> str {
+    let parts: Vec<str> = []
+    let has_tool = false
+    for b in t.blocks {
+        if b.kind == "tool_use" { has_tool = true }
+        parts.push(block_json(b))
+    }
+    if parts.is_empty() {
+        parts.push("{\"type\":\"text\",\"text\":${std.json.encode(EMPTY_REPLY_TEXT.clone())}}")
+    }
+    let last = t.pending_stop.clone()
+    let reason: str = if stop == "tool_use" { "tool_use" } else if !last.is_empty() && last != "end_turn" && last != "tool_use" { last } else if has_tool { "tool_use" } else { "end_turn" }
+    let u = t.usage
+    let usage = ReplyUsage {
+        input_tokens: u.input_tokens ?? 0,
+        output_tokens: u.output_tokens ?? 0,
+        cache_read_input_tokens: u.cache_read_input_tokens,
+        cache_creation_input_tokens: u.cache_creation_input_tokens,
+        cache_creation: u.cache_creation.clone(),
+    }
+    "{\"id\":${std.json.encode(id.clone())},\"type\":\"message\",\"role\":\"assistant\",\"content\":[${std.text.join(parts, ",")}],\"model\":${std.json.encode(t.model.clone())},\"stop_reason\":${std.json.encode(reason)},\"usage\":${std.json.encode(usage)}}"
+}

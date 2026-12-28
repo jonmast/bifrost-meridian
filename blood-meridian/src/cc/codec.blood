@@ -1,0 +1,434 @@
+/// The stream-json protocol Claude Code speaks on stdin and stdout: one JSON object per line.
+/// Decoding never fails: a line that isn't a message we know comes back as `Inbound.Other` or
+/// `Inbound.Malformed`.
+namespace blood_meridian.cc
+
+/// Longest stdout line kept; a longer one is dropped whole and reported as malformed.
+pub const MAX_LINE_BYTES: u64 = 64 * 1024 * 1024
+
+@derive(std.Json, Eq, Show, Default)
+pub struct CacheCreation {
+    @std.Json(omit_empty: true)
+    pub ephemeral_5m_input_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub ephemeral_1h_input_tokens: Option<u64> = .None,
+}
+
+/// Anthropic usage as Claude Code reports it in `result` and `assistant` messages.
+@derive(std.Json, Eq, Show, Default)
+pub struct Usage {
+    @std.Json(omit_empty: true)
+    pub input_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub output_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub cache_read_input_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub cache_creation_input_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub cache_creation: Option<CacheCreation> = .None,
+}
+
+/// The `result` message that ends a turn.
+@derive(std.Json, Eq, Show)
+pub struct ResultMsg {
+    pub r#type: str = "result",
+    pub subtype: str = "",
+    pub is_error: bool = false,
+    @std.Json(omit_empty: true)
+    pub result: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub stop_reason: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub terminal_reason: Option<str> = .None,
+    pub session_id: str = "",
+    pub uuid: str = "",
+    @std.Json(omit_empty: true)
+    pub num_turns: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub duration_ms: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub duration_api_ms: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub usage: Option<Usage> = .None,
+}
+
+/// One content block of an `assistant` message, as far as routing needs it.
+@derive(std.Json, Eq, Show)
+pub struct BlockHead {
+    pub r#type: str = "",
+    pub id: str = "",
+    pub name: str = "",
+    pub text: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AssistantBody {
+    pub id: str = "",
+    pub model: str = "",
+    pub content: Vec<BlockHead> = [],
+    @std.Json(omit_empty: true)
+    pub stop_reason: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub usage: Option<Usage> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AssistantMsg {
+    pub uuid: str = "",
+    pub session_id: str = "",
+    pub parent_tool_use_id: Option<str> = .None,
+    pub message: AssistantBody,
+}
+
+/// The parts of a raw Anthropic stream event that the process manager reads.
+@derive(std.Json, Eq, Show)
+pub struct EventHead {
+    pub r#type: str = "",
+    pub index: Option<u64> = .None,
+    pub content_block: Option<BlockHead> = .None,
+    pub delta: Option<DeltaHead> = .None,
+    pub message: Option<MessageHead> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DeltaHead {
+    pub r#type: str = "",
+    pub text: str = "",
+    pub stop_reason: Option<str> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MessageHead {
+    pub id: str = "",
+    pub model: str = "",
+}
+
+/// What Claude Code wrote, one line at a time. Raw fields hold the original JSON text.
+@derive(Eq, Show)
+pub enum Inbound {
+    /// `system`/`init`, sent when the first turn starts.
+    Init { session_id: str, model: str, raw: str },
+    /// Any other `system` message (`status`, `api_retry`, `compact_boundary`, ...).
+    System { subtype: str, raw: str },
+    Assistant { msg: AssistantMsg, raw: str },
+    User { uuid: str, parent_tool_use_id: Option<str>, raw: str },
+    /// A raw Anthropic stream event (`--include-partial-messages`).
+    Stream { parent_tool_use_id: Option<str>, head: EventHead, event: str },
+    Result { msg: ResultMsg, raw: str },
+    /// A `result` line whose fields don't decode: the turn still ends.
+    BadResult { raw: str },
+    /// A request from the CLI to us (or, decoding our own output, from us to the CLI).
+    ControlRequest { request_id: str, subtype: str, request: str },
+    ControlResponse { request_id: str, ok: bool, error: str, response: str },
+    ControlCancel { request_id: str },
+    KeepAlive,
+    /// A message type this build doesn't act on (`rate_limit_event`, `tool_progress`, ...).
+    Other { r#type: str, raw: str },
+    Malformed { reason: str },
+}
+
+@derive(std.Json)
+priv struct Envelope {
+    r#type: str = "",
+    subtype: str = "",
+}
+
+@derive(std.Json)
+priv struct InitIn {
+    session_id: str = "",
+    model: str = "",
+}
+
+@derive(std.Json)
+priv struct UserIn {
+    uuid: str = "",
+    parent_tool_use_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct StreamIn {
+    parent_tool_use_id: Option<str> = .None,
+    @std.Json(raw: true)
+    event: str = "{}",
+}
+
+@derive(std.Json)
+priv struct ControlRequestIn {
+    request_id: str = "",
+    @std.Json(raw: true)
+    request: str = "{}",
+}
+
+@derive(std.Json)
+priv struct ControlResponseBodyIn {
+    subtype: str = "",
+    request_id: str = "",
+    error: str = "",
+    @std.Json(raw: true)
+    response: str = "{}",
+}
+
+@derive(std.Json)
+priv struct ControlResponseIn {
+    response: ControlResponseBodyIn,
+}
+
+/// Reads one line. Bounded depth (`std.json.MAX_DEPTH`) and no panicking operations, so any input
+/// is safe.
+pub fn decode_line(line: [u8]) -> Inbound {
+    let text = std.bytes.to_str(line) ?? return .Malformed { reason: "not UTF-8" }
+    let env = std.json.decode<Envelope>(text) ?? return .Malformed { reason: "not a JSON object" }
+    let parsed: Option<Inbound> = (try decode_typed(env, text)).ok()
+    if parsed is .Some(m) { return m }
+    if env.r#type == "result" { return .BadResult { raw: text } }
+    .Malformed { reason: "bad ${env.r#type} message" }
+}
+
+priv fn decode_typed(env: Envelope, text: str) -> Inbound fails { std.json.Bad } {
+    match env.r#type {
+        "system" => {
+            if env.subtype == "init" {
+                let i = std.json.decode<InitIn>(text)?
+                .Init { session_id: i.session_id, model: i.model, raw: text.clone() }
+            } else {
+                .System { subtype: env.subtype.clone(), raw: text.clone() }
+            }
+        },
+        "assistant" => .Assistant { msg: std.json.decode<AssistantMsg>(text)?, raw: text.clone() },
+        "user" => {
+            let u = std.json.decode<UserIn>(text)?
+            .User { uuid: u.uuid, parent_tool_use_id: u.parent_tool_use_id, raw: text.clone() }
+        },
+        "stream_event" => {
+            let s = std.json.decode<StreamIn>(text)?
+            let head = std.json.decode<EventHead>(s.event)?
+            .Stream { parent_tool_use_id: s.parent_tool_use_id, head, event: s.event }
+        },
+        "result" => .Result { msg: std.json.decode<ResultMsg>(text)?, raw: text.clone() },
+        "control_request" => {
+            let c = std.json.decode<ControlRequestIn>(text)?
+            let sub = std.json.decode<Envelope>(c.request)?
+            .ControlRequest { request_id: c.request_id, subtype: sub.subtype, request: c.request }
+        },
+        "control_response" => {
+            let r = std.json.decode<ControlResponseIn>(text)?.response
+            .ControlResponse { request_id: r.request_id, ok: r.subtype == "success", error: r.error, response: r.response }
+        },
+        "control_cancel_request" => .ControlCancel { request_id: std.json.decode<ControlRequestIn>(text)?.request_id },
+        "keep_alive" => .KeepAlive,
+        _ => .Other { r#type: env.r#type.clone(), raw: text.clone() },
+    }
+}
+
+/// Splits complete lines off the front of a stdout buffer. `scanned` remembers how far the
+/// current partial line has been searched, so a long line costs linear time.
+pub struct LineBuffer {
+    pub buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub scanned: u64 = 0,
+    /// Set while the rest of an overlong line is being skipped.
+    pub skipping: bool = false,
+}
+
+/// The next complete line (without its newline), or `.None` until more bytes arrive. An overlong
+/// line comes back as `.Some([])` once, and is otherwise dropped.
+pub fn LineBuffer.next(mut lb: LineBuffer) -> Option<Vec<u8>> {
+    let n = lb.buf.len()
+    let data = lb.buf.view_of()
+    let i: u64 = if lb.scanned < n { lb.scanned } else { n }
+    while i < n && data[i] != '\n' {
+        i += 1
+    }
+    if i == n {
+        lb.scanned = n
+        if n > MAX_LINE_BYTES {
+            lb.buf.clear()
+            lb.scanned = 0
+            if !lb.skipping {
+                lb.skipping = true
+                return .Some([])
+            }
+        }
+        return .None
+    }
+    let line: Vec<u8> = data[0..i].to_vec()
+    lb.buf.consume(i + 1)
+    lb.scanned = 0
+    if lb.skipping {
+        lb.skipping = false
+        return .Some([])
+    }
+    .Some(line)
+}
+
+// Host to CLI.
+
+@derive(std.Json)
+priv struct ControlRequestOut {
+    r#type: str = "control_request",
+    request_id: str,
+    @std.Json(raw: true)
+    request: str,
+}
+
+@derive(std.Json)
+priv struct ControlSuccessBody {
+    subtype: str = "success",
+    request_id: str,
+    @std.Json(raw: true)
+    response: str,
+}
+
+@derive(std.Json)
+priv struct ControlErrorBody {
+    subtype: str = "error",
+    request_id: str,
+    error: str,
+}
+
+@derive(std.Json)
+priv struct ControlSuccessOut {
+    r#type: str = "control_response",
+    response: ControlSuccessBody,
+}
+
+@derive(std.Json)
+priv struct ControlErrorOut {
+    r#type: str = "control_response",
+    response: ControlErrorBody,
+}
+
+pub fn encode_control_request(request_id: str, request: str) -> str {
+    std.json.encode(ControlRequestOut { request_id: request_id.clone(), request: request.clone() })
+}
+
+pub fn encode_control_success(request_id: str, response: str) -> str {
+    std.json.encode(ControlSuccessOut { response: ControlSuccessBody { request_id: request_id.clone(), response: response.clone() } })
+}
+
+pub fn encode_control_error(request_id: str, error: str) -> str {
+    std.json.encode(ControlErrorOut { response: ControlErrorBody { request_id: request_id.clone(), error: error.clone() } })
+}
+
+/// The `initialize` request: our SDK MCP server and the system prompt. With the `claude_code`
+/// preset the client's prompt goes in `append_system_prompt`; without it, in `system_prompt`.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct Initialize {
+    pub subtype: str = "initialize",
+    pub sdk_mcp_servers: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub system_prompt: Option<Vec<str>> = .None,
+    @std.Json(omit_empty: true)
+    pub append_system_prompt: Option<str> = .None,
+    @std.Json(raw: true, omit_empty: true)
+    pub agents: str = "",
+}
+
+@derive(std.Json)
+priv struct Subtype {
+    subtype: str,
+}
+
+@derive(std.Json)
+priv struct SetModel {
+    subtype: str = "set_model",
+    model: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct SetThinking {
+    subtype: str = "set_max_thinking_tokens",
+    max_thinking_tokens: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct FlagSettings {
+    subtype: str = "apply_flag_settings",
+    @std.Json(raw: true)
+    settings: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct EffortSetting {
+    effort_level: str,
+}
+
+pub fn encode_initialize(request_id: str, init: Initialize) -> str {
+    encode_control_request(request_id, std.json.encode(init))
+}
+
+pub fn encode_interrupt(request_id: str) -> str {
+    encode_control_request(request_id, std.json.encode(Subtype { subtype: "interrupt" }))
+}
+
+/// `model: .None` resets to the launch model.
+pub fn encode_set_model(request_id: str, model: Option<str>) -> str {
+    encode_control_request(request_id, std.json.encode(SetModel { model: model.clone() }))
+}
+
+/// `tokens: .None` resets to the launch budget.
+pub fn encode_set_max_thinking_tokens(request_id: str, tokens: Option<u64>) -> str {
+    encode_control_request(request_id, std.json.encode(SetThinking { max_thinking_tokens: tokens }))
+}
+
+/// Effort changes live through the flag settings layer (`effortLevel`), as `--effort` sets it.
+pub fn encode_set_effort(request_id: str, effort: str) -> str {
+    let settings = std.json.encode(EffortSetting { effort_level: effort.clone() })
+    encode_control_request(request_id, std.json.encode(FlagSettings { settings }))
+}
+
+@derive(std.Json)
+priv struct UserBody {
+    role: str = "user",
+    @std.Json(raw: true)
+    content: str,
+}
+
+@derive(std.Json)
+priv struct UserOut {
+    r#type: str = "user",
+    session_id: str = "",
+    parent_tool_use_id: Option<str> = .None,
+    message: UserBody,
+    @std.Json(omit_empty: true)
+    priority: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    uuid: Option<str> = .None,
+    /// No `@path` expansion, slash commands or turn-start attachments: nobody typed this.
+    client_composed: bool = true,
+}
+
+/// A user message. `content` is an Anthropic content array (or string) as JSON. `priority: "next"`
+/// delivers it at the next tool boundary of a running turn.
+pub fn encode_user(content: str, priority: Option<str>, uuid: Option<str>) -> str {
+    std.json.encode(UserOut { parent_tool_use_id: .None, message: UserBody { content: content.clone() }, priority: priority.clone(), uuid: uuid.clone() })
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UserMsgIn {
+    pub r#type: str = "",
+    pub priority: Option<str> = .None,
+    pub uuid: Option<str> = .None,
+    pub client_composed: bool = false,
+    pub message: UserBodyIn,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UserBodyIn {
+    pub role: str = "",
+    @std.Json(raw: true)
+    pub content: str = "null",
+}
+
+/// Hex of the BLAKE3 hash of `bytes`.
+pub fn hash_hex(bytes: [u8]) -> str {
+    let digest = std.hash.blake3(bytes)
+    let out = std.bytes.Bytes.with_capacity(64)
+    for b in digest {
+        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}

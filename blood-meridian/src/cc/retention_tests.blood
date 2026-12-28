@@ -1,0 +1,154 @@
+namespace blood_meridian.cc
+
+priv const NOW_MS: u64 = 1_790_467_200_000
+
+/// Writes `path` (and its directories) with an mtime `age_days` before `NOW_MS`.
+priv fn aged(path: str, age_days: u64) -> str needs { std.sys.Fs } {
+    let parent = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(parent) ?? ()
+    std.sys.Fs.write(path, std.bytes.of_str("x")) ?? ()
+    let ns = ((NOW_MS - age_days * DAY_MS) * 1_000_000).to_i64()
+    std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns } }) ?? ()
+    path.clone()
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn sweep_home(home: str, live: [str]) -> SweepStats needs { std.sys.Fs } {
+    sweep_files(home, "$home/.config/meridian", cutoff_ms(NOW_MS, 30), live)
+}
+
+test "old transcripts go, new ones and other state stay, emptied directories go" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-ret")?
+        defer dir.close_quiet()
+        let h = dir.path()
+        let old_default = aged("$h/.claude/projects/-app/old.jsonl", 31)
+        let new_default = aged("$h/.claude/projects/-app/new.jsonl", 29)
+        let old_profile = aged("$h/.config/meridian/profiles/claude/projects/-app/sub/old.jsonl", 45)
+        let new_profile = aged("$h/.config/meridian/profiles/claude/projects/-app/new.jsonl", 1)
+        let settings = aged("$h/.config/meridian/profiles/claude/settings.json", 90)
+        let none: Vec<str> = []
+        let stats = sweep_home(h, none)
+        assert stats == SweepStats { files: 2 }
+        assert !exists(old_default) && !exists(old_profile)
+        assert !exists("$h/.config/meridian/profiles/claude/projects/-app/sub")
+        assert exists(new_default) && exists(new_profile) && exists(settings)
+        // Roots stay even when emptied.
+        let _ = aged("$h/.claude/projects/gone.jsonl", 40)
+        std.sys.Fs.remove(new_default)?
+        let again = sweep_home(h, none)
+        assert again.files == 1 && exists("$h/.claude/projects") && !exists("$h/.claude/projects/-app")
+    }
+}
+
+test "files of live sessions are kept whatever their age" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-ret")?
+        defer dir.close_quiet()
+        let h = dir.path()
+        let p = "$h/.config/meridian/profiles/claude/projects/-app"
+        let live = aged("$p/sess-live.jsonl", 90)
+        let live_sub = aged("$p/sess-live/subagents/agent-1.jsonl", 90)
+        let dead = aged("$p/sess-dead.jsonl", 90)
+        let stats = sweep_home(h, ["sess-live"])
+        assert stats.files == 1
+        assert exists(live) && exists(live_sub) && !exists(dead)
+    }
+}
+
+test "symlinks are never followed or deleted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-ret")?
+        defer dir.close_quiet()
+        let outside = std.r#test.TempDir.with_prefix("bm-ret-out")?
+        defer outside.close_quiet()
+        let h = dir.path()
+        let o = outside.path()
+        let outside_file = aged("$o/projects/x/old.jsonl", 90)
+        let outside_profile = aged("$o/profile/projects/old.jsonl", 90)
+        let root = "$h/.config/meridian/profiles/claude/projects"
+        let _ = aged("$root/-app/keep.jsonl", 1)
+        std.sys.Fs.symlink("$o/projects/x", "$root/-app/link")?
+        std.sys.Fs.symlink(outside_file, "$root/-app/old-link.jsonl")?
+        std.sys.Fs.symlink("$o/profile", "$h/.config/meridian/profiles/evil")?
+        std.sys.Fs.symlink(o, "$h/.claude")?
+        let none: Vec<str> = []
+        let stats = sweep_home(h, none)
+        assert stats == SweepStats {}
+        assert exists(outside_file) && exists(outside_profile)
+        assert exists("$root/-app/link") && exists("$root/-app/old-link.jsonl")
+    }
+}
+
+test "missing roots are nothing to do" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-ret")?
+        defer dir.close_quiet()
+        let none: Vec<str> = []
+        assert sweep_home(dir.path(), none) == SweepStats {}
+        assert sweep_home("${dir.path()}/no/such/home", none) == SweepStats {}
+        assert transcript_roots(dir.path(), "/no/such/config").is_empty()
+    }
+}
+
+test "saved fork points are pruned per session: a live or recently used session keeps all of its own" {
+    let s = PoolState.new(PoolConfig { claude_path: "", config_root: "", slots: 1 })
+    let cp: Checkpoint = Checkpoint { session: "c\nold", cwd: "", head: "h", len: 1, digest: "d", session_id: "old", uuid: "u", used_ms: 10 }
+    s.checkpoints.push(cp.clone())
+    s.checkpoints.push(Checkpoint { session: "c\nlive", session_id: "live-1", ..cp.clone() })
+    s.checkpoints.push(Checkpoint { session: "c\nnew", session_id: "new-1", len: 1, ..cp.clone() })
+    s.checkpoints.push(Checkpoint { session: "c\nnew", session_id: "new-2", len: 2, used_ms: 5_000, ..cp.clone() })
+    s.slots[0] = Slot { status: .Idle, session: "c\nlive", session_id: "live-2" }
+    assert prune_checkpoints_in(mut s, 1_000) == 1
+    assert s.checkpoints.len() == 3 && s.checkpoints[0].session == "c\nlive"
+    assert s.checkpoints.filter { c => c.session == "c\nnew" }.len() == 2
+    assert live_sessions_in(s) == ["live-2"]
+}
+
+test "the cutoff never underflows" {
+    assert cutoff_ms(NOW_MS, 30) == NOW_MS - 30 * DAY_MS
+    assert cutoff_ms(1_000, 30) == 0
+    assert cutoff_ms(NOW_MS, std.u64.MAX) == 0
+}
+
+test "a sweep logs its summary in telemetry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-ret")?
+        defer dir.close_quiet()
+        let h = dir.path()
+        let _ = aged("$h/.claude/projects/-app/old.jsonl", 3)
+        let cfg = PoolConfig { claude_path: "", config_root: "$h/.config/meridian", slots: 1 }
+        provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Wake.None, Pool.Memory(cfg), Fifo } {
+            let stats = run_sweep(h, "$h/.config/meridian", 1)
+            assert stats.files == 1 && stats.errors == 0
+            let logs = blood_meridian.telemetry.Telemetry.logs(blood_meridian.telemetry.Query { limit: 10 })
+            assert logs.len() == 1 && logs[0].category == "lifecycle"
+            assert logs[0].message == "[retention] removed 1 transcript file(s) and 0 session-map entr(y/ies) older than 1d"
+        }
+    }
+}
+
+test "with no HOME the profiles under the config root are still swept" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-ret")?
+        defer dir.close_quiet()
+        let root = "${dir.path()}/cfg"
+        let old = aged("$root/profiles/claude/projects/-app/old.jsonl", 90)
+        let none: Vec<str> = []
+        let stats = sweep_files("", root, cutoff_ms(NOW_MS, 30), none)
+        assert stats.files == 1 && !exists(old)
+    }
+}
+
+test "sessions of recently used saved points are protected" {
+    let s = PoolState.new(PoolConfig { claude_path: "", config_root: "", slots: 1 })
+    let cp: Checkpoint = Checkpoint { session: "c\nold", cwd: "", head: "h", len: 1, digest: "d", session_id: "old", uuid: "u", used_ms: 10 }
+    s.checkpoints.push(cp.clone())
+    s.checkpoints.push(Checkpoint { session: "c\nrecent", session_id: "recent-1", ..cp.clone() })
+    s.checkpoints.push(Checkpoint { session: "c\nrecent", session_id: "recent-2", used_ms: 5_000, ..cp.clone() })
+    s.slots[0] = Slot { status: .Parked, session: "c\nlive", session_id: "live" }
+    assert protected_sessions_in(s, 1_000) == ["live", "recent-1", "recent-2"]
+}

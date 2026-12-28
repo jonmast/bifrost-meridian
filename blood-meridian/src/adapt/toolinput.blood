@@ -1,0 +1,435 @@
+/// Meridian's repair of client tool inputs before the client sees them, and its OpenCode Task-agent
+/// handling, as pure functions:
+///
+/// - `passthroughTools.ts`: `hasRepairableToolInput`, `repairTypeSlip`, `normalizeToolInput`
+///   (snake_case ↔ camelCase keys when a required field is missing, then type slips from strings);
+/// - `agentDefs.ts` and `agentMatch.ts`: the agent names parsed from OpenCode's `task` tool, with
+///   Meridian's defaults, Title-Case variants and aliases; `resolveAgentAlias`;
+/// - `transforms/opencode.ts`: the system-prompt note naming those agents.
+///
+/// Repair only rewrites what the client receives; the CLI keeps the model's own input, and the
+/// pool's reply digest reads tool_use ids, never inputs, so a continuation still matches.
+namespace blood_meridian.adapt
+
+/// `DEFAULT_AGENT_TYPES` (`agentDefs.ts`), in its order.
+pub const DEFAULT_AGENTS: [str; 4] = ["build", "plan", "explore", "general"]
+
+/// `KNOWN_ALIASES` (`agentMatch.ts`).
+pub const AGENT_ALIASES: [(str, str); 31] = [
+    ("general-purpose", "general"), ("default", "general"), ("code-reviewer", "oracle"),
+    ("reviewer", "oracle"), ("code-review", "oracle"), ("review", "oracle"),
+    ("consultation", "oracle"), ("analyzer", "oracle"), ("debugger", "oracle"),
+    ("search", "explore"), ("grep", "explore"), ("find", "explore"), ("codebase-search", "explore"),
+    ("research", "librarian"), ("docs", "librarian"), ("documentation", "librarian"),
+    ("lookup", "librarian"), ("reference", "librarian"), ("consult", "oracle"),
+    ("architect", "oracle"), ("image-analyzer", "multimodal-looker"), ("image", "multimodal-looker"),
+    ("pdf", "multimodal-looker"), ("visual", "multimodal-looker"), ("planner", "plan"),
+    ("planning", "plan"), ("builder", "build"), ("coder", "build"), ("developer", "build"),
+    ("writer", "build"), ("executor", "build"),
+]
+
+priv fn is_w(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+/// `- [\w][\w-]*:` at `at`: the end of the name, before its colon.
+priv fn agent_entry_name_end(s: str, at: u64) -> Option<u64> {
+    if at + 2 >= s.len() || s.byte(at) != '-' || s.byte(at + 1) != ' ' || !is_w(s.byte(at + 2)) { return .None }
+    let j = at + 3
+    while j < s.len() && (is_w(s.byte(j)) || s.byte(j) == '-') { j += 1 }
+    if j < s.len() && s.byte(j) == ':' { .Some(j) } else { .None }
+}
+
+/// `parseAgentDescriptions`: the names after `Available agent types…:\n`. The section's regex runs
+/// with the `s` flag, so every later line `- name: description` counts.
+pub fn parse_agent_names(description: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let .Some(head) = (try description.find("Available agent types")).ok() else { return names }
+    // `.*?:\n` stops at the first `:\n` followed by an entry.
+    let from = head
+    let start: Option<u64> = .None
+    while (try std.text.find_from(description, ":\n", from)).ok() is .Some(at) {
+        if agent_entry_name_end(description, at + 2).is_some() {
+            start = .Some(at + 2)
+            break
+        }
+        from = at + 1
+    }
+    let .Some(i) = start else { return names }
+    // `^- ([\w][\w-]*):\s*(.+)` on each line: a description must follow, on this line or the next.
+    let line = i
+    while line < description.len() {
+        if agent_entry_name_end(description, line) is .Some(end) {
+            let k = end + 1
+            while k < description.len() && std.text.is_ascii_space(description.byte(k)) { k += 1 }
+            if k < description.len() && description.byte(k) != '\n' {
+                let name: str = description[line + 2..end].clone()
+                if !names.contains(name) { names.push(name) }
+            }
+        }
+        let .Some(nl) = (try std.text.find_from(description, "\n", line)).ok() else { break }
+        line = nl + 1
+    }
+    names
+}
+
+/// `(^|-)(\w)` capitalized: `sisyphus-junior` → `Sisyphus-Junior`.
+pub fn title_case(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let up = (i == 0 || name.byte(i - 1) == '-') && is_w(b)
+        out.push_byte(if up { std.text.ascii_upper(b) } else { b })
+    }
+    out.to_str() ?? name.clone()
+}
+
+/// The agent names Meridian registers from OpenCode's `task` (or `Task`) tool: those its
+/// description lists (else its `subagent_type` enum), then the missing defaults, Title-Case
+/// variants and the `general-purpose` aliases, in that order. Empty without such a tool or names.
+pub fn agent_names(tools: [std.json.Value]) -> Vec<str> {
+    let task: Option<std.json.Value> = .None
+    for t in tools {
+        let n = str_of(t, "name")
+        if task.is_none() && (n == "task" || n == "Task") { task = .Some(t.clone()) }
+    }
+    let .Some(t) = task else { return [] }
+    let names = parse_agent_names(str_of(t, "description"))
+    if names.is_empty() {
+        let e = field(t, "input_schema") ?? std.json.Value.Null
+        let p = field(e, "properties") ?? std.json.Value.Null
+        let st = field(p, "subagent_type") ?? std.json.Value.Null
+        if st.get_view("enum") is .Some(list) {
+            for k in 0..list.len() {
+                if list.at_view(k) is .Some(x) && x.as_str() is .Some(n) && !names.contains(n) { names.push(n) }
+            }
+        }
+    }
+    if names.is_empty() { return names }
+    for d in DEFAULT_AGENTS {
+        if !names.contains(d) { names.push(d.clone()) }
+    }
+    let base = names.clone()
+    for n in base {
+        let t2 = title_case(n)
+        if t2 != n && !names.contains(t2) { names.push(t2) }
+    }
+    if names.contains("general") {
+        for alias in ["general-purpose", "General-Purpose"] {
+            if !names.contains(alias) { names.push(alias.clone()) }
+        }
+    }
+    names
+}
+
+/// The note `transforms/opencode.ts` appends to the system prompt when agents exist.
+pub fn agent_note(names: [str]) -> str {
+    "IMPORTANT: When using the task/Task tool, the subagent_type parameter must be one of these exact values (case-sensitive, lowercase): ${std.text.join(names.to_vec(), ", ")}. Do NOT capitalize or modify these names."
+}
+
+/// `resolveAgentAlias`: a case-insensitive match, else a known alias that is registered, else the
+/// name lower-cased.
+pub fn resolve_agent_alias(input: str, valid: [str]) -> str {
+    let lowered = std.text.lower(input)
+    for a in valid {
+        if std.text.lower(a) == lowered { return a.clone() }
+    }
+    for (alias, target) in AGENT_ALIASES {
+        if std.text.lower(alias) == lowered && has(valid, target) { return target.clone() }
+    }
+    lowered
+}
+
+/// `hasRepairableToolInput`: a declared top-level field of type number, integer, boolean, object
+/// or array. Only such tools (and `task`) have their streamed input buffered and repaired.
+pub fn has_repairable_input(schema: Option<std.json.Value>) -> bool {
+    let .Some(s) = schema else { return false }
+    let .Some(props) = s.get_view("properties") else { return false }
+    match props {
+        .Object { values, .. } => {
+            for i in 0..values.len() {
+                let t = str_of(values[i], "type")
+                if t == "number" || t == "integer" || t == "boolean" || t == "object" || t == "array" { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn to_camel(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '_' && i + 1 < s.len() && std.text.is_ascii_lower(s.byte(i + 1)) {
+            out.push_byte(std.text.ascii_upper(s.byte(i + 1)))
+            i += 2
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn to_snake(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_upper(b) {
+            out.push_byte('_')
+            out.push_byte(std.text.ascii_lower(b))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// The largest integer JavaScript represents exactly (`Number.MAX_SAFE_INTEGER`).
+pub const MAX_SAFE_INTEGER: str = "9007199254740991"
+/// Exponents are saturated here: far past any double, small enough to never overflow.
+priv const EXP_LIMIT: i64 = 1_000_000_000
+
+/// A decimal number as `±digits × 10^scale`, with no leading or trailing zeros in `digits`;
+/// `digits` is empty for zero.
+@derive(Eq, Show)
+pub struct Decimal {
+    pub negative: bool,
+    pub digits: str,
+    pub scale: i64,
+}
+
+/// The JSON number grammar `repairTypeSlip` accepts, `-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?`, as a
+/// `Decimal`. An exponent of any length is accepted (saturated at a billion).
+pub fn parse_decimal(s: str) -> Option<Decimal> {
+    let i: u64 = 0
+    let negative = i < s.len() && s.byte(i) == '-'
+    if negative { i += 1 }
+    let int_start = i
+    if i >= s.len() || !std.text.is_ascii_digit(s.byte(i)) { return .None }
+    if s.byte(i) == '0' { i += 1 } else {
+        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+    }
+    let int: str = s[int_start..i].clone()
+    let frac: str = ""
+    if i < s.len() && s.byte(i) == '.' {
+        let f = i + 1
+        i += 1
+        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+        if i == f { return .None }
+        frac = s[f..i].clone()
+    }
+    let exp: i64 = 0
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        let neg = false
+        if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') {
+            neg = s.byte(i) == '-'
+            i += 1
+        }
+        let e0 = i
+        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) {
+            let d = (s.byte(i) - '0').to_i64()
+            if exp < EXP_LIMIT { exp = exp * 10 + d }
+            i += 1
+        }
+        if i == e0 { return .None }
+        if exp > EXP_LIMIT { exp = EXP_LIMIT }
+        if neg { exp = 0 - exp }
+    }
+    if i != s.len() { return .None }
+    // Strip zeros from both ends of the digits; each trailing one moves into the scale.
+    let all = "$int$frac"
+    let lo: u64 = 0
+    while lo < all.len() && all.byte(lo) == '0' { lo += 1 }
+    let hi = all.len()
+    while hi > lo && all.byte(hi - 1) == '0' { hi -= 1 }
+    if lo == hi { return .Some(Decimal { negative, digits: "", scale: 0 }) }
+    let digits: str = all[lo..hi].clone()
+    let trailing = (all.len() - hi).to_i64()
+    .Some(Decimal { negative, digits, scale: exp - frac.len().to_i64() + trailing })
+}
+
+/// `Number.isSafeInteger` of the value: integral, and at most `MAX_SAFE_INTEGER` in magnitude.
+pub fn is_safe_integer(d: Decimal) -> bool {
+    if d.digits.is_empty() { return true }
+    if d.scale < 0 { return false }
+    let places = d.digits.len().to_i64() + d.scale
+    if places < MAX_SAFE_INTEGER.len().to_i64() { return true }
+    if places > MAX_SAFE_INTEGER.len().to_i64() { return false }
+    "${d.digits}${"0".repeat(d.scale.to_u64())}" <= MAX_SAFE_INTEGER
+}
+
+/// A safe integer as JavaScript prints it (`-0` is `0`).
+priv fn integer_text(d: Decimal) -> str {
+    if d.digits.is_empty() { return "0" }
+    let text = "${d.digits}${"0".repeat(d.scale.to_u64())}"
+    if d.negative { "-$text" } else { text }
+}
+
+/// The number as `JSON.stringify(Number(s))` prints it, or `None` when it isn't finite (kept as the
+/// string, as `Number.isFinite` decides) or when printing it exactly isn't cheap here (more than 15
+/// significant digits, or subnormal), in which case the caller keeps the client's text.
+pub fn js_number_text(d: Decimal) -> Option<str> {
+    if d.digits.is_empty() { return .Some("0") }
+    let k = d.digits.len().to_i64()
+    // The value is 0.digits × 10^n.
+    let n = d.scale + k
+    if n > 309 { return .None }
+    // Just under 10^309: finite up to the largest double's digits.
+    if n == 309 && k <= 17 && "${d.digits}${"0".repeat((17 - k).to_u64())}" > "17976931348623157" { return .None }
+    if n == 309 && k > 17 && d.digits > "17976931348623157" { return .None }
+    if n < -323 { return .Some("0") }
+    if n == 309 || n < -306 || k > 15 { return .Some("") }
+    let digits = d.digits
+    let body: str = if k <= n && n <= 21 {
+        "$digits${"0".repeat((n - k).to_u64())}"
+    } else if 0 < n && n <= 21 {
+        let cut = n.to_u64()
+        "${digits[0..cut]}.${digits[cut..]}"
+    } else if -6 < n && n <= 0 {
+        "0.${"0".repeat((0 - n).to_u64())}$digits"
+    } else {
+        let e = n - 1
+        let mantissa: str = if k > 1 { "${digits[0..1]}.${digits[1..]}" } else { digits.clone() }
+        let sign = if e >= 0 { "+" } else { "-" }
+        let mag = if e >= 0 { e } else { 0 - e }
+        "${mantissa}e$sign$mag"
+    }
+    .Some(if d.negative { "-$body" } else { body })
+}
+
+/// `repairTypeSlip` plus its recursion (`repairCapturedValue`): `v` as JSON text, with a string
+/// where the schema declares a number, integer, boolean, object or array turned into that type
+/// when its text makes the intent unambiguous. A declared string is never parsed.
+pub fn repair_value(schema: Option<std.json.Value>, v: std.json.Value) -> str {
+    let .Some(sch) = schema else { return v.encode() }
+    if !sch.is_object() { return v.encode() }
+    let kind = str_of(sch, "type")
+    let value: std.json.Value = v.clone()
+    if v.as_str_view() is .Some(sv) {
+        let text = sv.to_owned()
+        if kind == "number" || kind == "integer" {
+            let t = text.trim()
+            let .Some(d) = parse_decimal(t) else { return v.encode() }
+            // `Number(value)` must be finite, as `repairTypeSlip` checks.
+            let .Some(js) = js_number_text(d) else { return v.encode() }
+            if kind == "integer" {
+                if !is_safe_integer(d) { return v.encode() }
+                return integer_text(d)
+            }
+            // An exact JavaScript form isn't cheap here: the client's text has the same value.
+            return if js.is_empty() { t } else { js }
+        }
+        if kind == "boolean" {
+            return if text == "true" { "true" } else if text == "false" { "false" } else { v.encode() }
+        }
+        if kind == "object" || kind == "array" {
+            let parsed: Option<std.json.Value> = (try std.json.decode_value_bytes(std.bytes.of_str(text), 128)).ok()
+            let .Some(p) = parsed else { return v.encode() }
+            if kind == "array" && !p.is_array() { return v.encode() }
+            if kind == "object" && !p.is_object() { return v.encode() }
+            value = p
+        } else {
+            return v.encode()
+        }
+    }
+    if kind == "array" && value.is_array() {
+        let items = field(sch, "items")
+        let parts: Vec<str> = []
+        for i in 0..value.len() {
+            if value.at_view(i) is .Some(x) { parts.push(repair_value(items, x.to_owned())) }
+        }
+        return "[${std.text.join(parts, ",")}]"
+    }
+    if kind == "object" && value.is_object() && sch.get_view("properties") is .Some(props) {
+        return repair_object(value, props.to_owned())
+    }
+    value.encode()
+}
+
+/// `repairCapturedObject`: every key kept, each value repaired against its property's schema.
+priv fn repair_object(input: std.json.Value, props: std.json.Value) -> str {
+    match input {
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() {
+                parts.push("${std.json.encode(keys[i].clone())}:${repair_value(field(props, keys[i]), values[i].clone())}")
+            }
+            "{${std.text.join(parts, ",")}}"
+        },
+        _ => input.encode(),
+    }
+}
+
+/// `normalizeToolInput`: when a required field is missing, unknown keys are renamed to a schema key
+/// by snake_case ↔ camelCase (never over a key already set); then type slips are repaired. Input
+/// that isn't an object, or a schema without `properties`, passes unchanged.
+pub fn normalize_tool_input(input: std.json.Value, schema: Option<std.json.Value>) -> str {
+    let .Some(sch) = schema else { return input.encode() }
+    let .Some(props) = sch.get_view("properties") else { return input.encode() }
+    if !props.is_object() || !input.is_object() { return input.encode() }
+    let missing = false
+    if sch.get_view("required") is .Some(req) {
+        for i in 0..req.len() {
+            if req.at_view(i) is .Some(r) && r.as_str() is .Some(k) && input.get_view(k).is_none() { missing = true }
+        }
+    }
+    if !missing { return repair_object(input, props.to_owned()) }
+    // Renamed keys move to the end, as JavaScript's delete-and-set does.
+    let kept: Vec<(str, std.json.Value)> = []
+    let moved: Vec<(str, std.json.Value)> = []
+    match input {
+        .Object { keys, values } => {
+            let present: Vec<str> = []
+            for j in 0..keys.len() { present.push(keys[j].clone()) }
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if props.get_view(k).is_some() {
+                    kept.push((k.clone(), values[i].clone()))
+                    continue
+                }
+                let camel = to_camel(k)
+                if camel != k && props.get_view(camel).is_some() && !present.contains(camel) {
+                    present.push(camel.clone())
+                    moved.push((camel, values[i].clone()))
+                    continue
+                }
+                let snake = to_snake(k)
+                if snake != k && props.get_view(snake).is_some() && !present.contains(snake) {
+                    present.push(snake.clone())
+                    moved.push((snake, values[i].clone()))
+                    continue
+                }
+                kept.push((k.clone(), values[i].clone()))
+            }
+        },
+        _ => {},
+    }
+    let parts: Vec<str> = []
+    for (k, v) in kept {
+        parts.push("${std.json.encode(k.clone())}:${repair_value(field(props.to_owned(), k), v)}")
+    }
+    for (k, v) in moved {
+        parts.push("${std.json.encode(k.clone())}:${repair_value(field(props.to_owned(), k), v)}")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// The streamed input of one client tool call, as the client receives it: normalized against the
+/// tool's schema, and for `task` with `subagent_type` resolved against the agent names. Input that
+/// doesn't parse as a JSON object is passed through as sent.
+pub fn repair_tool_input(name: str, raw: str, schema: Option<std.json.Value>, agents: [str]) -> str {
+    let parsed: Option<std.json.Value> = (try std.json.decode_value_bytes(std.bytes.of_str(raw), 128)).ok()
+    let .Some(v) = parsed else { return raw.clone() }
+    if !v.is_object() { return raw.clone() }
+    let text = normalize_tool_input(v, schema)
+    if std.text.lower(name) != "task" { return text }
+    let fixed: Option<std.json.Value> = (try std.json.decode_value_bytes(std.bytes.of_str(text), 128)).ok()
+    let .Some(f) = fixed else { return text }
+    let .Some(st) = f.get_view("subagent_type") else { return text }
+    let .Some(agent) = st.as_str() else { return text }
+    rewrite_object(f, [("subagent_type", std.json.encode(resolve_agent_alias(agent, agents)))], [])
+}

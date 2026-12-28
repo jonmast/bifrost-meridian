@@ -1,0 +1,144 @@
+namespace blood_meridian.telemetry
+
+priv fn row(id: str, at: u64) -> RequestMetric {
+    RequestMetric { request_id: id.clone(), timestamp: at }
+}
+
+priv fn entry(at: u64, category: Category, message: str) -> LogEntry {
+    LogEntry { timestamp: at, level: Level.Info.name(), category: category.name(), message: message.clone() }
+}
+
+priv fn ids(rows: [RequestMetric]) -> Vec<str> {
+    [r.request_id.clone() for r in rows]
+}
+
+test "a ring keeps the newest values and reads them newest first" {
+    let r: Ring<u64> = Ring.new(3)
+    for i in 1..=5 { r.push(i) }
+    assert r.len() == 3
+    let got: Vec<u64> = []
+    for i in 0..r.len() {
+        if r.newest_slot(i) is .Some(slot) { got.push(r.items[slot]) }
+    }
+    assert got == [5, 4, 3]
+    assert r.newest_slot(3).is_none()
+}
+
+test "requests come newest first, at most limit, from since inclusive" {
+    provide { Telemetry.Memory } {
+        let rows: Vec<(str, u64)> = [("a", 10), ("b", 20), ("c", 30), ("d", 40)]
+        for (id, at) in rows {
+            Telemetry.record(row(id, at))
+        }
+        assert ids(Telemetry.requests(Query { limit: 500 })) == ["d", "c", "b", "a"]
+        assert ids(Telemetry.requests(Query { limit: 2 })) == ["d", "c"]
+        assert ids(Telemetry.requests(Query { limit: 500, since: 20 })) == ["d", "c", "b"]
+        assert ids(Telemetry.requests(Query { limit: 500, since: 41 })).len() == 0
+        assert ids(Telemetry.requests(Query { limit: 0 })).len() == 0
+    }
+}
+
+test "a read stops at the first entry older than since, as Meridian's does" {
+    provide { Telemetry.Memory } {
+        let rows: Vec<(str, u64)> = [("a", 10), ("b", 30), ("c", 20), ("d", 40)]
+        for (id, at) in rows {
+            Telemetry.record(row(id, at))
+        }
+        assert ids(Telemetry.requests(Query { limit: 500, since: 25 })) == ["d"]
+    }
+}
+
+test "the request ring holds 1000 rows and a read returns at most 500" {
+    provide { Telemetry.Memory } {
+        for i in 1..=1005 { Telemetry.record(row("r$i", i)) }
+        let newest = Telemetry.requests(Query { limit: 100_000 })
+        assert newest.len() == 500 && newest[0].request_id == "r1005" && newest[499].request_id == "r506"
+        // The oldest five were overwritten: from since=1 the read still stops at 500, and the
+        // oldest kept row is r6.
+        let oldest = Telemetry.requests(Query { limit: 500, since: 6 })
+        assert oldest.len() == 500
+        let tail = Telemetry.requests(Query { limit: 500, since: 505 })
+        assert tail.len() == 500 && tail[499].request_id == "r506"
+    }
+    let r: Ring<RequestMetric> = Ring.new(REQUEST_CAPACITY)
+    for i in 1..=1005 { r.push(row("r$i", i)) }
+    assert r.len() == 1000
+    assert (r.newest_slot(999) is .Some(slot)) && r.items[slot].request_id == "r6"
+}
+
+test "the log ring holds 500 entries, filtered by category on request" {
+    provide { Telemetry.Memory } {
+        for i in 1..=501 {
+            let category = if i % 2 == 0 { Category.Token } else { Category.Session }
+            Telemetry.log(entry(i, category, "m$i"))
+        }
+        let all = Telemetry.logs(Query { limit: 1000 })
+        assert all.len() == 500 && all[0].message == "m501" && all[499].message == "m2"
+        let tokens = Telemetry.logs(Query { limit: 500, filter: .Some("token") })
+        assert tokens.len() == 250 && tokens[0].message == "m500"
+        assert tokens[0].category == "token"
+    }
+}
+
+test "rows and entries use Meridian's field names, leaving out unknown optional fields" {
+    let m = RequestMetric {
+        request_id: "req-1",
+        timestamp: 1767000000000,
+        adapter: .Some("opencode"),
+        model: "opus[1m]",
+        mode: "stream",
+        is_resume: true,
+        status: 200,
+        queue_wait_ms: 5.0,
+        ttfb_ms: .Some(800.0),
+        total_duration_ms: 3000.0,
+        cache_read_input_tokens: .Some(8000),
+        cache_hit_rate: .Some(0.72),
+    }
+    let json = std.json.encode(m)
+    assert json == r#"{"requestId":"req-1","timestamp":1767000000000,"adapter":"opencode","model":"opus[1m]","mode":"stream","isResume":true,"isPassthrough":true,"status":200,"queueWaitMs":5.0,"proxyOverheadMs":0.0,"ttfbMs":800.0,"upstreamDurationMs":0.0,"totalDurationMs":3000.0,"contentBlocks":0,"textEvents":0,"error":null,"cacheReadInputTokens":8000,"cacheHitRate":0.72}"#
+    assert std.json.encode(entry(5, .Session, "hi")) == r#"{"timestamp":5,"level":"info","category":"session","message":"hi"}"#
+}
+
+test "a cache_miss alert is a token entry Sextant can read" {
+    provide { Telemetry.Memory, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        cache_miss_alert("req-7", "Cache hit rate 0% on resume (expected >50%).", true)
+        cache_miss_alert("req-8", "Cache hit rate 1% on resume — normal after proxy restart.", false)
+        let logs = Telemetry.logs(Query { limit: 10 })
+        assert logs.len() == 2
+        let critical = logs[1]
+        assert critical.category == "token" && critical.level == "error"
+        assert critical.request_id == Option<str>.Some("req-7")
+        assert critical.message == "req-7 cache_miss: Cache hit rate 0% on resume (expected >50%)."
+        assert logs[0].level == "warn" && logs[0].message.starts_with("req-8 cache_miss: ")
+        let stderr = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr.contains("[PROXY] req-7 TOKEN ALERT: Cache hit rate 0%")
+        assert stderr.contains("[PROXY] req-8 TOKEN WARN: ")
+    }
+}
+
+test "token-health rules follow Meridian's thresholds and wording" {
+    let prev = RequestMetric { request_id: "a", timestamp: 1, sdk_session_id: .Some("s"), input_tokens: .Some(2000), output_tokens: .Some(1000) }
+    let cur = RequestMetric { request_id: "b", timestamp: 2, sdk_session_id: .Some("s"), is_resume: true, input_tokens: .Some(5000), output_tokens: .Some(3000), cache_read_input_tokens: .Some(0), cache_hit_rate: .Some(0.0) }
+    let got = token_anomalies(cur, .Some(prev))
+    assert got.len() == 3
+    assert got[0] == Anomaly { kind: "context_spike", critical: false, detail: "Input tokens grew 150% in one turn (2k -> 5k). Possible context leak or full replay." }
+    assert got[1].kind == "cache_miss" && got[1].critical && got[1].detail.starts_with("Cache hit rate 0% on resume (expected >50%).")
+    assert got[2].detail == "Output tokens 3k are 3.0x the previous turn (1000)."
+    let first = token_anomalies(cur, .None)
+    assert first.len() == 1 && !first[0].critical && first[0].detail.contains("normal after proxy restart")
+    let fresh = RequestMetric { request_id: "c", timestamp: 3, input_tokens: .Some(10), cache_hit_rate: .Some(0.0) }
+    assert token_anomalies(fresh, .None).is_empty()
+    assert usage_summary(3, 416, 71_000, 2_000) == "input=3 output=416 cache_read=71k cache_write=2k cache=97%"
+    assert cache_hit_rate(0, 0, 0).is_none()
+}
+
+test "the newest successful row of a session is found" {
+    provide { Telemetry.Memory } {
+        Telemetry.record(RequestMetric { request_id: "1", timestamp: 1, sdk_session_id: .Some("s") })
+        Telemetry.record(RequestMetric { request_id: "2", timestamp: 2, sdk_session_id: .Some("s"), error: .Some("api_error") })
+        Telemetry.record(RequestMetric { request_id: "3", timestamp: 3, sdk_session_id: .Some("t") })
+        assert (Telemetry.last_for_session("s") ?? RequestMetric { request_id: "", timestamp: 0 }).request_id == "1"
+        assert Telemetry.last_for_session("u").is_none()
+    }
+}

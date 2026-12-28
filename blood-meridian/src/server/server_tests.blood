@@ -1,0 +1,228 @@
+namespace blood_meridian.server
+
+priv const KEY: str = "test-key"
+
+priv fn keyed() -> blood_meridian.config.Settings {
+    blood_meridian.config.Settings { api_key: .Some(KEY) }
+}
+
+priv fn idle_pool() -> blood_meridian.cc.PoolConfig {
+    blood_meridian.cc.PoolConfig { claude_path: "", config_root: "", slots: 2 }
+}
+
+priv fn with_key(move req: http.TestReq) -> http.TestReq {
+    req.header("x-api-key", KEY)
+}
+
+@derive(std.Json)
+priv struct ErrorDetailIn {
+    r#type: str,
+    message: str,
+}
+
+@derive(std.Json)
+priv struct ErrorIn {
+    r#type: str,
+    error: ErrorDetailIn,
+}
+
+@derive(std.Json)
+priv struct ModelIn {
+    r#type: str,
+    id: str,
+    display_name: str,
+    created_at: str,
+    max_input_tokens: u64,
+}
+
+@derive(std.Json)
+priv struct ModelsIn {
+    data: Vec<ModelIn>,
+    has_more: bool,
+    first_id: Option<str>,
+    last_id: Option<str>,
+}
+
+priv fn error_type(res: http.TestRes) -> str {
+    try { res.json<ErrorIn>()?.error.r#type } catch {
+        std.Malformed { .. } => "not utf-8",
+        std.json.Bad { .. } => "not an Anthropic error",
+    }
+}
+
+test "/health and / answer without the key" {
+    let s = keyed()
+    provide { blood_meridian.telemetry.Telemetry.Memory, std.sys.Clock.Fixed, std.sys.Random.Live, blood_meridian.cc.Wake.None, blood_meridian.cc.Pool.Memory(idle_pool()), Flights.Memory, Bell.Memory, std.sys.Stdio.Null, Exchange.Meridian(s) } {
+        let res = http.call_exchange(http.TestReq.get("/health"))
+        assert res.status == 200
+        assert (res.content_type() ?? "").starts_with("application/json")
+        assert res.header("cache-control") == Option<view str>.Some("no-store")
+        let body = res.body_text()?
+        assert body.contains(r#""status":"healthy""#) && body.contains(r#""mode":"passthrough""#)
+        assert body.contains(r#""claudeExecutable":{"path":"/usr/local/bin/claude","source":"default"}"#)
+        assert body.contains(r#""processes":{"warm":0,"busy":0,"parked":0,"idle":0,"slots":2}"#)
+        assert http.call_exchange(http.TestReq.get("/")).status == 200
+    }
+}
+
+test "every other route needs MERIDIAN_API_KEY, as x-api-key or a Bearer token" {
+    let s = keyed()
+    provide { blood_meridian.telemetry.Telemetry.Memory, std.sys.Clock.Fixed, std.sys.Random.Live, blood_meridian.cc.Wake.None, blood_meridian.cc.Pool.Memory(idle_pool()), Flights.Memory, Bell.Memory, std.sys.Stdio.Null, Exchange.Meridian(s) } {
+        for path in ["/v1/models", "/telemetry/requests", "/telemetry/logs", "/v1/unknown", "/telemetry/summary"] {
+            let res = http.call_exchange(http.TestReq.get(path))
+            assert res.status == 401 && error_type(res) == "authentication_error"
+            let wrong = http.call_exchange(http.TestReq.get(path).header("x-api-key", "nope"))
+            assert wrong.status == 401
+        }
+        let post = http.call_exchange(http.TestReq.post("/v1/messages").body_json("{}"))
+        assert post.status == 401 && error_type(post) == "authentication_error"
+        assert http.call_exchange(http.TestReq.post("/messages").body_json("{}")).status == 401
+        assert http.call_exchange(with_key(http.TestReq.get("/v1/models"))).status == 200
+        assert http.call_exchange(http.TestReq.get("/telemetry/logs").bearer(KEY)).status == 200
+        // x-api-key wins over Authorization when both are set.
+        let both = http.TestReq.get("/v1/models").header("x-api-key", "nope").bearer(KEY)
+        assert http.call_exchange(both).status == 401
+        assert http.call_exchange(http.TestReq.get("/v1/models").header("authorization", "bearer $KEY")).status == 401
+    }
+}
+
+test "without MERIDIAN_API_KEY nothing needs a key" {
+    let s = blood_meridian.config.Settings {}
+    provide { blood_meridian.telemetry.Telemetry.Memory, std.sys.Clock.Fixed, std.sys.Random.Live, blood_meridian.cc.Wake.None, blood_meridian.cc.Pool.Memory(idle_pool()), Flights.Memory, Bell.Memory, std.sys.Stdio.Null, Exchange.Meridian(s) } {
+        assert http.call_exchange(http.TestReq.get("/v1/models")).status == 200
+        assert http.call_exchange(http.TestReq.get("/telemetry/requests")).status == 200
+    }
+}
+
+test "/v1/models lists the Claude models in Anthropic's shape" {
+    let s = keyed()
+    provide { blood_meridian.telemetry.Telemetry.Memory, std.sys.Clock.Fixed, std.sys.Random.Live, blood_meridian.cc.Wake.None, blood_meridian.cc.Pool.Memory(idle_pool()), Flights.Memory, Bell.Memory, std.sys.Stdio.Null, Exchange.Meridian(s) } {
+        let res = http.call_exchange(with_key(http.TestReq.get("/v1/models?limit=1000")))
+        assert res.status == 200
+        let list = res.json<ModelsIn>()?
+        assert list.data.len() == 15 && !list.has_more
+        assert list.first_id == Option<str>.Some("claude-sonnet-5-6")
+        assert list.last_id == Option<str>.Some("claude-haiku-4-5")
+        for m in list.data {
+            assert m.r#type == "model" && m.id.starts_with("claude-") && m.display_name.starts_with("Claude ")
+            assert (try std.time.parse_rfc3339(m.created_at)).is_ok()
+        }
+        assert list.data[0].max_input_tokens == 1_000_000
+        assert list.data[4].id == "claude-sonnet-4-6" && list.data[4].max_input_tokens == 200_000
+    }
+}
+
+test "/v1/models pages with limit, after_id and before_id" {
+    let s = keyed()
+    provide { blood_meridian.telemetry.Telemetry.Memory, std.sys.Clock.Fixed, std.sys.Random.Live, blood_meridian.cc.Wake.None, blood_meridian.cc.Pool.Memory(idle_pool()), Flights.Memory, Bell.Memory, std.sys.Stdio.Null, Exchange.Meridian(s) } {
+        let seen: Vec<str> = []
+        let after: str = ""
+        loop {
+            let target = if after.is_empty() { "/v1/models?limit=4" } else { "/v1/models?limit=4&after_id=$after" }
+            let page = http.call_exchange(with_key(http.TestReq.get(target))).json<ModelsIn>()?
+            assert page.data.len() <= 4
+            for m in page.data { seen.push(m.id.clone()) }
+            if !page.has_more { break }
+            after = page.last_id ?? ""
+            assert seen.len() < 100
+        }
+        assert seen.len() == 15 && seen[14] == "claude-haiku-4-5"
+        let before = http.call_exchange(with_key(http.TestReq.get("/v1/models?limit=2&before_id=claude-sonnet-4-6"))).json<ModelsIn>()?
+        assert before.data.len() == 2 && before.has_more
+        assert before.first_id == Option<str>.Some("claude-sonnet-5-5") && before.last_id == Option<str>.Some("claude-sonnet-5")
+        let unknown = http.call_exchange(with_key(http.TestReq.get("/v1/models?after_id=nope"))).json<ModelsIn>()?
+        assert unknown.data.len() == 0 && !unknown.has_more && unknown.first_id.is_none()
+    }
+}
+
+test "CLAUDE_CODE_DISABLE_1M_CONTEXT caps every model at 200k" {
+    let s = blood_meridian.config.Settings { disable_1m: true }
+    provide { blood_meridian.telemetry.Telemetry.Memory, std.sys.Clock.Fixed, std.sys.Random.Live, blood_meridian.cc.Wake.None, blood_meridian.cc.Pool.Memory(idle_pool()), Flights.Memory, Bell.Memory, std.sys.Stdio.Null, Exchange.Meridian(s) } {
+        let list = http.call_exchange(http.TestReq.get("/v1/models")).json<ModelsIn>()?
+        for m in list.data { assert m.max_input_tokens == 200_000 }
+    }
+}
+
+test "unknown routes and methods are Meridian's JSON 404" {
+    let s = keyed()
+    provide { blood_meridian.telemetry.Telemetry.Memory, std.sys.Clock.Fixed, std.sys.Random.Live, blood_meridian.cc.Wake.None, blood_meridian.cc.Pool.Memory(idle_pool()), Flights.Memory, Bell.Memory, std.sys.Stdio.Null, Exchange.Meridian(s) } {
+        let res = http.call_exchange(http.TestReq.get("/api/tags"))
+        assert res.status == 404
+        assert res.body_text()? == r#"{"error":{"type":"not_found","message":"Endpoint not supported: GET /api/tags"}}"#
+        let count = http.call_exchange(with_key(http.TestReq.post("/v1/messages/count_tokens").body_json("{}")))
+        assert count.status == 404
+        assert count.body_text()?.contains("Endpoint not supported: POST /v1/messages/count_tokens")
+        assert http.call_exchange(http.TestReq.post("/health")).status == 404
+        let long = http.call_exchange(http.TestReq.get("/${"x".repeat(5000)}"))
+        assert long.status == 404 && long.body_text()?.len() < 400
+    }
+}
+
+test "/v1/messages checks auth, the body and the session id before the pool" {
+    let s = keyed()
+    provide { blood_meridian.telemetry.Telemetry.Memory, std.sys.Clock.Fixed, std.sys.Random.Live, blood_meridian.cc.Wake.None, blood_meridian.cc.Pool.Memory(idle_pool()), Flights.Memory, Bell.Memory, std.sys.Stdio.Null, Exchange.Meridian(s) } {
+        let empty = http.call_exchange(with_key(http.TestReq.post("/v1/messages").body_json(r#"{"model":"claude-sonnet-5","messages":[]}"#)))
+        assert empty.status == 400 && empty.body_text()?.contains("messages: Cannot be empty")
+        let body = r#"{"model":"claude-sonnet-5","messages":[{"role":"user","content":"hi"}]}"#
+        let headerless = http.call_exchange(with_key(http.TestReq.post("/messages").body_json(body)))
+        assert headerless.status == 400 && error_type(headerless) == "invalid_request_error"
+        assert headerless.body_text()?.contains("A session id is required")
+        let rows = blood_meridian.telemetry.Telemetry.requests(blood_meridian.telemetry.Query { limit: 10 })
+        assert rows.len() == 2 && rows[0].status == 400 && rows[0].error == Option<str>.Some("invalid_request_error")
+        let deep = "[".repeat(100_000)
+        let bodies: Vec<str> = ["", "nope", "[1]", "{", "{\"a\":", "{\"a\": ${deep}}", "\"\\ud800\""]
+        for body in bodies {
+            let res = http.call_exchange(with_key(http.TestReq.post("/v1/messages").body_text(body)))
+            assert res.status == 400 && error_type(res) == "invalid_request_error"
+        }
+        let binary = http.call_exchange(with_key(http.TestReq.post("/v1/messages").body_bytes(b"\xff\xfe{")))
+        assert binary.status == 400
+    }
+}
+
+test "the server's limits take big bodies and many headers, and refuse what's past them" {
+    let s = keyed()
+    let limits = server_config(s).config
+    assert limits.max_body >= 32 * 1024 * 1024 && limits.max_headers >= 128 && limits.max_head >= 32 * 1024
+    provide { blood_meridian.telemetry.Telemetry.Memory, std.sys.Clock.Fixed, std.sys.Random.Live, blood_meridian.cc.Wake.None, blood_meridian.cc.Pool.Memory(idle_pool()), Flights.Memory, Bell.Memory, std.sys.Stdio.Null, Exchange.Meridian(s) } {
+        let big = "{\"pad\":\"${"x".repeat(4 * 1024 * 1024)}\"}"
+        // Parsed, then refused for its missing messages: not cut off at the body limit.
+        let res = http.call_exchange(with_key(http.TestReq.post("/v1/messages").body_json(big)), limits)
+        assert res.status == 400 && res.body_text()?.contains("messages: Field required")
+        let req = with_key(http.TestReq.get("/v1/models"))
+        for i in 0..100 { req = req.header("x-stainless-h$i", "v$i") }
+        assert http.call_exchange(req, limits).status == 200
+        let small = http.Config { max_body: 1024 }
+        let refused = http.call_exchange(with_key(http.TestReq.post("/v1/messages").body_json(big)), small)
+        assert refused.status == 413
+    }
+}
+
+test "/telemetry/requests and /telemetry/logs read the rings" {
+    let s = keyed()
+    provide { blood_meridian.telemetry.Telemetry.Memory, std.sys.Clock.Fixed, std.sys.Random.Live, blood_meridian.cc.Wake.None, blood_meridian.cc.Pool.Memory(idle_pool()), Flights.Memory, Bell.Memory, std.sys.Stdio.Null, Exchange.Meridian(s) } {
+        for i in 1..=3 {
+            blood_meridian.telemetry.Telemetry.record(blood_meridian.telemetry.RequestMetric { request_id: "r$i", timestamp: i * 100, model: if i == 2 { "opus" } else { "sonnet" } })
+            blood_meridian.telemetry.Telemetry.log(blood_meridian.telemetry.LogEntry { timestamp: i * 100, level: "info", category: if i == 3 { "token" } else { "session" }, message: "m$i" })
+        }
+        let res = http.call_exchange(with_key(http.TestReq.get("/telemetry/requests?limit=500&hops=1&since=200")))
+        assert res.status == 200
+        let body = res.body_text()?
+        assert body.starts_with(r#"[{"requestId":"r3","timestamp":300,"#) && body.contains(r#"{"requestId":"r2","#) && !body.contains("\"r1\"")
+        let limited = http.call_exchange(with_key(http.TestReq.get("/telemetry/requests?limit=1"))).body_text()?
+        assert limited.starts_with(r#"[{"requestId":"r3""#) && !limited.contains("r2")
+        let by_model = http.call_exchange(with_key(http.TestReq.get("/telemetry/requests?model=opus"))).body_text()?
+        assert by_model.contains("\"r2\"") && !by_model.contains("\"r3\"")
+        let logs = http.call_exchange(with_key(http.TestReq.get("/telemetry/logs?limit=500&since=100"))).body_text()?
+        assert logs.starts_with(r#"[{"timestamp":300,"level":"info","category":"token","message":"m3"}"#)
+        assert logs.contains("m1")
+        let tokens = http.call_exchange(with_key(http.TestReq.get("/telemetry/logs?category=token"))).body_text()?
+        assert tokens.contains("m3") && !tokens.contains("m2")
+        let empty = http.call_exchange(with_key(http.TestReq.get("/telemetry/logs?since=1000"))).body_text()?
+        assert empty == "[]"
+        let junk = http.call_exchange(with_key(http.TestReq.get("/telemetry/requests?limit=abc&since=-5"))).body_text()?
+        assert junk.contains("r1")
+        let bad = http.call_exchange(with_key(http.TestReq.get("/telemetry/requests?limit=%ff")))
+        assert bad.status == 400 && error_type(bad) == "invalid_request_error"
+    }
+}

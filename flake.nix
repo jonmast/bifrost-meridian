@@ -23,7 +23,15 @@
             yq-go
             git
             gnumake
+            # Blood Meridian: blood-meridian/scripts/blood fetches the pinned
+            # Blood release, which compiles and links with Clang and lld.
+            curl
+            clang_19
+            lld_19
           ] ++ lib.optionals stdenv.hostPlatform.isLinux [ podman ];
+          # The shell also puts the unwrapped clang-19 on PATH, which Blood
+          # would pick by name and which can't find libc; use the wrapper.
+          BLOOD_CC = "${pkgs.clang_19}/bin/clang";
         };
       });
     };

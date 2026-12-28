@@ -15,10 +15,14 @@ import (
 )
 
 // renderManifests runs `helm template` on the chart with its CI site values
-// and returns every rendered object.
-func renderManifests(t *testing.T) []map[string]any {
+// and any extra values files (later files win), and returns every rendered object.
+func renderManifests(t *testing.T, extra ...string) []map[string]any {
 	t.Helper()
-	cmd := exec.Command("helm", "template", "e2e", ChartDir(), "-f", ChartDir()+"/ci/site-values.yaml")
+	args := []string{"template", "e2e", ChartDir(), "-f", ChartDir() + "/ci/site-values.yaml"}
+	for _, f := range extra {
+		args = append(args, "-f", f)
+	}
+	cmd := exec.Command("helm", args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -176,8 +180,8 @@ func TestChartRendersMeridian(t *testing.T) {
 		t.Errorf("anthropic keys %+v, want one env.MERIDIAN_API_KEY key for *", a.Keys)
 	}
 	nc := a.NetworkConfig
-	if nc.BaseURL != "http://meridian:3456" || !nc.AllowPrivateNetwork || nc.Timeout != 600 {
-		t.Errorf("anthropic network_config %+v, want http://meridian:3456, private network allowed, 600 s", nc)
+	if nc.BaseURL != "http://anthropic-upstream:3456" || !nc.AllowPrivateNetwork || nc.Timeout != 600 {
+		t.Errorf("anthropic network_config %+v, want http://anthropic-upstream:3456, private network allowed, 600 s", nc)
 	}
 	var keyRef *secretRef
 	for _, e := range r.Env {
