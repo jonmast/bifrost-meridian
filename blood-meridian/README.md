@@ -1,6 +1,6 @@
 # Blood Meridian
 
-A reimplementation of the Meridian Upstream (Claude Code as an Anthropic Messages API) in [Blood](https://github.com/anomalyco/blood) 0.0.25, a pre-alpha language. It is meant to replace `ghcr.io/jonmast/meridian` for the clients this stack has (OpenCode, Pi, Hermes), keeping one Claude Code process per session instead of starting one per request. It serves `/v1/messages` (streaming and JSON), `/v1/models`, `/health` and Meridian's telemetry, and sweeps old transcripts. Not deployed yet.
+A reimplementation of the Meridian Upstream (Claude Code as an Anthropic Messages API) in [Blood](https://github.com/anomalyco/blood) 0.0.25, a pre-alpha language. It is meant to replace `ghcr.io/jonmast/meridian` for the clients this stack has (OpenCode, Pi, Hermes), keeping one Claude Code process per session instead of starting one per request. It serves `/v1/messages` (streaming and JSON), `/v1/models`, `/health` and Meridian's telemetry, and sweeps old transcripts. The umbrella chart can deploy it beside Meridian, off by default (see the chart README's [Blood Meridian](../charts/bifrost-meridian/README.md#blood-meridian) section).
 
 ## Layout
 

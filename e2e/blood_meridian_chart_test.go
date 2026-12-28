@@ -216,10 +216,21 @@ func TestChartRendersBloodMeridian(t *testing.T) {
 	if !slices.ContainsFunc(volumes, func(v any) bool { return dig(v, "persistentVolumeClaim", "claimName") == "blood-meridian" }) {
 		t.Errorf("blood-meridian volumes %v lack its PVC", volumes)
 	}
-	for _, probe := range []string{"livenessProbe", "readinessProbe"} {
+	for _, probe := range []string{"startupProbe", "livenessProbe", "readinessProbe"} {
 		if p := dig(app, probe, "httpGet", "path"); p != "/health" {
 			t.Errorf("blood-meridian %s path %v, want /health", probe, p)
 		}
+	}
+	// A slow start must not trip liveness, and a slow /health under load must
+	// not restart it (a restart drops every warm session).
+	if n, _ := dig(app, "startupProbe", "failureThreshold").(int); n < 30 {
+		t.Errorf("blood-meridian startupProbe failureThreshold %v, want at least 30", dig(app, "startupProbe", "failureThreshold"))
+	}
+	if s, _ := dig(app, "livenessProbe", "timeoutSeconds").(int); s < 5 {
+		t.Errorf("blood-meridian livenessProbe timeoutSeconds %v, want at least 5", dig(app, "livenessProbe", "timeoutSeconds"))
+	}
+	if n, _ := dig(app, "livenessProbe", "failureThreshold").(int); n < 6 {
+		t.Errorf("blood-meridian livenessProbe failureThreshold %v, want at least 6", dig(app, "livenessProbe", "failureThreshold"))
 	}
 
 	env := containerEnv(app)

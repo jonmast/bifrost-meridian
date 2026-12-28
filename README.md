@@ -41,7 +41,7 @@ scripts/check.sh --help           # what each part runs
 | `client-shared`, `client-plugin`, `pi-extension` | `bun install --frozen-lockfile` at the root, then typecheck and `bun test ./src` in the package | bun |
 | `node` | the Meridian retention sweep and patch tests (`node --test`) | node |
 | `quota` | `GOWORK=off go vet` and `go test` in `quota-service/` | go, Docker |
-| `blood-meridian` | `blood check`, `blood test` and `blood build` in `blood-meridian/`, through `blood-meridian/scripts/blood`, which installs the pinned Blood release on first use. Not in CI yet | curl, git, clang and ld.lld (Clang 16+), network on first use |
+| `blood-meridian` | `blood check`, `blood test` and `blood build` in `blood-meridian/`, through `blood-meridian/scripts/blood`, which installs the pinned Blood release on first use. CI runs it on Ubuntu 24.04 with apt's `clang-19` and `lld-19` | curl, git, clang and ld.lld (Clang 16+), network on first use |
 | `images` | builds `bifrost-meridian:dev`, `ghcr.io/jonmast/meridian:dev`, `ghcr.io/jonmast/blood-meridian:dev` and `ghcr.io/jonmast/quota-service:dev`; `scripts/smoke-test.sh`, `scripts/smoke-test-meridian.sh`, `scripts/smoke-test-blood-meridian.sh`, `scripts/check-chart.sh` | Docker, curl, helm, kubeconform, mikefarah yq v4, the submodule, network (`bifrost-version.sh` asks GitHub for the tag; the Blood Meridian image fetches Blood and the Claude Code CLI) |
 | `e2e` | `helm dependency build`, then `go test -tags e2e` in `e2e/` against `$E2E_IMAGE` | go, Docker, helm |
 

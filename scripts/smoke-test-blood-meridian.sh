@@ -2,7 +2,8 @@
 # Boot a Blood Meridian image with its scripted fake Claude Code CLI
 # (blood-meridian/testdata/fake-claude) mounted over /usr/local/bin/claude, the
 # image's BLOOD_MERIDIAN_CLAUDE_PATH, and check:
-#   - /health answers 200 without auth, and /v1/models wants MERIDIAN_API_KEY
+#   - /health answers 200 without auth; /v1/models and /telemetry/{requests,logs}
+#     want MERIDIAN_API_KEY
 #   - a streamed /v1/messages round trip with a session header
 #   - the env each CLI process gets: subagent requests (x-meridian-source
 #     subagent-*, x-opencode-agent-mode) and compaction (fork-compaction) get
@@ -81,6 +82,11 @@ status 401 "GET /v1/models with a wrong key" -H "x-api-key: wrong" "$base/v1/mod
 status 200 "GET /v1/models with x-api-key" -H "x-api-key: $key" "$base/v1/models"
 grep -q '"type":"model"' "$out/body" || fail "/v1/models lists no models: $(head -c 300 "$out/body")"
 status 200 "GET /v1/models with Authorization: Bearer" -H "Authorization: Bearer $key" "$base/v1/models"
+for path in /telemetry/requests /telemetry/logs; do
+	status 401 "GET $path without a key" "$base$path"
+	status 200 "GET $path with x-api-key" -H "x-api-key: $key" "$base$path"
+	head -c 1 "$out/body" | grep -q '\[' || fail "$path is not a JSON array: $(head -c 300 "$out/body")"
+done
 
 # Usage: messages <stream: true|false> <text> [header]...
 messages() {

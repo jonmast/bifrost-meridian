@@ -69,10 +69,33 @@ Umbrella chart for the stack. It deploys the Gateway, Meridian, optionally Blood
 
 - `ghcr.io/jonmast/blood-meridian:dev` (stamped at release), a 1-replica `Recreate` Deployment behind a ClusterIP Service `blood-meridian` on port 3456, with no Ingress, and its own 1Gi RWO PVC `blood-meridian` at `$HOME` (`/home/claude`), deleted with the release.
 - The same `MERIDIAN_PROFILES` (from `meridian-claude-token`) and `MERIDIAN_API_KEY` (from `meridian-api-key`) as Meridian, and `MERIDIAN_RETENTION_DAYS=30`. Retention is built in, so there is no sidecar. No `MERIDIAN_PLUGINS`: the scrubs are built in too. `MERIDIAN_MAX_CONCURRENT` is unset (10), so at most 10 Claude Code processes stay warm.
-- Liveness and readiness on `GET /health`. `terminationGracePeriodSeconds: 45`, above its 30 s drain of in-flight turns.
+- Startup, liveness and readiness probes on `GET /health`. The startup probe allows 60 s (30 × 2 s); liveness restarts it only after 6 misses of 5 s, since a restart drops every warm session. `terminationGracePeriodSeconds: 45`, above its 30 s drain of in-flight turns.
 - Requests 100m CPU and 1Gi memory, limit 5Gi: the server is about 5 MB and each warm Claude Code process about 200 MB.
 
-`anthropicUpstream` (`meridian` or `bloodMeridian`) picks the pods the `anthropic-upstream` Service selects. The Gateway's `anthropic` provider and Sextant's telemetry reads both call that Service, so switching, and switching back, is this one value: no pod restarts. The chart won't render `anthropicUpstream` naming a component that isn't enabled. Before switching, note that Blood Meridian answers `400` to a request without a session id, which Hermes doesn't send today.
+`anthropicUpstream` (`meridian` or `bloodMeridian`) picks the pods the `anthropic-upstream` Service selects. The Gateway's `anthropic` provider and Sextant's telemetry reads both call that Service. The chart won't render `anthropicUpstream` naming a component that isn't enabled.
+
+**A switch isn't immediate.** The Service's selector changes at once, but clients keep their open connections: Bifrost reuses an upstream connection for up to about 5 minutes and Sextant's Go client for about 90 s. So after changing `anthropicUpstream`, restart both:
+
+```sh
+kubectl -n bifrost rollout restart deployment/bifrost-meridian deployment/quota-service
+```
+
+(`bifrost-meridian` is the Gateway's Deployment, named after the release.) Without the restarts, expect up to about 5 minutes of mixed routing, with replays and prompt cache misses as sessions move between the two. Streams already running finish on the pod that started them either way.
+
+**Restarts are outages.** Blood Meridian is one replica with `Recreate` and an RWO PVC, so once it serves traffic, any restart of its pod (a new image, a values change to it, a node drain) stops it before the new pod starts. Requests fail until the new pod is Ready, and every session replays or forks from disk once afterwards. Meridian has the same shape.
+
+**Switching to Blood Meridian:**
+
+0. Make the `blood-meridian` GHCR package public once, after the first release that ships it ([runbook](../../docs/runbooks/release.md#one-time-make-the-packages-public)).
+1. Set `bloodMeridian.enabled: true` and deploy. Wait until `blood-meridian` is Ready (`kubectl -n bifrost rollout status deployment/blood-meridian`). Nothing calls it yet.
+2. Make sure Hermes sends `x-session-id`: Blood Meridian answers `400` to a request without a session id.
+3. Set `anthropicUpstream: bloodMeridian`, deploy, and restart the Gateway and Sextant as above.
+
+**Rolling back:** set `anthropicUpstream: meridian`, deploy, and restart the Gateway and Sextant. Meridian kept running, so it serves at once.
+
+**Turning it off** (`bloodMeridian.enabled: false`) deletes its Deployment and its PVC, with every transcript on it. Switch back to Meridian first; the chart refuses to render the switch naming a disabled component anyway.
+
+**Sextant's telemetry** reads the request and log history of whichever Upstream `anthropic-upstream` selects. After a switch it sees Blood Meridian's in-memory buffers (the last 1000 requests and 500 log entries since its pod started), not Meridian's history, and the same in reverse on rollback.
 
 ## Pocket ID sign-in Plugin
 

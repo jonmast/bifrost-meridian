@@ -152,6 +152,7 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ${{ env.BLOOD_MERIDIAN_IMAGE }}:${{ needs.version.outputs.version }}
+          cache-from: type=gha,scope=blood-meridian
 
   chart:
     needs: [version, gateway-image, quota-image, meridian-image, blood-meridian-image]

@@ -440,7 +440,19 @@ bloodMeridian:
           ports:
             - name: http
               containerPort: 3456
+          # A busy reactor may answer /health slowly: liveness allows 6 misses of
+          # 5 s before a restart, which would cost every warm session.
           probes:
+            startup:
+              enabled: true
+              custom: true
+              spec:
+                httpGet:
+                  path: /health
+                  port: 3456
+                periodSeconds: 2
+                timeoutSeconds: 3
+                failureThreshold: 30
             liveness:
               enabled: true
               custom: true
@@ -448,6 +460,8 @@ bloodMeridian:
                 httpGet:
                   path: /health
                   port: 3456
+                timeoutSeconds: 5
+                failureThreshold: 6
             readiness:
               enabled: true
               custom: true
@@ -455,6 +469,7 @@ bloodMeridian:
                 httpGet:
                   path: /health
                   port: 3456
+                timeoutSeconds: 3
           # The server itself is ~5 MB; each warm Claude Code process ~200 MB,
           # at most max(8, MERIDIAN_MAX_CONCURRENT) = 10 of them.
           resources:

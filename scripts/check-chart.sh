@@ -280,6 +280,9 @@ for pair in \
 	'.template.spec.containers[0].ports[] | .name + "=" + (.containerPort | tostring):http=3456' \
 	'.template.spec.containers[0].livenessProbe.httpGet | .path + "=" + (.port | tostring):/health=3456' \
 	'.template.spec.containers[0].readinessProbe.httpGet | .path + "=" + (.port | tostring):/health=3456' \
+	'.template.spec.containers[0].startupProbe.httpGet | .path + "=" + (.port | tostring):/health=3456' \
+	'.template.spec.containers[0].startupProbe | (.failureThreshold * (.periodSeconds // 10)) >= 60:true' \
+	'.template.spec.containers[0].livenessProbe | (.failureThreshold // 3) * (.timeoutSeconds // 1) >= 30:true' \
 	'.template.spec.containers[0].volumeMounts[] | .name + "=" + .mountPath:home=/home/claude' \
 	'.template.spec.volumes[] | .name + "=" + .persistentVolumeClaim.claimName:home=blood-meridian'; do
 	path=${pair%%:*}
