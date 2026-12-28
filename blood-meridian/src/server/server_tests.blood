@@ -60,7 +60,7 @@ test "/health and / answer without the key" {
         let body = res.body_text()?
         assert body.contains(r#""status":"healthy""#) && body.contains(r#""mode":"passthrough""#)
         assert body.contains(r#""claudeExecutable":{"path":"/usr/local/bin/claude","source":"default"}"#)
-        assert body.contains(r#""processes":{"warm":0,"busy":0,"parked":0,"idle":0,"slots":2}"#)
+        assert body.contains(r#""processes":{"warm":0,"busy":0,"parked":0,"idle":0,"slots":2,"lanesPerSession":4}"#)
         assert http.call_exchange(http.TestReq.get("/")).status == 200
     }
 }

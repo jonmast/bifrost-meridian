@@ -88,7 +88,7 @@ kubectl -n bifrost rollout restart deployment/bifrost-meridian deployment/quota-
 
 0. Make the `blood-meridian` GHCR package public once, after the first release that ships it ([runbook](../../docs/runbooks/release.md#one-time-make-the-packages-public)).
 1. Set `bloodMeridian.enabled: true` and deploy. Wait until `blood-meridian` is Ready (`kubectl -n bifrost rollout status deployment/blood-meridian`). Nothing calls it yet.
-2. Make sure Hermes sends `x-session-id`: Blood Meridian answers `400` to a request without a session id.
+2. Make sure Hermes sends a session id: set `session_affinity_header: x-session-id` on its `bifrost-claude` provider entry (in every profile's `config.yaml` and the k8s-conf seed). Blood Meridian answers `400` to a request without one. Hermes's delegates and side calls share that id; Blood Meridian runs each on a lane of its own.
 3. Set `anthropicUpstream: bloodMeridian`, deploy, and restart the Gateway and Sextant as above.
 
 **Rolling back:** set `anthropicUpstream: meridian`, deploy, and restart the Gateway and Sextant. Meridian kept running, so it serves at once.

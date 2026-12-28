@@ -48,8 +48,12 @@ Sextant, the standalone service that keeps history the Gateway and Upstreams don
 _Avoid_: Quota Service (its old name), quota plugin
 
 **Session**:
-A client's conversation, identified by the client's own session ID (an OpenCode session). A subagent runs in its own Session, linked to the Session that spawned it. Not Meridian's or Blood Meridian's internal Claude Code session.
+A client's conversation, identified by the client's own session ID (an OpenCode session). A subagent runs in its own Session, linked to the Session that spawned it. Some clients (Hermes, Claude Code) send one Session ID for a conversation together with its subagents and side calls; Blood Meridian runs each conversation within it on its own **Lane**. Not Meridian's or Blood Meridian's internal Claude Code session.
 _Avoid_: conversation, thread
+
+**Lane**:
+One conversation within a **Session** in Blood Meridian, on its own Claude Code process: a request continues the Lane whose last request and reply it repeats, else starts a new one. A Session holds up to `BLOOD_MERIDIAN_LANES_PER_SESSION` Lanes.
+_Avoid_: sub-session, slot (a slot is the pool's place for any process)
 
 **Detached one-shot**:
 A Claude request that belongs to no **Session**: a client's side call, such as OpenCode's title or summary, sent without a Session ID. It is answered once and nothing carries over from it.

@@ -79,14 +79,19 @@ pub shareable service Flights {
     fn enqueue(session: str, stream: bool, limit: u64) -> Option<u64>
     /// The request started, failed or left.
     fn leave(ticket: u64)
-    /// Whether no older request of the same session waits.
+    /// Whether no older request of the same session goes first (`head_of_session`).
     fn may_try(ticket: u64) -> bool
+    /// Whether an older request of the same session is blocked on `lane` (`CAP_LANE` or
+    /// `SLOT_LANE` for the waits that hold back new lanes).
+    fn behind(ticket: u64, lane: u64) -> bool
     /// A permit, if one is free and no older request that could use it waits for one.
     fn reserve(ticket: u64, max: u64) -> bool
     /// Gives back a permit (from a waiting request when `ticket` names one).
     fn release(ticket: u64)
-    /// The waiting request found its session mid-turn: it waits without a permit.
-    fn set_blocked(ticket: u64, blocked: bool)
+    /// The waiting request is blocked on `lane` (a lane, `CAP_LANE` or `SLOT_LANE`), giving back
+    /// its permit unless `keep_permit` (a real `Full`): one step, so no other waiter sees it in
+    /// between. Returns the version before and after.
+    fn block(ticket: u64, lane: u64, keep_permit: bool) -> (u64, u64)
     fn permits() -> u64
     /// Requests waiting, and of them streams (which the ticker wakes).
     fn waiting() -> u64
@@ -107,9 +112,17 @@ pub struct Waiter {
     pub session: str,
     pub stream: bool,
     pub has_permit: bool = false,
-    /// Its session was mid-turn on its last try: it doesn't claim a permit meanwhile.
+    /// Its last try was refused for its session's sake: a lane mid-turn, the session's lane cap
+    /// (both without a permit meanwhile), or no free slot (holding its permit).
     pub blocked: bool = false,
+    /// What it waits for when blocked: a lane, `CAP_LANE` or `SLOT_LANE`.
+    pub lane: u64 = 0,
 }
+
+/// A waiter blocked on its session's lane cap.
+pub const CAP_LANE: u64 = 0
+/// A waiter blocked on a full pool (it keeps its permit), or behind one (it doesn't).
+pub const SLOT_LANE: u64 = blood_meridian.cc.SLOT_WAIT
 
 /// The waiting requests in arrival order, and the `MERIDIAN_MAX_CONCURRENT` permits in use (by
 /// waiting and running requests alike).
@@ -133,14 +146,33 @@ pub fn wq_leave(mut q: WaitQueue, ticket: u64) {
     if q.waiters.len() != before { q.version += 1 }
 }
 
-/// Whether `w`, among the waiters before it, is the oldest of its session.
+/// Whether `w` may go before the older waiters of its session. An older one that isn't blocked (it
+/// hasn't tried yet, or waits for a permit) goes first; one blocked on a lane, the lane cap or a
+/// slot holds back only the waiters blocked on the same, so a continuation of another lane may
+/// try. Requests that would start a lane yield to the cap and slot waiters through
+/// `TurnRequest.behind_cap` and `behind_slot`.
 priv fn head_of_session(q: WaitQueue, w: Waiter) -> bool {
     if w.session.is_empty() { return true }
     for o in q.waiters {
         if o.ticket >= w.ticket { break }
-        if o.session == w.session { return false }
+        if o.session != w.session { continue }
+        if !o.blocked || (w.blocked && o.lane == w.lane) { return false }
     }
     true
+}
+
+/// Whether an older waiter of `ticket`'s session is blocked on `lane`.
+pub fn wq_behind(q: WaitQueue, ticket: u64, lane: u64) -> bool {
+    let session: str = ""
+    for w in q.waiters {
+        if w.ticket == ticket { session = w.session.clone() }
+    }
+    if session.is_empty() { return false }
+    for o in q.waiters {
+        if o.ticket >= ticket { break }
+        if o.session == session && o.blocked && o.lane == lane { return true }
+    }
+    false
 }
 
 pub fn wq_may_try(q: WaitQueue, ticket: u64) -> bool {
@@ -173,10 +205,33 @@ pub fn wq_release(mut q: WaitQueue, ticket: u64) {
     q.version += 1
 }
 
-pub fn wq_set_blocked(mut q: WaitQueue, ticket: u64, blocked: bool) {
+/// Blocks `ticket` on `lane`, giving back its permit unless `keep_permit`. The version moves
+/// whenever a permit comes back or what the waiter waits for changes, so a waiter that read the old
+/// state tries again. Returns the version before and after.
+pub fn wq_block(mut q: WaitQueue, ticket: u64, lane: u64, keep_permit: bool) -> (u64, u64) {
+    let before = q.version
+    let changed = false
     for w in mut q.waiters {
-        if w.ticket == ticket { w.blocked = blocked }
+        if w.ticket != ticket { continue }
+        if !w.blocked || w.lane != lane { changed = true }
+        w.blocked = true
+        w.lane = lane
+        if w.has_permit && !keep_permit {
+            w.has_permit = false
+            if q.permits > 0 { q.permits -= 1 }
+            changed = true
+        }
     }
+    if changed { q.version += 1 }
+    (before, q.version)
+}
+
+/// The version a waiter records after a try that started from version `start`: the version after
+/// its own bump (`own`: before, after) when nobody else moved it first, else `start`, so a change
+/// someone else made during the try isn't absorbed and the waiter tries once more.
+pub fn version_seen(start: u64, own: Option<(u64, u64)>) -> u64 {
+    if own is .Some((before, after)) && before == start { return after }
+    start
 }
 
 pub fn new_entries() -> std.sync.Mutex<Map<u64, Entry>> {
@@ -287,8 +342,12 @@ pub layer Flights.Memory: Flights {
         queue.with { mut q => wq_release(mut q, ticket) }
     }
 
-    fn set_blocked(ticket: u64, blocked: bool) {
-        queue.with { mut q => wq_set_blocked(mut q, ticket, blocked) }
+    fn behind(ticket: u64, lane: u64) -> bool {
+        queue.with { mut q => wq_behind(q, ticket, lane) }
+    }
+
+    fn block(ticket: u64, lane: u64, keep_permit: bool) -> (u64, u64) {
+        queue.with { mut q => wq_block(mut q, ticket, lane, keep_permit) }
     }
 
     fn permits() -> u64 {
@@ -438,10 +497,12 @@ pub enum Step {
     Fail { failure: blood_meridian.api.Failure },
 }
 
-/// Tries to take a permit and start the request's turn, first come first served: only the oldest
-/// waiter of a session tries, and a permit goes to the oldest waiter that can use it. A request
-/// whose session is mid-turn gives its permit back while it waits. Past its deadline it is
-/// refused. Nothing is tried while nothing has changed since the last try.
+/// Tries to take a permit and start the request's turn, first come first served: within a session
+/// per lane (`head_of_session`), and a permit goes to the oldest waiter that can use it. A request
+/// whose lane is mid-turn, whose session is at its lane cap, or which is behind an older slot
+/// waiter gives its permit back while it waits; one that found no free slot keeps it. Past its
+/// deadline it is refused. Nothing is tried while nothing has changed since the last try
+/// (`version_seen`).
 priv fn try_start(mut f: Flight) -> Step needs { blood_meridian.cc.Pool, Flights, Bell, std.sys.Clock } {
     let .Some(q) = std.mem.replace(mut f.queued, .None) else { return .Wait }
     let now = std.sys.Clock.now()
@@ -454,22 +515,27 @@ priv fn try_start(mut f: Flight) -> Step needs { blood_meridian.cc.Pool, Flights
     }
     q.tried = true
     q.last_gen = gen
+    let own: Option<(u64, u64)> = .None
     if Flights.may_try(q.ticket) {
-        Flights.set_blocked(q.ticket, false)
         if !f.permit { f.permit = Flights.reserve(q.ticket, q.max_concurrent) }
         if f.permit {
+            q.req.behind_cap = Flights.behind(q.ticket, CAP_LANE)
+            q.req.behind_slot = Flights.behind(q.ticket, SLOT_LANE)
             match blood_meridian.cc.Pool.acquire_prepared(q.req, q.msgs, q.hashes) {
                 .Started { turn, slot, route } => {
                     Flights.leave(q.ticket)
                     f.queued = .Some(q)
                     return .Started { turn, slot, route }
                 },
-                .SessionBusy => {
+                .SessionBusy { lane } => {
                     f.permit = false
-                    release_permit(q.ticket)
-                    Flights.set_blocked(q.ticket, true)
+                    own = .Some(Flights.block(q.ticket, lane, false))
+                    Bell.ring()
                 },
-                .Full => {},
+                .Full => {
+                    own = .Some(Flights.block(q.ticket, SLOT_LANE, true))
+                    Bell.ring()
+                },
                 .Invalid { reason } => {
                     f.permit = false
                     release_permit(q.ticket)
@@ -485,10 +551,10 @@ priv fn try_start(mut f: Flight) -> Step needs { blood_meridian.cc.Pool, Flights
             }
         }
     }
-    // Our own release doesn't count as a change.
-    q.last_version = Flights.version()
+    // Our own block doesn't count as a change; anyone else's does.
+    q.last_version = version_seen(version, own)
     if late {
-        let what = if f.permit { "a free Claude Code process or this session's running turn" } else { "this session's running turn or a MERIDIAN_MAX_CONCURRENT permit" }
+        let what = if f.permit { "a free Claude Code process or this session's running turn" } else { "this session's running turn, a free lane or a MERIDIAN_MAX_CONCURRENT permit" }
         if f.permit {
             f.permit = false
             release_permit(q.ticket)
@@ -527,7 +593,9 @@ pub fn queue_ticker() needs { blood_meridian.cc.Pool, Flights, Bell, std.sys.Clo
 priv fn begin_turn(mut f: Flight, turn: u64, slot: u64, route: blood_meridian.cc.Route) needs { blood_meridian.cc.Pool, Flights, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Stdio } {
     let now = std.sys.Clock.now()
     let .Some(q) = std.mem.replace(mut f.queued, .None) else { return }
-    let sid = if blood_meridian.cc.Pool.slot_info(slot) is .Some(info) { info.session_id } else { "" }
+    let info: Option<blood_meridian.cc.SlotInfo> = blood_meridian.cc.Pool.slot_info(slot)
+    let sid: str = if info is .Some(x) { x.session_id.clone() } else { "" }
+    let lane: u64 = if info is .Some(x) { x.lane } else { 0 }
     f.row.sdk_session_id = if sid.is_empty() { .None } else { .Some(sid.clone()) }
     let (resume, lineage) = lineage_of(route)
     f.row.is_resume = resume
@@ -538,7 +606,7 @@ priv fn begin_turn(mut f: Flight, turn: u64, slot: u64, route: blood_meridian.cc
     f.turn = turn
     f.started_ns = now
     f.last_write_ns = now
-    log_request(q.max_concurrent, q.plan, f.stream, q.message_count, f.row, route, sid, (now - f.arrival_ns) / 1_000_000)
+    log_request(q.max_concurrent, q.plan, f.stream, q.message_count, f.row, route, sid, lane, (now - f.arrival_ns) / 1_000_000)
 }
 
 /// Runs one Messages request on a worker (or inline, without a worker lane).
@@ -672,7 +740,7 @@ pub fn route_name(route: blood_meridian.cc.Route) -> str {
 }
 
 /// Meridian's request line, on stderr and as a `session` log entry.
-priv fn log_request(max_concurrent: u64, plan: blood_meridian.adapt.Plan, stream: bool, message_count: u64, row: blood_meridian.telemetry.RequestMetric, route: blood_meridian.cc.Route, sid: str, wait_ms: u64) needs { Flights, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Stdio } {
+priv fn log_request(max_concurrent: u64, plan: blood_meridian.adapt.Plan, stream: bool, message_count: u64, row: blood_meridian.telemetry.RequestMetric, route: blood_meridian.cc.Route, sid: str, lane: u64, wait_ms: u64) needs { Flights, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Stdio } {
     let line = "${row.request_id} adapter=${plan.adapter.name()}"
     if plan.source is .Some(s) { line.push(" source=$s") }
     line.push(" profile=${plan.spec.profile_id} model=${plan.spec.model} stream=$stream tools=${plan.tool_count}")
@@ -680,7 +748,8 @@ priv fn log_request(max_concurrent: u64, plan: blood_meridian.adapt.Plan, stream
     let session = if route is .Continued | .Forked { short } else { "new" }
     line.push(" lineage=${row.lineage_type ?? "new"} session=$session route=${route_name(route)}")
     if plan.agent_mode is .Some(m) { line.push(" agent=$m") }
-    line.push(" key=${plan.session.key} sdkActive=${Flights.permits()}/$max_concurrent sdkQueued=${Flights.waiting()} sessionWait=${wait_ms}ms msgCount=$message_count")
+    let key = if lane > 0 { "${plan.session.key}/$lane" } else { plan.session.key.clone() }
+    line.push(" key=$key sdkActive=${Flights.permits()}/$max_concurrent sdkQueued=${Flights.waiting()} sessionWait=${wait_ms}ms msgCount=$message_count")
     std.sys.Stdio.eprintln("[PROXY] $line")
     blood_meridian.telemetry.log(.Info, .Session, .Some(row.request_id.clone()), line)
 }

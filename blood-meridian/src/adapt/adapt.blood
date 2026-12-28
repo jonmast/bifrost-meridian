@@ -11,7 +11,7 @@ pub const VALID_EFFORTS: [str; 5] = ["low", "medium", "high", "xhigh", "max"]
 pub const THINKING_DISPLAYS: [str; 3] = ["summarized", "omitted", "highlights"]
 /// OpenCode's tools that stay loaded when the rest defer behind ToolSearch.
 pub const CORE_TOOLS: [str; 6] = ["read", "write", "edit", "bash", "glob", "grep"]
-pub const MISSING_SESSION: str = "A session id is required: send x-opencode-session (OpenCode), x-session-affinity, or x-session-id (Pi may send metadata.user_id.session_id instead)"
+pub const MISSING_SESSION: str = "A session id is required: send x-session-id, x-session-affinity, x-opencode-session (OpenCode) or x-claude-code-session-id, or metadata.user_id.session_id"
 pub const BAD_SESSION: str = "The session id must be 1 to 256 printable ASCII characters without spaces"
 
 @derive(Copy, Eq, Show)
@@ -48,8 +48,8 @@ pub fn Headers.get(h: Headers, name: str) -> Option<str> {
 }
 
 /// Meridian's `detectAdapter`, for the adapters this stack uses: `x-meridian-agent`, then OpenCode's
-/// session header or user agent, then Pi's user agent, then `x-session-affinity` (OpenCode's
-/// fallback); anything else is generic.
+/// session header or user agent, then Pi's user agent; anything else is generic. Unlike Meridian,
+/// `x-session-affinity` alone doesn't mean OpenCode: Hermes and other clients send it too.
 pub fn detect(h: Headers) -> Adapter {
     let agent = std.text.lower(h.get("x-meridian-agent") ?? "")
     if agent == "pi" { return .Pi }
@@ -58,7 +58,6 @@ pub fn detect(h: Headers) -> Adapter {
     let ua = h.get("user-agent") ?? ""
     if ua.starts_with("opencode/") { return .OpenCode }
     if is_pi_user_agent(ua) { return .Pi }
-    if h.get("x-session-affinity").is_some() { return .OpenCode }
     .Generic
 }
 
@@ -115,9 +114,9 @@ pub fn session_key(a: Adapter, h: Headers, metadata_session: Option<str>) -> Ses
             } else { .None }
         },
         .Pi => either(h.get("x-session-affinity"), metadata_session.clone()),
-        // Detection only makes a request generic when it has neither x-session-affinity nor
-        // x-opencode-session, so x-session-id is its one header.
-        .Generic => h.get("x-session-id"),
+        // The first of these: what Hermes (`session_affinity_header`), OpenCode, Pi and Claude Code
+        // send as their conversation-wide id.
+        .Generic => either(either(h.get("x-session-id"), h.get("x-session-affinity")), either(h.get("x-claude-code-session-id"), metadata_session.clone())),
     }
     let .Some(raw_key) = base else {
         if source.starts_with("subagent-") { return SessionKey { key: "", detached: true } }
