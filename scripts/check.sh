@@ -4,6 +4,7 @@
 #
 # Usage: scripts/check.sh [part...]
 #   bifrost-tags   tag selection tests for make bump-bifrost
+#   ci-changes     tests of the filter that picks CI's checks for a PR
 #   plugins        Plugins module tests and the dependency drift check
 #   client-shared  typecheck and tests of the code both Client Plugins bundle
 #   client-plugin  OpenCode Client Plugin typecheck and tests
@@ -24,7 +25,7 @@
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-fast="bifrost-tags plugins client-shared client-plugin pi-extension node quota blood-meridian"
+fast="bifrost-tags ci-changes plugins client-shared client-plugin pi-extension node quota blood-meridian"
 every="$fast images e2e"
 
 case "${1:-}" in
@@ -40,6 +41,7 @@ tools=""
 for part in "$@"; do
 	case "$part" in
 	bifrost-tags) ;;
+	ci-changes) tools="$tools git" ;;
 	plugins) tools="$tools go git" ;;
 	client-shared | client-plugin | pi-extension) tools="$tools bun" ;;
 	node) tools="$tools node" ;;
@@ -94,6 +96,9 @@ run_part() {
 	case "$1" in
 	bifrost-tags)
 		"$root/scripts/latest-bifrost-tag.test.sh"
+		;;
+	ci-changes)
+		"$root/scripts/ci-changes.test.sh"
 		;;
 	plugins)
 		need_submodule

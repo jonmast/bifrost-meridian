@@ -25,6 +25,8 @@ env:
 jobs:
   shared-checks:
     uses: ./.github/workflows/shared-checks.yml
+    with:
+      all: true
 
   version:
     runs-on: ubuntu-latest
@@ -73,7 +75,9 @@ jobs:
           push: true
           tags: ${{ env.GATEWAY_IMAGE }}:${{ needs.version.outputs.version }}
           build-args: BIFROST_VERSION=${{ needs.version.outputs.bifrost }}
-          cache-from: type=gha
+          # Reuses the layers shared-checks just built and cached, so the
+          # image is built once.
+          cache-from: type=gha,scope=gateway
 
   quota-image:
     needs: [shared-checks, version]
@@ -100,6 +104,7 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ${{ env.QUOTA_IMAGE }}:${{ needs.version.outputs.version }}
+          cache-from: type=gha,scope=quota-service
 
   meridian-image:
     needs: [shared-checks, version]

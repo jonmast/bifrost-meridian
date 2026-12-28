@@ -15,14 +15,14 @@ Nothing is committed. `main` keeps `version: 0.0.0` and the `dev` image tag, and
 
 ## Steps
 
-1. Make sure `main` is green and the `bifrost/` submodule is at a stable `transports/vX.Y.Z` tag (the release fails otherwise).
+1. Make sure the PRs merged since the last release passed CI and the `bifrost/` submodule is at a stable `transports/vX.Y.Z` tag (the release fails otherwise). Merges to `main` don't run CI; to check `main` itself, run CI there with `gh workflow run ci.yml --ref main`. If the last merge changed the Gateway image's inputs, wait for its Main cache run on `main` to finish, or the release's Gateway check takes ~16 min longer.
 2. Pick the version (see below) and push a signed tag on `main`:
 
    ```sh
    git tag -s v1.4.0 -m v1.4.0 origin/main && git push origin v1.4.0
    ```
 
-3. Watch the Release workflow. It runs the shared checks, pushes the images, stamps, checks and pushes the chart, stamps, builds and publishes the Client Plugin and the Pi extension, then creates the GitHub Release and writes its notes.
+3. Watch the Release workflow. It runs every shared check, whatever changed, pushes the images, stamps, checks and pushes the chart, stamps, builds and publishes the Client Plugin and the Pi extension, then creates the GitHub Release and writes its notes.
 4. Bump the chart version in `k8s-conf`.
 
 A failed release can be retried by re-running the workflow. A re-run skips publishing an npm package version that already exists. Don't reuse a version once its image, chart or npm package has been pushed; cut the next patch instead.

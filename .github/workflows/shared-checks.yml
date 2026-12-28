@@ -6,25 +6,87 @@ name: Shared checks
 # Independent jobs run in parallel, so the checks take as long as the slowest
 # job (the Gateway's, which ends with E2E). Each job builds at most one image,
 # which keeps it within the runner's disk.
+#
+# On a PR, the changes job runs only the checks the PR's files need
+# (scripts/ci-changes.sh); a skipped job counts as passed. With `all`, every
+# check runs.
+#
+# Image layers go to the GitHub Actions cache, one scope per image. A run reads
+# its own ref's caches and main's; main-cache.yml writes main's.
 on:
   workflow_call:
+    inputs:
+      all:
+        description: Run every check, whatever changed.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.filter.outputs.tags }}
+      plugins: ${{ steps.filter.outputs.plugins }}
+      clients: ${{ steps.filter.outputs.clients }}
+      node: ${{ steps.filter.outputs.node }}
+      gateway: ${{ steps.filter.outputs.gateway }}
+      meridian: ${{ steps.filter.outputs.meridian }}
+      blood-meridian: ${{ steps.filter.outputs.blood-meridian }}
+      quota: ${{ steps.filter.outputs.quota }}
+    steps:
+      # A PR checks out its merge commit; depth 2 brings its first parent, the base.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Test the change filter
+        run: scripts/check.sh ci-changes
+
+      # A missing output would skip its jobs and pass, so the step fails
+      # unless every group got a line.
+      - name: Pick checks
+        id: filter
+        shell: bash
+        env:
+          ALL: ${{ inputs.all || github.event_name != 'pull_request' }}
+        run: |
+          set -euo pipefail
+          out=$(mktemp)
+          if [ "$ALL" = true ]; then
+            scripts/ci-changes.sh --all >"$out"
+          else
+            scripts/ci-changes.sh --diff HEAD^1 HEAD >"$out"
+          fi
+          cat "$out"
+          for group in tags plugins clients node gateway meridian blood-meridian quota; do
+            grep -Eqx "$group=(true|false)" "$out" || {
+              echo "::error::ci-changes.sh printed no $group= line"
+              exit 1
+            }
+          done
+          cat "$out" >>"$GITHUB_OUTPUT"
+
   # Test steps run scripts/check.sh parts, so local runs match CI.
   unit:
+    needs: changes
+    if: >-
+      needs.changes.outputs.tags == 'true' || needs.changes.outputs.plugins == 'true' ||
+      needs.changes.outputs.clients == 'true' || needs.changes.outputs.node == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: true
+          submodules: ${{ needs.changes.outputs.plugins == 'true' }}
 
       - name: Test Bifrost bump tag selection
+        if: needs.changes.outputs.tags == 'true'
         run: scripts/check.sh bifrost-tags
 
       - uses: actions/setup-go@v5
+        if: needs.changes.outputs.plugins == 'true'
         with:
           go-version-file: go.work
           cache-dependency-path: |
@@ -32,19 +94,25 @@ jobs:
             bifrost/transports/go.sum
 
       - name: Test Plugins module and check dependency drift
+        if: needs.changes.outputs.plugins == 'true'
         run: scripts/check.sh plugins
 
       - uses: oven-sh/setup-bun@v2
+        if: needs.changes.outputs.clients == 'true'
         with:
           bun-version: 1.3.13
 
       - name: Test Client Plugins and their shared code
+        if: needs.changes.outputs.clients == 'true'
         run: scripts/check.sh client-shared client-plugin pi-extension
 
       - name: Test Meridian retention sweep and patch
+        if: needs.changes.outputs.node == 'true'
         run: scripts/check.sh node
 
   gateway:
+    needs: changes
+    if: needs.changes.outputs.gateway == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -69,8 +137,9 @@ jobs:
           push: false
           tags: bifrost-meridian:ci
           build-args: BIFROST_VERSION=${{ steps.bifrost.outputs.version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # mode=max keeps the UI and Go builder stages, the slow part.
+          cache-from: type=gha,scope=gateway
+          cache-to: type=gha,mode=max,scope=gateway
 
       - name: Smoke test Plugins
         run: scripts/smoke-test.sh bifrost-meridian:ci
@@ -90,9 +159,12 @@ jobs:
           yq --version | grep -q mikefarah || { echo "check-chart.sh needs mikefarah yq v4"; exit 1; }
           scripts/check-chart.sh bifrost-meridian:ci charts/bifrost-meridian/ci/plugins-values.yaml
 
+      # Go from go.work, not e2e/go.mod: an older Go would fetch go.work's
+      # toolchain into the module cache first, and the cache restore then
+      # fails on the files it finds there.
       - uses: actions/setup-go@v5
         with:
-          go-version-file: e2e/go.mod
+          go-version-file: go.work
           cache-dependency-path: e2e/go.sum
 
       - name: E2E tests
@@ -103,6 +175,8 @@ jobs:
           scripts/check.sh e2e
 
   meridian:
+    needs: changes
+    if: needs.changes.outputs.meridian == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -110,6 +184,8 @@ jobs:
       - uses: docker/setup-buildx-action@v3
 
       # Fails if the patch anchor is gone, e.g. on a Renovate Meridian bump.
+      # No layer cache: it would hold upstream's ~2 GB image, which ghcr.io
+      # serves as fast, and the patches take seconds.
       - name: Build Meridian image
         uses: docker/build-push-action@v6
         with:
@@ -118,13 +194,13 @@ jobs:
           load: true
           push: false
           tags: ghcr.io/jonmast/meridian:ci
-          cache-from: type=gha,scope=meridian
-          cache-to: type=gha,mode=max,scope=meridian
 
       - name: Smoke test Meridian
         run: scripts/smoke-test-meridian.sh ghcr.io/jonmast/meridian:ci
 
   blood-meridian-tests:
+    needs: changes
+    if: needs.changes.outputs.blood-meridian == 'true'
     # Pinned: the clang-19 and lld-19 package names are Ubuntu 24.04's.
     runs-on: ubuntu-24.04
     steps:
@@ -148,6 +224,8 @@ jobs:
         run: scripts/check.sh blood-meridian
 
   blood-meridian:
+    needs: changes
+    if: needs.changes.outputs.blood-meridian == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -171,14 +249,18 @@ jobs:
         run: scripts/smoke-test-blood-meridian.sh ghcr.io/jonmast/blood-meridian:ci
 
   quota:
+    needs: changes
+    if: needs.changes.outputs.quota == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      # The Quota Service is its own module, outside go.work.
+      # The Quota Service is its own module, outside go.work. Its tests still
+      # run go.work's Go, as e2e does in the gateway job, while its image
+      # builds with the Go its Dockerfile names.
       - uses: actions/setup-go@v5
         with:
-          go-version-file: quota-service/go.mod
+          go-version-file: go.work
           cache-dependency-path: quota-service/go.sum
 
       - name: Test Quota Service
@@ -194,4 +276,4 @@ jobs:
           push: false
           tags: ghcr.io/jonmast/quota-service:ci
           cache-from: type=gha,scope=quota-service
-          cache-to: type=gha,mode=max,scope=quota-service
+          cache-to: type=gha,mode=min,scope=quota-service

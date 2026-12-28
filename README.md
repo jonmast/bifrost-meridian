@@ -25,9 +25,20 @@ Create `plugins/<name>/main.go` (a `main` package; `GetName()` must return `<nam
 
 `scripts/check.sh` (or `make check`) runs the checks. CI (`.github/workflows/shared-checks.yml`) runs its test steps through the same script.
 
+**What CI runs.** `ci.yml` runs on PRs and on `workflow_dispatch`, not on merges to `main`. A PR runs only the checks its files need: `scripts/ci-changes.sh` maps each path to checks, and changes to a workflow, `scripts/check.sh` or a path with no rule run them all. A docs-only PR (`*.md`, `docs/`) runs nothing. A new push to a PR cancels its running checks. Dispatching CI (as `bump-bifrost.yml` does) and every release run every check. When you add a file a check reads, add its rule to `scripts/ci-changes.sh` and a case to `scripts/ci-changes.test.sh`.
+
+**Caches.** Image builds cache their layers in the GitHub Actions cache, one scope per image (`gateway`, `quota-service`, `blood-meridian`; Meridian has none). A PR or tag run reads its own caches and `main`'s, and nothing else reads what it writes, so `main-cache.yml` writes `main`'s copies when a push to `main` changes their inputs:
+
+- the `gateway` image layers (`Dockerfile`, `.dockerignore`, `bifrost`, `go.work*`, `plugins/`, `scripts/sonic-purego.sh`, `scripts/bifrost-version.sh`), which spares PRs and releases a ~16 minute rebuild of the Bifrost UI and Go modules;
+- the `blood-meridian` image layers (the files `blood-meridian/Dockerfile` copies);
+- the setup-go module and build caches of the `unit`, `gateway` (e2e) and `quota` jobs (`go.work`, `bifrost`, and the `go.mod`/`go.sum` of `plugins/`, `e2e/` and `quota-service/`);
+- the Blood toolchain cache (`blood-meridian/scripts/blood`).
+
+The `quota-service` image layers and the Bun cache are small, so PRs write their own.
+
 ```sh
 git submodule update --init       # once: the Plugins checks and the Gateway image need bifrost/
-scripts/check.sh                  # fast parts: bifrost-tags plugins client-shared client-plugin pi-extension node quota blood-meridian
+scripts/check.sh                  # fast parts: bifrost-tags ci-changes plugins client-shared client-plugin pi-extension node quota blood-meridian
 scripts/check.sh quota            # one part
 scripts/check.sh images e2e       # build the :dev images, smoke test them, check the chart, run e2e
 scripts/check.sh all              # every part
@@ -37,6 +48,7 @@ scripts/check.sh --help           # what each part runs
 | Part | Runs | Needs |
 | --- | --- | --- |
 | `bifrost-tags` | `scripts/latest-bifrost-tag.test.sh` | sh |
+| `ci-changes` | `scripts/ci-changes.test.sh`: which checks CI runs for canned lists of changed paths | sh |
 | `plugins` | `go test ./...` in `plugins/`, then `scripts/check-drift.sh` | go, the submodule |
 | `client-shared`, `client-plugin`, `pi-extension` | `bun install --frozen-lockfile` at the root, then typecheck and `bun test ./src` in the package | bun |
 | `node` | the Meridian retention sweep and patch tests (`node --test`) | node |
