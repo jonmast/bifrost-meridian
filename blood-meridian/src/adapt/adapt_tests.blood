@@ -19,7 +19,10 @@ test "adapters are detected as Meridian detects them" {
     assert detect(hdrs([("user-agent", "pi/0.90")])) == Adapter.Pi
     assert detect(hdrs([("user-agent", "pi (linux; x64)")])) == Adapter.Pi
     assert detect(hdrs([("user-agent", "pip/1")])) == Adapter.Generic
-    assert detect(hdrs([("x-session-affinity", "s")])) == Adapter.OpenCode
+    // x-session-affinity alone is no sign of OpenCode: Hermes may send it.
+    assert detect(hdrs([("x-session-affinity", "s")])) == Adapter.Generic
+    assert detect(hdrs([("user-agent", "HermesAgent/1.0.8"), ("x-session-affinity", "s")])) == Adapter.Generic
+    assert detect(hdrs([("user-agent", "claude-cli/2.1.322 (external, sdk-ts)"), ("x-claude-code-session-id", "c")])) == Adapter.Generic
     assert detect(hdrs([("user-agent", "Anthropic/Python 0.40"), ("x-session-id", "h1")])) == Adapter.Generic
     assert detect(hdrs([])) == Adapter.Generic
 }
@@ -31,6 +34,13 @@ test "every request needs a session key, scoped by agent and source" {
     assert key_of(.Pi, hdrs([]), .Some("pi-7")) == "pi-7"
     assert key_of(.Pi, hdrs([("x-session-affinity", "aff")]), .Some("pi-7")) == "aff"
     assert key_of(.Generic, hdrs([("x-session-id", "h1")]), .None) == "h1"
+    // Generic sources, first present wins: x-session-id, x-session-affinity, x-claude-code-session-id,
+    // metadata.user_id.session_id.
+    let all = hdrs([("x-session-id", "h1"), ("x-session-affinity", "a1"), ("x-claude-code-session-id", "c1")])
+    assert key_of(.Generic, all, .Some("m1")) == "h1"
+    assert key_of(.Generic, hdrs([("x-session-affinity", "a1"), ("x-claude-code-session-id", "c1")]), .Some("m1")) == "a1"
+    assert key_of(.Generic, hdrs([("x-claude-code-session-id", "c1")]), .Some("m1")) == "c1"
+    assert key_of(.Generic, hdrs([("x-session-id", " ")]), .Some("m1")) == "m1"
     assert key_of(.OpenCode, hdrs([("x-session-affinity", "aff")]), .None) == "aff"
     // Spaces and non-ASCII in agent names and sources are sanitised; control characters refuse.
     let spaced = hdrs([("x-opencode-session", "ses_1"), ("x-opencode-agent-mode", "subagent"), ("x-opencode-agent-name", "my agent\u{e9}")])
@@ -53,6 +63,8 @@ test "every request needs a session key, scoped by agent and source" {
     assert metadata_session(json(r#"{"metadata":{"user_id":"{\"session_id\":\"s9\"}"}}"#)) == Option<str>.Some("s9")
     assert metadata_session(json(r#"{"metadata":{"user_id":{"session_id":"s8"}}}"#)) == Option<str>.Some("s8")
     assert metadata_session(json(r#"{"metadata":{"user_id":"plain"}}"#)).is_none()
+    // Claude Code's form: a JSON string with its device, account and session.
+    assert metadata_session(json(r#"{"metadata":{"user_id":"{\"device_id\":\"d\",\"account_uuid\":\"a\",\"session_id\":\"cc-1\"}"}}"#)) == Option<str>.Some("cc-1")
 }
 
 test "models map to Meridian's aliases and pins" {

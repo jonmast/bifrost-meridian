@@ -1,6 +1,6 @@
 # Blood Meridian
 
-A reimplementation of the Meridian Upstream (Claude Code as an Anthropic Messages API) in [Blood](https://github.com/anomalyco/blood) 0.0.25, a pre-alpha language. It is meant to replace `ghcr.io/jonmast/meridian` for the clients this stack has (OpenCode, Pi, Hermes), keeping one Claude Code process per session instead of starting one per request. It serves `/v1/messages` (streaming and JSON), `/v1/models`, `/health` and Meridian's telemetry, and sweeps old transcripts. The umbrella chart can deploy it beside Meridian, off by default (see the chart README's [Blood Meridian](../charts/bifrost-meridian/README.md#blood-meridian) section). Why: [ADR 0010](../docs/adr/0010-blood-meridian-one-claude-code-process-per-session.md).
+A reimplementation of the Meridian Upstream (Claude Code as an Anthropic Messages API) in [Blood](https://github.com/anomalyco/blood) 0.0.25, a pre-alpha language. It is meant to replace `ghcr.io/jonmast/meridian` for the clients this stack has (OpenCode, Pi, Hermes), keeping a Claude Code process per conversation (a lane of its session) instead of starting one per request. It serves `/v1/messages` (streaming and JSON), `/v1/models`, `/health` and Meridian's telemetry, and sweeps old transcripts. The umbrella chart can deploy it beside Meridian, off by default (see the chart README's [Blood Meridian](../charts/bifrost-meridian/README.md#blood-meridian) section). Why: [ADR 0010](../docs/adr/0010-blood-meridian-one-claude-code-process-per-session.md).
 
 ## Layout
 
@@ -26,10 +26,12 @@ A `/v1/messages` request runs on a worker of the server's worker lane (`BodyPlan
 | Adapter | Detected by (first rule that matches) | Session key |
 |---|---|---|
 | `pi` | `x-meridian-agent: pi`, or a User-Agent `pi/…` or `pi (…)` | `x-session-affinity`, else `metadata.user_id.session_id` (an object or a JSON string of one) |
-| `opencode` | `x-meridian-agent: opencode`, `x-opencode-session`, a User-Agent `opencode/…`, or `x-session-affinity` | `x-opencode-session`, else `x-session-affinity`; with `x-opencode-agent-mode: subagent`, `<session>#<x-opencode-agent-name>` |
-| `generic` (Hermes, any other client) | anything else | `x-session-id` |
+| `opencode` | `x-meridian-agent: opencode`, `x-opencode-session`, or a User-Agent `opencode/…` | `x-opencode-session`, else `x-session-affinity`; with `x-opencode-agent-mode: subagent`, `<session>#<x-opencode-agent-name>` |
+| `generic` (Hermes, Claude Code, any other client) | anything else | The first of `x-session-id`, `x-session-affinity`, `x-claude-code-session-id`, `metadata.user_id.session_id` |
 
-- **A session id is required.** A request with none gets `400 invalid_request_error` ("A session id is required: send x-opencode-session (OpenCode), x-session-affinity, or x-session-id …") before it reaches the pool. Hermes has to be configured to send `x-session-id`.
+- **A session id is required.** A request with none gets `400 invalid_request_error` ("A session id is required: send x-session-id, x-session-affinity, …") before it reaches the pool. Hermes sends one with `session_affinity_header: x-session-id` on its provider entry.
+- **A session is a group of conversations.** Clients send their id as an affinity hint: Hermes's delegates and title and vision calls, and Claude Code's subagents, share their conversation's id. Each conversation within a session runs on a lane of its own (see Routing). Sources (`.slim/deepwork/research-session-norms.md`): Hermes's `session_affinity_header`, Claude Code's `x-claude-code-session-id` and `metadata.user_id` (a JSON string with `session_id`), OpenCode's `x-opencode-session` and `x-session-affinity`, Pi's `x-session-affinity`.
+- **`x-session-affinity` alone** no longer means OpenCode (Meridian's rule): Hermes may send it.
 - **Detached one-shots.** A request with no session id whose `x-meridian-source` starts with `subagent-` (OpenCode's title and summary calls, a Pi child without a session) runs on a process of its own, which keeps no saved point, is never routed to again and stops after the turn.
 - **Child keys.** A request with a session id whose source starts with `fork-` or `subagent-` gets its own key `<session>#<source>` and names `<session>` as its parent. It may fork from its parent's saved points, but it never takes or evicts the parent's process.
 - **Key rules.** A key is 1 to 256 printable ASCII bytes without spaces. Spaces and non-ASCII bytes in an agent name or source become `_`, and control characters are refused. Keys are scoped per profile.
@@ -95,13 +97,13 @@ A `/v1/messages` request runs on a worker of the server's worker lane (`BodyPlan
 | `x-api-key`, `Authorization: Bearer` | Auth (`x-api-key` wins). |
 | `x-request-id` | The telemetry row's `requestId` (at most 200 bytes); Sextant joins on it. Without it, a UUID. |
 | `x-meridian-agent`, `user-agent` | Adapter detection. |
-| `x-opencode-session`, `x-session-affinity`, `x-session-id` | Session key. |
+| `x-opencode-session`, `x-session-id`, `x-session-affinity`, `x-claude-code-session-id` | Session key. |
 | `x-opencode-agent-mode`, `x-opencode-agent-name` | Subagent kind and key. |
 | `x-meridian-source` | Kind, child key, detached one-shots; telemetry `requestSource` (cut to 64 bytes). |
 | `x-opencode-thinking`, `x-opencode-effort` | Thinking and effort. |
 | `x-meridian-cache-ttl` | Validated as Meridian does (anything but `5m` is a `400`); `5m` changes nothing. |
 
-Ignored: `anthropic-beta`, `anthropic-version`, `x-meridian-profile` (the first profile always serves), `x-claude-code-session-id`, `x-parent-session-id`, `x-opencode-parent-session-id`, `x-meridian-opencode-turn`, `x-opencode-task-budget`, `x-bifrost-*` and `x-opencode-request`/`client`/`project`. In the body, `max_tokens`, `temperature`, `stop_sequences` and the like are ignored, as in Meridian.
+Ignored: `anthropic-beta`, `anthropic-version`, `x-meridian-profile` (the first profile always serves), `x-claude-code-agent-id`, `x-parent-session-id`, `x-opencode-parent-session-id`, `x-meridian-opencode-turn`, `x-opencode-task-budget`, `x-bifrost-*` and `x-opencode-request`/`client`/`project`. In the body, `max_tokens`, `temperature`, `stop_sequences` and the like are ignored, as in Meridian.
 
 ### Responses
 
@@ -136,28 +138,33 @@ Ignored: `anthropic-beta`, `anthropic-version`, `x-meridian-profile` (the first 
 
 ## Claude Code processes (`cc/`)
 
-`BLOOD_MERIDIAN_WARM_PROCESSES` slots each drive at most one `claude` process over stream-json (`codec.blood`). A process serves one session for as long as it stays warm, turn after turn.
+`BLOOD_MERIDIAN_WARM_PROCESSES` slots each drive at most one `claude` process over stream-json (`codec.blood`). A process serves one conversation of one session (a lane) for as long as it stays warm, turn after turn. A session holds up to `BLOOD_MERIDIAN_LANES_PER_SESSION` lanes, each with its own launch key, history and saved points.
 
 - **Start** (`spawn.blood`):
   - Meridian's argv without `--max-turns`, plus `--system-prompt-snapshot off` and `--session-id`. The client's tools are the SDK MCP server `oc`, declared in `initialize`.
   - The environment is an allowlist (`PATH`, `HOME`, locale, proxy and CA variables) plus Meridian's fixed variables, `DISABLE_AUTO_COMPACT=1`, `CLAUDE_CODE_ENTRYPOINT=sdk-ts`, the profile's `CLAUDE_CODE_OAUTH_TOKEN` and `CLAUDE_CONFIG_DIR=<config root>/profiles/<id>`, the model pin, and the 5m TTL for subagent and compaction sessions. No `MERIDIAN_*` variable and no API key reaches the child.
-- **Routing** (`pool.blood`, `route.blood`). Each request names a session.
-  - **Continue:** the session's live process takes the turn when the launch key matches and the request repeats that process's last request, then its reply (text and tool_use ids), then adds only user-side messages. Messages are normalized (thinking and `cache_control` dropped, keys sorted) and hashed.
-  - **Fork:** otherwise the session forks from its newest saved point (or its parent's) that the request repeats: `--resume <cli session> --fork-session --resume-session-at <assistant uuid> --session-id <new>`, sending the rest as one user message.
-  - **Replay:** with no saved point, the history goes in as text in Meridian's `<conversation_history>` frame.
-  - The new process takes the slot of the session's old one, which stops first. A fork waits while the process that wrote its transcript is still stopping.
+- **Routing** (`pool.blood`, `route.blood`). Each request names a session; it is matched only against that session's lanes and saved points (and its parent's), in this order:
+  - **Continue:** a lane takes the turn when the launch key matches and the request repeats that lane's last request, then its reply (text and tool_use ids), then adds only user-side messages. Messages are normalized (thinking and `cache_control` dropped, keys sorted) and hashed.
+  - **Wait:** a request that repeats a running lane's request (same launch key) waits for that lane.
+  - **Replace:** a request that extends a lane under another launch key (new tools, model or prompt) forks onto that lane's slot, which stops first.
+  - **Fork:** otherwise it forks from the newest saved point of any of the session's lanes (or its parent's) that it repeats, on a new lane: `--resume <cli session> --fork-session --resume-session-at <assistant uuid> --session-id <new>`, sending the rest as one user message.
+  - **Replay:** with no saved point, the history goes in as text in Meridian's `<conversation_history>` frame, on a new lane.
+  - **The lane cap** is soft: a new lane past `BLOOD_MERIDIAN_LANES_PER_SESSION` still takes an empty slot. Only on a full pool does it take the session's least recently used idle lane (keeping its number), or wait with none idle. So lanes parked on each other's side calls can't deadlock while there is room. A parked or running lane is never taken by a request that doesn't extend it, so a Hermes parent parked on `delegate_task` keeps its process while its delegates run beside it. A conversation whose history was rewritten (compaction) gets a new lane, and the old one idles out.
+  - A fork waits while the process that wrote its transcript is still stopping.
 - **Replay budget:** Meridian's `trimReplayHistory`. The budget is `floor(0.9·w) − min(64k, w/10)` tokens: 160 000 for a 200k window, 836 000 for 1M (`[1m]` aliases and Haiku 5.5). `MERIDIAN_REPLAY_BUDGET_TOKENS` replaces it. The live tail, the first message (if it costs at most a tenth of the budget) and whole earlier turns that fit are kept, with a `[Meridian: N earlier messages (~T tokens) were omitted …]` note. A new session sent several user messages is trimmed the same way.
 - **Parked tool calls** (`mcp.blood`, `proc.blood`):
   - Every `tools/call` is held, keyed by `_meta["claudecode/toolUseId"]`. A reply ends at the `message_stop` of an API message that stopped on `tool_use`, and the process keeps its calls parked.
   - The next request's `tool_result`s answer them (a result that comes before its call waits for it), and the same CLI turn goes on.
   - A request that answers only some of them, or sends text instead, gets a `400`.
 - **Busy sessions and a full pool:**
-  - A session whose process is mid-turn (or stopping) answers `SessionBusy`. A request also needs a free slot and one of `MERIDIAN_MAX_CONCURRENT` permits.
-  - Waiters are served first come, first served: each takes a ticket on arrival. Only the oldest waiter of a session may try, and a permit goes to the oldest waiter that can use one. A waiter whose session is busy gives its permit back; one waiting only for a slot keeps it.
+  - A request whose lane is mid-turn, or whose session is at its lane cap on a full pool with no idle lane, answers `SessionBusy`. A request also needs a free slot and one of `MERIDIAN_MAX_CONCURRENT` permits.
+  - Waiters are served first come, first served: each takes a ticket on arrival.
+  - **Within a session**, a waiter goes after older ones that haven't tried yet or wait for a permit, and after those blocked on the same thing (a lane, the lane cap, or a free slot). Meanwhile a newer request may continue another lane, but starts no process ahead of one blocked on the cap or on a slot.
+  - **Permits** go to the oldest waiter that can use one. A waiter blocked on a lane or the cap, or only queued behind a slot waiter, gives its permit back in the same step as it blocks; one that found no free slot itself keeps it.
   - A non-streaming request's worker retries every 20 ms. A stream retries on the reactor only when the pool or the queue changed, or its deadline passed; while any stream waits, the reactor is woken every 150 ms, so its deadline is kept. Either way the history is normalized once, up front, and a request that must wait builds no replay text.
   - At most `BLOOD_MERIDIAN_MAX_QUEUED` requests wait at once; one more gets `503 overloaded_error` with `retry-after: 5` before any header.
   - Past `BLOOD_MERIDIAN_QUEUE_WAIT_MS`, a non-streaming request gets a `503`, and a stream an `overloaded_error` frame.
-  - A full pool stops the least recently used idle process (an idle one-shot's first), else a parked one; never a running one, nor a waiting child's parent.
+  - A full pool stops an idle one-shot's process first, then the least recently used idle lane of a session over its lane cap, then of a session with several lanes, then any idle one, else a parked one (first of a session over its lane cap); never a running one, a waiting child's parent, or a parked lane of the requesting session.
 - **Lifecycle.**
   - An unused process stops after `BLOOD_MERIDIAN_PROCESS_IDLE_SECONDS`.
   - A turn with no output for `MERIDIAN_UPSTREAM_IDLE_MS` fails.
@@ -166,7 +173,7 @@ Ignored: `anthropic-beta`, `anthropic-version`, `x-meridian-profile` (the first 
   - A client that leaves (streaming or not) interrupts its turn.
   - **One-off children:** a child session's turn with nothing to resume (no saved point of its own and none of its parent's used, e.g. OpenCode's `generate` or `summary` with a session id) stops its process once the turn ends idle. The process keeps its saved point, so a later turn of that child forks. A child that parks on tool calls keeps its process until it ends idle.
   - `/health` reports the counts as `processes`.
-- **Saved points:** kept in memory, at most 64 per session and 4096 in all. Retention prunes them per session, so after a restart a session replays once.
+- **Saved points:** kept in memory, at most 64 per lane of the cap (64 × `BLOOD_MERIDIAN_LANES_PER_SESSION`) per session and 4096 in all. Retention prunes them per session, so after a restart a session replays once.
 - **No polling:**
   - Each slot's actor sleeps in its own poller until the process writes, a deadline passes, or the pool rings the slot's waker; an empty or idle slot uses no CPU.
   - `std.sys.IoChild` keeps its stdout and stderr pipes private, so the child writes them into two FIFOs made with libc `mkfifo` (an `ffi` binding) under `<config root>/run`, opened before the spawn and unlinked right after it.
@@ -199,7 +206,7 @@ A stream that failed after its 200 is recorded with the error's status, so Sexta
 - **What changes for Sextant.**
   - `sdkSessionId` is the session's CLI session, and it stays the same across continued turns: Meridian forked a new one every turn. More turns now have a previous row, so `cache_miss` alerts that were mostly `warn` become `error`, and `context_spike` and `output_explosion`, which need a previous row, can now fire.
   - `adapter` is `generic` for Hermes and other unrecognised clients, where Meridian said `opencode`.
-- **Log lines.** Each routed request also logs Meridian's request line (`[PROXY] <id> adapter=… model=… stream=… tools=… lineage=… session=… …`) on stderr and as a `session` log entry, plus `[PROXY] <id> usage: …` on success.
+- **Log lines.** Each routed request also logs Meridian's request line (`[PROXY] <id> adapter=… model=… stream=… tools=… lineage=… session=… route=… key=<session>/<lane> …`) on stderr and as a `session` log entry, plus `[PROXY] <id> usage: …` on success.
 
 ## Retention
 
@@ -214,10 +221,11 @@ This replaces the chart's Node `retention` sidecar.
 
 | Area | Difference |
 |---|---|
-| Process model | One process per session, reused across turns; tool calls park instead of Meridian's deny-and-resume, so a tool round trip doesn't fork a new transcript. |
+| Process model | One process per conversation (a lane of its session), reused across turns; tool calls park instead of Meridian's deny-and-resume, so a tool round trip doesn't fork a new transcript. |
 | Plugins | No plugin API and no `MERIDIAN_PLUGINS`; the three scrubs are built in. |
-| Session id | Required (`400` without one), except for detached `subagent-*` one-shots. Meridian fell back to a history fingerprint, so Hermes now needs `x-session-id`. |
-| Routing | By session key, not by Meridian's durable lineage store. A parked process accepts only all of its results (`400` otherwise) where Meridian replayed. Children (`#<source>`) never share their parent's process. |
+| Session id | Required (`400` without one), except for detached `subagent-*` one-shots. Meridian fell back to a history fingerprint, so Hermes needs `session_affinity_header: x-session-id`; nothing else about Hermes is special. |
+| Routing | By session key and, within it, by lane, not by Meridian's durable lineage store. A parked process accepts only all of its results (`400` otherwise) where Meridian replayed. Children (`#<source>`) never share their parent's process. |
+| Adapter detection | `x-session-affinity` alone gives `generic`, not `opencode`. |
 | Cache TTL | 5m only for subagent and compaction requests. `x-meridian-cache-ttl: 5m` and Oh My Pi side calls, which Meridian 1.101 pins to 5m, keep the default. |
 | JSON usage | The non-streaming body keeps `cache_creation` (the 5m/1h split); Bifrost and Sextant read it. |
 | `generic` adapter | Clients Meridian served as `opencode` by default report `generic`; opencode-scrub and the Task-agent note still apply to them. |
@@ -227,7 +235,7 @@ This replaces the chart's Node `retention` sidecar.
 | Child environment | An allowlist: no `MERIDIAN_*` variable, `MERIDIAN_PROFILES` or API key reaches the CLI. |
 | Retention | Built in (no Node sidecar). |
 | Fork points | In memory: after a restart each session replays once. |
-| Telemetry | Request lines add `route=` and `key=`. `proxyOverheadMs` is 0 and `sdkQueueWaitMs` is 0 (waits are in `queueWaitMs`). |
+| Telemetry | Request lines add `route=` and `key=<session>/<lane>`. `proxyOverheadMs` is 0 and `sdkQueueWaitMs` is 0 (waits are in `queueWaitMs`). |
 | Not implemented | Task budgets, `MERIDIAN_ENFORCE_MAX_TOKENS`, the "Files changed" summary (off in this deployment), profile pinning and multi-profile routing, `MERIDIAN_DEFAULT_*_MODEL`, the internal retries (rate-limit backoff, `[1m]` fallback, resume refusals), silent-turn recovery, the repeated-stall ceiling, registering Task agents with the CLI (they only feed the note and alias resolution; the CLI's Agent tool is disabled anyway), CORS, and the routes `/metrics`, `/livez`, `/readyz`, `/inflight`, `/drain`, `/v1/sessions/*`, `/v1/usage/*` and `/v1/messages/count_tokens` (404). |
 
 ## Build, test, run
@@ -259,7 +267,8 @@ The image builds with `BLOOD_CPU=generic`, since some nodes have no AVX2 and Blo
 | `MERIDIAN_IDLE_TIMEOUT_SECONDS` | `120` | How long a connection may take to send a request. |
 | `MERIDIAN_UPSTREAM_IDLE_MS` | `90000` | A turn fails after this long without output from its process. |
 | `BLOOD_MERIDIAN_CLAUDE_PATH` | `/usr/local/bin/claude` | The Claude Code CLI. |
-| `BLOOD_MERIDIAN_WARM_PROCESSES` | `max(8, MERIDIAN_MAX_CONCURRENT)` | Most Claude Code processes alive at once. Parked processes hold slots, so a cap below `MERIDIAN_MAX_CONCURRENT` would leave turns waiting. |
+| `BLOOD_MERIDIAN_WARM_PROCESSES` | `max(8, MERIDIAN_MAX_CONCURRENT)` | Most Claude Code processes alive at once. Parked processes hold slots, so a cap below `MERIDIAN_MAX_CONCURRENT` would leave turns waiting. Sessions with several lanes fill the pool faster, so a full pool may stop other sessions' parked processes, which then fork on their next turn. |
+| `BLOOD_MERIDIAN_LANES_PER_SESSION` | `4` | Processes (lanes) one session holds on a full pool: a conversation and its subagents and side calls sharing one id. Soft: with an empty slot a session may go past it, and its idle lanes are then the first a full pool stops. |
 | `BLOOD_MERIDIAN_PROCESS_IDLE_SECONDS` | `600` | An idle or parked process is stopped after this long unused. |
 | `MERIDIAN_CONFIG_DIR` | `$HOME/.config/meridian` | Each profile's `CLAUDE_CONFIG_DIR` is `<this>/profiles/<id>`, as in Meridian; the FIFOs go under `<this>/run`. |
 | `MERIDIAN_WORKDIR` | empty | The CLI's working directory (it names the transcript directory); empty inherits ours. |
@@ -282,7 +291,7 @@ The image builds with `BLOOD_CPU=generic`, since some nodes have no AVX2 and Blo
 
 ## Endpoints
 
-- `GET /health` (no auth): `200 {"status":"healthy","version","backend":"claude","mode":"passthrough","claudeExecutable":{"path","source"},"processes":{"warm","busy","parked","idle","slots"}}`, `Cache-Control: no-store`.
+- `GET /health` (no auth): `200 {"status":"healthy","version","backend":"claude","mode":"passthrough","claudeExecutable":{"path","source"},"processes":{"warm","busy","parked","idle","slots","lanesPerSession"}}`, `Cache-Control: no-store`.
 - `GET /` (no auth): `{"status":"ok","service":"blood-meridian","format":"anthropic","endpoints":[...]}`.
 - `GET /v1/models[?limit=&after_id=&before_id=]`: Anthropic's list shape, `{"data":[{"type":"model","id","display_name","created_at","max_input_tokens"}],"has_more","first_id","last_id"}`.
   - It lists the 15 Claude models Meridian 1.101.0 lists, in its order (`limit` 1 to 1000, default 20).

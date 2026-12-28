@@ -8,6 +8,11 @@
 namespace blood_meridian.cc
 
 pub const DEFAULT_WARM_PROCESSES: u64 = 8
+/// `Acquired.SessionBusy`'s lane for a request queued behind an older one of its session that waits
+/// for a free slot.
+pub const SLOT_WAIT: u64 = std.u64.MAX
+/// Live processes (lanes) one session may hold at once.
+pub const DEFAULT_LANES_PER_SESSION: u64 = 4
 pub const DEFAULT_PROCESS_IDLE_MS: u64 = 600_000
 pub const DEFAULT_STALL_MS: u64 = 90_000
 /// Saved fork points kept for divergent requests, oldest dropped first.
@@ -27,6 +32,8 @@ pub struct PoolConfig {
     pub profiles: Vec<blood_meridian.config.Profile> = [],
     /// Warm cap: the most processes alive at once.
     pub slots: u64 = DEFAULT_WARM_PROCESSES,
+    /// The most lanes (live processes) one session holds at once.
+    pub lanes: u64 = DEFAULT_LANES_PER_SESSION,
     /// An idle or parked process is stopped after this long unused.
     pub idle_timeout_ns: u64 = 600_000_000_000,
     /// A running turn with no output this long fails.
@@ -39,7 +46,8 @@ pub struct PoolConfig {
     pub host_env: Vec<(str, str)> = [],
 }
 
-/// Saved fork points kept per session, oldest dropped first.
+/// Saved fork points kept per session and lane of its cap (`PoolConfig.lanes`), oldest dropped
+/// first.
 pub const MAX_SESSION_CHECKPOINTS: u64 = 64
 
 /// One request's turn, as the HTTP side hands it over.
@@ -57,6 +65,12 @@ pub struct TurnRequest {
     /// A one-shot with no session (`x-meridian-source: subagent-*` without a session id): it runs on
     /// a process of its own that is never routed to again and stops after the turn.
     pub detached: bool = false,
+    /// An older request of the same session waits for a lane under the session's cap: this one
+    /// may continue a lane, but not start one ahead of it.
+    pub behind_cap: bool = false,
+    /// An older request of the same session waits for a free slot: this one may continue a lane,
+    /// but not start a process ahead of it.
+    pub behind_slot: bool = false,
 }
 
 /// A session key scoped to its profile: two profiles never share a session. The profile id is
@@ -81,8 +95,11 @@ pub enum Route {
 @derive(Eq, Show)
 pub enum Acquired {
     Started { turn: u64, slot: u64, route: Route },
-    /// The same conversation has a turn running; try again when it ends.
-    SessionBusy,
+    /// The request must wait for lane `lane` of its session, whose running turn it repeats; or,
+    /// with `lane` 0, for its session's lane cap or a transcript whose process is stopping. Try
+    /// again when a slot frees up. `SLOT_WAIT`: an older request of its session waits for a free
+    /// slot, and this one would start a process.
+    SessionBusy { lane: u64 },
     /// Every slot is running a turn.
     Full,
     Invalid { reason: str },
@@ -194,6 +211,9 @@ pub struct Slot {
     pub key: str = "",
     /// The client session it serves (`scoped_session`).
     pub session: str = "",
+    /// Its lane in that session: unique among the session's live processes, from 1; 0 for a
+    /// detached one-shot.
+    pub lane: u64 = 0,
     pub cwd: str = "",
     /// The CLI's session id (transcript) of the running process.
     pub session_id: str = "",
@@ -258,6 +278,7 @@ pub struct PoolState {
 }
 
 @derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
 pub struct Counts {
     /// Processes alive (any state but empty).
     pub warm: u64 = 0,
@@ -267,14 +288,17 @@ pub struct Counts {
     pub parked: u64 = 0,
     pub idle: u64 = 0,
     pub slots: u64 = 0,
+    /// `BLOOD_MERIDIAN_LANES_PER_SESSION`.
+    pub lanes_per_session: u64 = 0,
 }
 
 @derive(Eq, Show)
 pub struct SlotInfo {
     pub status: SlotStatus,
     pub pid: u64,
-    /// The client session it serves.
+    /// The client session it serves, and its lane there.
     pub session: str,
+    pub lane: u64,
     pub session_id: str,
     pub turns_served: u64,
 }
@@ -289,12 +313,19 @@ pub fn PoolState.new(config: PoolConfig) -> PoolState {
 
 /// Routes `req` (already normalized into `msgs` with `hashes = chain(msgs)`) and queues its turn.
 ///
-/// Routing is per client session. The session's live process continues when the request repeats
-/// that process's last request and its reply, then adds only user-side messages (answering exactly
-/// the parked calls, if any), under the same launch key. Otherwise the session forks from its newest
-/// saved point the request repeats (or its parent's), or replays its history as text, on a new
-/// process; that process takes the slot of the session's old one, which stops first. A session
-/// whose process is mid-turn (or stopping) answers `SessionBusy`.
+/// Routing is per client session, and a session is a group of conversations, each on its own
+/// process (a lane). In order:
+///
+/// - **Continue** the lane whose last request and reply the request repeats, adding only user-side
+///   messages (answering exactly the parked calls, if any), under the same launch key.
+/// - **Wait** (`SessionBusy`) when the request repeats the running request of a lane with its
+///   launch key.
+/// - **Replace** a lane the request extends under another launch key: the fork takes that lane's
+///   slot, which stops first.
+/// - Otherwise **fork** from the newest saved point of the session (any lane) or its parent that the
+///   request repeats, or replay the history as text, on a **new lane**. Past the session's lane cap
+///   the new lane takes the session's least recently used idle lane; with none idle it waits. A
+///   parked or running lane is never taken by a request that doesn't extend it.
 pub fn acquire_in(mut s: PoolState, req: TurnRequest, msgs: [ClientMsg], hashes: [str], new_session: str, now: u64, wall_ms: u64) -> Acquired {
     if s.closing { return .Closed }
     reap_boxes(mut s, now)
@@ -309,48 +340,63 @@ pub fn acquire_in(mut s: PoolState, req: TurnRequest, msgs: [ClientMsg], hashes:
     let session: str = if req.detached { "" } else { scoped_session(spec.profile_id, req.session) }
     let parent: str = if req.parent.is_empty() || req.detached { "" } else { scoped_session(spec.profile_id, req.parent) }
 
-    let live: Option<u64> = .None
+    // The session's lanes: the one this request extends (the longest), one it extends under
+    // another launch key, and a running one whose request it repeats.
+    let extended: Option<(u64, Tail)> = .None
+    let rekeyed: Option<u64> = .None
+    let running: Option<u64> = .None
     for i in 0..s.slots.len() {
+        if session.is_empty() { break }
         let slot = s.slots[i]
-        if slot.status != .Empty && !slot.detached && !session.is_empty() && slot.session == session { live = .Some(i) }
-    }
-    if live is .Some(i) {
-        let slot = s.slots[i]
-        if slot.status is .Busy | .Starting | .Stopping { return .SessionBusy }
+        if slot.status is .Empty | .Stopping || slot.detached || slot.session != session { continue }
         let same_key = slot.key == key && slot.cwd == spec.cwd
-        let tail: Option<Tail> = if same_key { split_after(slot.head, slot.len, slot.digest, hashes, msgs) } else { .None }
-        if move tail is .Some(t) {
-            if slot.status is .Parked {
-                // The process waits for these results: anything short of them can't go on.
-                let missing = missing_results(t, slot.pending)
-                if !missing.is_empty() {
-                    return .Invalid { reason: "tool_result missing for parked call(s): ${std.text.join(missing, ", ")}" }
-                }
-            }
-            let input: Option<TurnInput> = if slot.status is .Parked {
-                if answers_exactly(t, slot.pending) {
-                    let results: Vec<(str, str, bool)> = []
-                    for r in t.tool_results {
-                        results.push((r.tool_use_id.clone(), mcp_content(r.content), r.is_error))
-                    }
-                    let steer: str = if t.blocks.is_empty() { "" } else { "[${std.text.join(t.blocks, ",")}]" }
-                    .Some(TurnInput { results, steer, effort: effort.clone() })
-                } else { .None }
-            } else if t.tool_results.is_empty() {
-                if t.blocks.is_empty() { return .Invalid { reason: "the request adds no user content" } }
-                let none: Vec<ToolResult> = []
-                .Some(TurnInput { user: user_content(none, t.blocks), effort: effort.clone() })
-            } else { .None }
-            if move input is .Some(inp) {
-                let turn = s.new_id()
-                begin_turn(mut s.slots[i], .Busy, hashes[n], n, turn, now)
-                s.slots[i].inbox.push(.Send { turn, input: inp })
-                s.boxes.insert(turn, TurnBox {})
-                touch_checkpoints(mut s, session, wall_ms)
-                return .Started { turn, slot: i, route: .Continued }
-            }
+        if slot.status is .Busy | .Starting {
+            if same_key && running.is_none() && slot.len <= n && hashes[slot.len] == slot.head { running = .Some(i) }
+            continue
+        }
+        let .Some(t) = split_after(slot.head, slot.len, slot.digest, hashes, msgs) else { continue }
+        if !same_key {
+            if rekeyed.is_none() { rekeyed = .Some(i) }
+        } else if !(extended is .Some((e, _)) && s.slots[e].len >= slot.len) {
+            extended = .Some((i, t))
         }
     }
+    if extended is .Some((i, t)) {
+        let slot = s.slots[i]
+        if slot.status is .Parked {
+            // The process waits for these results: anything short of them can't go on.
+            let missing = missing_results(t, slot.pending)
+            if !missing.is_empty() {
+                return .Invalid { reason: "tool_result missing for parked call(s): ${std.text.join(missing, ", ")}" }
+            }
+        }
+        let input: Option<TurnInput> = if slot.status is .Parked {
+            if answers_exactly(t, slot.pending) {
+                let results: Vec<(str, str, bool)> = []
+                for r in t.tool_results {
+                    results.push((r.tool_use_id.clone(), mcp_content(r.content), r.is_error))
+                }
+                let steer: str = if t.blocks.is_empty() { "" } else { "[${std.text.join(t.blocks, ",")}]" }
+                .Some(TurnInput { results, steer, effort: effort.clone() })
+            } else { .None }
+        } else if t.tool_results.is_empty() {
+            if t.blocks.is_empty() { return .Invalid { reason: "the request adds no user content" } }
+            let none: Vec<ToolResult> = []
+            .Some(TurnInput { user: user_content(none, t.blocks), effort: effort.clone() })
+        } else { .None }
+        if move input is .Some(inp) {
+            let turn = s.new_id()
+            begin_turn(mut s.slots[i], .Busy, hashes[n], n, turn, now)
+            s.slots[i].inbox.push(.Send { turn, input: inp })
+            s.boxes.insert(turn, TurnBox {})
+            touch_checkpoints(mut s, session, wall_ms)
+            return .Started { turn, slot: i, route: .Continued }
+        }
+        // It extends the lane but can't go on there (results its process doesn't wait for): it
+        // forks onto that lane's slot.
+        rekeyed = .Some(i)
+    }
+    if running is .Some(i) { return .SessionBusy { lane: s.slots[i].lane } }
 
     // A saved point of this session (or its parent): the longest prefix whose reply it repeats.
     // A parent's transcript may still be live; `--resume-session-at` cuts it at the saved entry.
@@ -372,13 +418,37 @@ pub fn acquire_in(mut s: PoolState, req: TurnRequest, msgs: [ClientMsg], hashes:
     if best is .Some((c, _)) {
         let from = s.checkpoints[c].session_id
         for other in s.slots {
-            if other.stopping_sid == from || (other.status == .Stopping && other.session_id == from) { return .SessionBusy }
+            if other.stopping_sid == from || (other.status == .Stopping && other.session_id == from) { return .SessionBusy { lane: 0 } }
         }
     }
-    // The session's old process (idle, parked, or on another launch key) gives up its slot. A
-    // request forked off a parent never takes the parent's. Checked before any replay text is
-    // built, so a request that must wait costs little to retry.
-    let picked: Option<u64> = if live.is_some() { live } else { free_slot(s, parent) }
+    // The slot: the lane this request replaces, else a new lane. The lane cap is soft: an empty slot
+    // takes a new lane past it, and only on a full pool does the lane take the session's least
+    // recently used idle lane, or wait. A request forked off a parent never takes the parent's.
+    // Checked before any replay text is built, so a request that must wait costs little to retry.
+    let lane: u64 = 0
+    let picked: Option<u64> = .None
+    if rekeyed is .Some(r) {
+        lane = s.slots[r].lane
+        picked = .Some(r)
+    } else if session.is_empty() {
+        picked = free_slot(s, "", "")
+    } else {
+        if req.behind_cap { return .SessionBusy { lane: 0 } }
+        // It waits behind the older slot waiter without holding a permit, unlike a real `Full`.
+        if req.behind_slot { return .SessionBusy { lane: SLOT_WAIT } }
+        lane = next_lane(s, session)
+        let empty = empty_slot(s)
+        if empty.is_some() {
+            picked = empty
+        } else if live_lanes(s, session) >= lane_cap(s) {
+            let .Some(r) = lane_lru(s, session) else { return .SessionBusy { lane: 0 } }
+            // The lane it takes keeps its number, so live lane numbers stay small.
+            lane = s.slots[r].lane
+            picked = .Some(r)
+        } else {
+            picked = free_slot(s, parent, session)
+        }
+    }
     let .Some(i) = picked else { return .Full }
     let route: Route = .Fresh
     let start: Start = .Fresh { session_id: new_session.clone() }
@@ -435,6 +505,7 @@ pub fn acquire_in(mut s: PoolState, req: TurnRequest, msgs: [ClientMsg], hashes:
         gen,
         key,
         session,
+        lane,
         cwd: spec.cwd.clone(),
         session_id: new_session.clone(),
         head: hashes[n].clone(),
@@ -472,17 +543,64 @@ priv fn profile_token(c: PoolConfig, id: str) -> Option<str> {
     .None
 }
 
-/// An empty slot, else an idle one-shot's, else the least recently used idle or parked one, never
-/// one running a turn nor one of the session `exclude` (a parent its child must not evict).
-priv fn free_slot(s: PoolState, exclude: str) -> Option<u64> {
+priv fn empty_slot(s: PoolState) -> Option<u64> {
     for i in 0..s.slots.len() {
         if s.slots[i].status is .Empty { return .Some(i) }
     }
+    .None
+}
+
+priv fn lane_cap(s: PoolState) -> u64 {
+    std.num.max(1, s.config.lanes)
+}
+
+/// A slot for a new process: an empty one, else an idle one-shot's, else the least recently used
+/// idle process (first among sessions over their lane cap, then among sessions with several
+/// lanes), else the least recently used parked one (first among sessions over their lane cap).
+/// Never one running a turn, nor one of the session `parent` (a parent its child must not
+/// evict), nor a parked lane of the requesting `session`.
+priv fn free_slot(s: PoolState, parent: str, session: str) -> Option<u64> {
+    if empty_slot(s) is .Some(i) { return .Some(i) }
     for i in 0..s.slots.len() {
         if s.slots[i].status is .Idle && s.slots[i].detached { return .Some(i) }
     }
-    if lru(s, .Idle, exclude) is .Some(i) { return .Some(i) }
-    lru(s, .Parked, exclude)
+    if lru(s, .Idle, parent, "", lane_cap(s) + 1) is .Some(i) { return .Some(i) }
+    if lru(s, .Idle, parent, "", 2) is .Some(i) { return .Some(i) }
+    if lru(s, .Idle, parent, "", 0) is .Some(i) { return .Some(i) }
+    if lru(s, .Parked, parent, session, lane_cap(s) + 1) is .Some(i) { return .Some(i) }
+    lru(s, .Parked, parent, session, 0)
+}
+
+/// Live lanes of `session`: its processes that aren't stopping.
+pub fn live_lanes(s: PoolState, session: str) -> u64 {
+    let n: u64 = 0
+    for slot in s.slots {
+        if slot.session == session && !slot.detached && !(slot.status is .Empty | .Stopping) { n += 1 }
+    }
+    n
+}
+
+/// A lane number no live process of `session` uses.
+priv fn next_lane(s: PoolState, session: str) -> u64 {
+    let top: u64 = 0
+    for slot in s.slots {
+        if slot.session == session && !(slot.status is .Empty) && slot.lane > top { top = slot.lane }
+    }
+    top + 1
+}
+
+/// The least recently used idle lane of `session`.
+priv fn lane_lru(s: PoolState, session: str) -> Option<u64> {
+    let pick: Option<u64> = .None
+    let oldest: u64 = std.u64.MAX
+    for i in 0..s.slots.len() {
+        let slot = s.slots[i]
+        if slot.session == session && !slot.detached && slot.status is .Idle && slot.last_used_ns < oldest {
+            pick = .Some(i)
+            oldest = slot.last_used_ns
+        }
+    }
+    pick
 }
 
 /// The missing (or twice-answered) parked calls of `pending` that `tail` doesn't settle.
@@ -495,12 +613,16 @@ pub fn missing_results(tail: Tail, pending: [str]) -> Vec<str> {
     out
 }
 
-priv fn lru(s: PoolState, status: SlotStatus, exclude: str) -> Option<u64> {
+/// The least recently used process in `status`, not of session `exclude` nor `also`, among
+/// sessions holding at least `min_lanes` lanes.
+priv fn lru(s: PoolState, status: SlotStatus, exclude: str, also: str, min_lanes: u64) -> Option<u64> {
     let pick: Option<u64> = .None
     let oldest: u64 = std.u64.MAX
     for i in 0..s.slots.len() {
         let slot = s.slots[i]
         if !exclude.is_empty() && slot.session == exclude { continue }
+        if !also.is_empty() && slot.session == also { continue }
+        if min_lanes > 0 && (slot.detached || live_lanes(s, slot.session) < min_lanes) { continue }
         if slot.status == status && slot.last_used_ns < oldest {
             pick = .Some(i)
             oldest = slot.last_used_ns
@@ -659,9 +781,9 @@ priv fn checkpoint_of(slot: Slot, msg_id: str, uuid: str, wall_ms: u64) -> Check
 }
 
 priv fn PoolState.add_checkpoint(mut s: PoolState, move cp: Checkpoint) {
-    s.checkpoints.retain { c => !(c.session == cp.session && c.len == cp.len && c.head == cp.head) }
+    s.checkpoints.retain { c => !(c.session == cp.session && c.len == cp.len && c.head == cp.head && c.digest == cp.digest) }
     let mine = s.checkpoints.filter { c => c.session == cp.session }.len()
-    if mine >= MAX_SESSION_CHECKPOINTS {
+    if mine >= MAX_SESSION_CHECKPOINTS * lane_cap(s) {
         for k in 0..s.checkpoints.len() {
             if s.checkpoints[k].session == cp.session {
                 let _ = try s.checkpoints.remove(k)
@@ -733,7 +855,7 @@ pub fn cancel_in(mut s: PoolState, turn: u64) -> Vec<u64> {
 }
 
 pub fn counts_in(s: PoolState) -> Counts {
-    let c = Counts { slots: s.slots.len() }
+    let c = Counts { slots: s.slots.len(), lanes_per_session: s.config.lanes }
     for slot in s.slots {
         match slot.status {
             .Empty => {},
@@ -938,7 +1060,7 @@ pub layer Pool.Memory(config: PoolConfig): Pool needs { Wake, std.sys.Clock, std
     fn slot_info(slot: u64) -> Option<SlotInfo> {
         state.with { mut s =>
             let info: Option<SlotInfo> = if s.slots.get_view(slot) is .Some(x) {
-                .Some(SlotInfo { status: x.status, pid: x.pid, session: x.session.clone(), session_id: x.session_id.clone(), turns_served: x.turns_served })
+                .Some(SlotInfo { status: x.status, pid: x.pid, session: x.session.clone(), lane: x.lane, session_id: x.session_id.clone(), turns_served: x.turns_served })
             } else { .None }
             info
         }

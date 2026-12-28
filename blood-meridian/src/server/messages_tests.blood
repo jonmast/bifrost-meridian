@@ -520,7 +520,7 @@ test "tool calls end the reply and their results continue the same process" {
     }
 }
 
-test "every request needs a session, sessions run side by side, and one session waits its turn" {
+test "every request needs a session, sessions run side by side, and a repeated request waits its turn" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
         defer dir.close_quiet()
@@ -554,18 +554,18 @@ test "every request needs a session, sessions run side by side, and one session 
                 assert streamed_text(sse(ra.body)).starts_with("a from ") && streamed_text(sse(rb.body)).starts_with("b from ")
                 assert pid_in(streamed_text(sse(ra.body))) != pid_in(streamed_text(sse(rb.body)))
 
-                // A second request on a session mid-turn waits for it, then is served.
+                // The same request again on a session mid-turn waits for that turn, then is served.
                 let s1 = send_req(port, "POST", "/v1/messages", oc("S"), body_of("opus", true, [user("slow:first")], ""))
                 assert poll_until(5_000) { starts(root) == 3 }
                 let warm = blood_meridian.cc.Pool.counts().warm
-                let s2 = send_req(port, "POST", "/v1/messages", oc("S"), body_of("opus", true, [user("say:second")], ""))
+                let s2 = send_req(port, "POST", "/v1/messages", oc("S"), body_of("opus", true, [user("slow:first")], ""))
                 // It doesn't open a second process for the session while the first runs.
                 std.sys.Clock.sleep(std.time.millis(300))
-                assert blood_meridian.cc.Pool.counts().warm == warm && blood_meridian.cc.Pool.counts().busy == 1
+                assert blood_meridian.cc.Pool.counts().warm == warm && blood_meridian.cc.Pool.counts().busy == 1 && Flights.waiting() == 1
                 let r1 = read_res(s1, 20_000)
                 let r2 = read_res(s2, 20_000)
                 assert streamed_text(sse(r1.body)).starts_with("first from ")
-                assert r2.status == 200 && streamed_text(sse(r2.body)).starts_with("second from ")
+                assert r2.status == 200 && streamed_text(sse(r2.body)).starts_with("first from ")
                 true
             }?
             assert ok
@@ -879,11 +879,14 @@ test "the wait queue is first come first served, per session and for permits" {
     // Permits go to the oldest waiter that can use one.
     assert !wq_reserve(mut q, c, 2)
     assert wq_reserve(mut q, a, 2) && wq_reserve(mut q, c, 2) && !wq_reserve(mut q, d, 2)
-    // A waiter whose session is mid-turn gives its permit back and stops claiming one.
-    wq_release(mut q, a)
-    wq_set_blocked(mut q, a, true)
-    assert wq_reserve(mut q, d, 2) && q.permits == 2
-    // Leaving moves the session's next waiter to the head.
+    // A waiter whose lane is mid-turn gives its permit back and stops claiming one. B may then try
+    // (it may want another lane) and comes first for the permit; blocked on the same lane as A, it
+    // doesn't.
+    let _ = wq_block(mut q, a, 1, false)
+    assert q.permits == 1 && wq_may_try(q, b) && !wq_reserve(mut q, d, 2)
+    let _ = wq_block(mut q, b, 1, false)
+    assert !wq_may_try(q, b) && wq_reserve(mut q, d, 2) && q.permits == 2
+    // Leaving moves the session's next waiter on that lane to the head.
     let v = q.version
     wq_leave(mut q, a)
     assert wq_may_try(q, b) && q.version > v
@@ -892,7 +895,68 @@ test "the wait queue is first come first served, per session and for permits" {
     assert wq_enqueue(mut full, "x", true, 1).is_some() && wq_enqueue(mut full, "y", true, 1).is_none()
 }
 
-test "waiters on one session are served in order and hold no permit; the queue is bounded" {
+test "waiters of one session queue per lane, and behind the session's lane cap" {
+    let q = WaitQueue {}
+    let a = wq_enqueue(mut q, "S", true, 10) ?? 0
+    let b = wq_enqueue(mut q, "S", true, 10) ?? 0
+    let c = wq_enqueue(mut q, "S", true, 10) ?? 0
+    // Untried, they go in arrival order.
+    assert wq_may_try(q, a) && !wq_may_try(q, b)
+    // A waits on lane 1: B may try. Waiting on lane 1 too, B is behind A; on lane 2 it isn't.
+    let _ = wq_block(mut q, a, 1, false)
+    assert wq_may_try(q, b) && !wq_may_try(q, c)
+    let _ = wq_block(mut q, b, 1, false)
+    assert !wq_may_try(q, b) && wq_may_try(q, c)
+    let _ = wq_block(mut q, b, 2, false)
+    assert wq_may_try(q, b)
+    // Only a waiter blocked on the lane cap holds back newer requests that would start a lane.
+    assert !wq_behind(q, c, CAP_LANE)
+    let _ = wq_block(mut q, a, CAP_LANE, false)
+    assert wq_behind(q, c, CAP_LANE) && !wq_behind(q, a, CAP_LANE)
+}
+
+test "a waiter retrying never looks unblocked to the others, and a change of what it waits for moves the version" {
+    let q = WaitQueue {}
+    let a = wq_enqueue(mut q, "S", true, 10) ?? 0
+    let b = wq_enqueue(mut q, "S", true, 10) ?? 0
+    let _ = wq_block(mut q, a, 1, false)
+    let _ = wq_block(mut q, b, 2, false)
+    // A retries: it takes a permit and asks the pool. Meanwhile B (on another lane) may still try
+    // and get a permit, so it never records a version it would sleep on wrongly.
+    assert wq_may_try(q, a) && wq_reserve(mut q, a, 10)
+    assert wq_may_try(q, b) && wq_reserve(mut q, b, 10)
+    wq_release(mut q, b)
+    // A's lane is still busy: its permit goes back in the same step as it blocks again.
+    let v = q.version
+    let _ = wq_block(mut q, a, 1, false)
+    assert q.version > v && q.permits == 0
+    // Blocking again on the same thing changes nothing, so nobody spins; another lane does.
+    let v2 = q.version
+    let _ = wq_block(mut q, a, 1, false)
+    assert q.version == v2
+    let _ = wq_block(mut q, a, 3, false)
+    assert q.version > v2
+}
+
+test "a waiter blocked on a full pool keeps its permit and holds back only new processes of its session" {
+    let q = WaitQueue {}
+    let delegate = wq_enqueue(mut q, "S", true, 10) ?? 0
+    let parent = wq_enqueue(mut q, "S", true, 10) ?? 0
+    assert wq_reserve(mut q, delegate, 10)
+    let _ = wq_block(mut q, delegate, SLOT_LANE, true)
+    assert q.permits == 1
+    // The parent's tool_result may still try and get a permit: it continues a lane, needing no slot.
+    assert wq_may_try(q, parent) && wq_reserve(mut q, parent, 10)
+    // But it would start no process ahead of the delegate.
+    assert wq_behind(q, parent, SLOT_LANE) && !wq_behind(q, delegate, SLOT_LANE)
+    // Another request that found no slot waits behind the delegate.
+    let _ = wq_block(mut q, parent, SLOT_LANE, true)
+    assert !wq_may_try(q, parent) && q.permits == 2
+    wq_leave(mut q, delegate)
+    assert wq_may_try(q, parent)
+}
+
+test "waiters on one lane are served in order and hold no permit; the queue is bounded" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
         defer dir.close_quiet()
@@ -902,23 +966,24 @@ test "waiters on one session are served in order and hold no permit; the queue i
             let ok = with_server(settings) { port =>
                 let a = send_req(port, "POST", "/v1/messages", ocr("S", "a"), body_of("opus", true, [user("sleepy:a")], ""))
                 assert poll_until(5_000) { starts(root) == 1 }
-                let b = send_req(port, "POST", "/v1/messages", ocr("S", "b"), body_of("opus", true, [user("say:b")], ""))
+                // B and C repeat A's running request: they wait for its lane.
+                let b = send_req(port, "POST", "/v1/messages", ocr("S", "b"), body_of("opus", true, [user("sleepy:a"), reply("x"), user("say:b")], ""))
                 assert poll_until(5_000) { Flights.waiting() == 1 }
                 // B waits on S without a permit: another session is served at once.
                 assert Flights.permits() == 1
                 let other = call(port, "POST", "/v1/messages", ocr("T", "t"), body_of("opus", true, [user("say:t")], ""))
                 assert streamed_text(sse(other.body)).starts_with("t from ")
-                let c = send_req(port, "POST", "/v1/messages", ocr("S", "c"), body_of("opus", true, [user("say:c")], ""))
+                let c = send_req(port, "POST", "/v1/messages", ocr("S", "c"), body_of("opus", true, [user("sleepy:a"), reply("y"), user("say:c")], ""))
                 assert poll_until(5_000) { Flights.waiting() == 2 }
                 assert Flights.permits() == 1
                 // The queue is full: a third waiter is refused before any header.
                 let busy = call(port, "POST", "/v1/messages", ocr("S", "x"), body_of("opus", true, [user("say:x")], ""))
                 assert busy.status == 503 && std.text.lower(busy.head).contains("retry-after: 5") && s_at(jv(busy.body), ["error", "type"]) == "overloaded_error"
-                // A leaves; B then C are served, in that order.
+                // A leaves; B then C are served, in that order (each replays: nothing saved matches).
                 close_conn(move a)
                 let rb = read_res(move b, 20_000)
                 let rc = read_res(move c, 20_000)
-                assert streamed_text(sse(rb.body)).starts_with("b from ") && streamed_text(sse(rc.body)).starts_with("c from ")
+                assert rb.status == 200 && streamed_text(sse(rb.body)) == "unknown" && streamed_text(sse(rc.body)) == "unknown"
                 // The session log holds request lines newest first.
                 let lines = jv(call(port, "GET", "/telemetry/logs?category=session&limit=500", [], "").body)
                 let order: Vec<str> = []
@@ -933,4 +998,208 @@ test "waiters on one session are served in order and hold no permit; the queue i
             assert ok
         }
     }
+}
+
+priv fn hermes(session: str, id: str) -> Vec<(str, str)> {
+    [("user-agent", "HermesAgent/1.0.8"), ("x-session-id", session.clone()), ("x-request-id", id.clone())]
+}
+
+priv fn system(text: str) -> str {
+    ",\"system\":${std.json.encode(text.clone())}"
+}
+
+/// The pid in a fake tool_use id `toolu_<pid>_<turn>_<n>`.
+priv fn tool_pid(id: str) -> u64 {
+    let parts = id.split("_")
+    if parts.len() < 2 { return 0 }
+    std.num.parse_u64(parts[1]) ?? 0
+}
+
+/// The request line logged for request `id`.
+priv fn line_of(port: u16, id: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    let lines = jv(call(port, "GET", "/telemetry/logs?category=session&limit=500", [], "").body)
+    for i in 0..lines.len() {
+        let e = (lines.at_view(i) ?? std.json.Value.Null).to_owned()
+        if s_at(e, ["requestId"]) == id { return s_at(e, ["message"]) }
+    }
+    ""
+}
+
+test "a Hermes conversation's delegates and side calls run on lanes of their own beside the parked parent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 6, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 20_000)) { port =>
+                let parent = "$TOOLS${system("You are Hermes.")}"
+                let delegate = system("You are a Hermes subagent.")
+                // The parent parks on a tool call (its delegate_task).
+                let p1 = call(port, "POST", "/v1/messages", hermes("H", "p1"), body_of("opus", true, [user("tools:1")], parent))
+                let ids = tool_ids(sse(p1.body))
+                assert p1.status == 200 && ids.len() == 1
+                let parent_pid = tool_pid(ids[0])
+                assert runs(parent_pid) && s_at(row_of(port, "p1", 2_000), ["adapter"]) == "generic"
+                // A title call on the same id: a lane of its own, and the parent stays parked.
+                let title = call(port, "POST", "/v1/messages", hermes("H", "title"), body_of("haiku", false, [user("say:title")], system("Generate a short title.")))
+                assert title.status == 200 && title.body.contains("title from ")
+                assert blood_meridian.cc.Pool.counts().parked == 1 && runs(parent_pid)
+                // Two delegates at once, each with its own task: both run beside the parked parent.
+                let d1 = send_req(port, "POST", "/v1/messages", hermes("H", "d1"), body_of("opus", true, [user("slow:d1")], delegate))
+                let d2 = send_req(port, "POST", "/v1/messages", hermes("H", "d2"), body_of("opus", true, [user("slow:d2")], delegate))
+                assert poll_until(5_000) { starts(root) == 2 && blood_meridian.cc.Pool.counts().busy == 2 }
+                assert blood_meridian.cc.Pool.counts().parked == 1 && runs(parent_pid)
+                let t1 = streamed_text(sse(read_res(d1, 20_000).body))
+                let t2 = streamed_text(sse(read_res(d2, 20_000).body))
+                assert t1.starts_with("d1 from ") && t2.starts_with("d2 from ") && pid_in(t1) != pid_in(t2)
+                // Their next turns continue their own processes.
+                let d1b = call(port, "POST", "/v1/messages", hermes("H", "d1b"), body_of("opus", true, [user("slow:d1"), reply(t1), user("say:d1 again")], delegate))
+                assert streamed_text(sse(d1b.body)) == "d1 again from ${pid_in(t1)}"
+                let d2b = call(port, "POST", "/v1/messages", hermes("H", "d2b"), body_of("opus", true, [user("slow:d2"), reply(t2), user("say:d2 again")], delegate))
+                assert streamed_text(sse(d2b.body)) == "d2 again from ${pid_in(t2)}"
+                assert s_at(row_of(port, "d1b", 2_000), ["lineageType"]) == "continuation"
+                // The parent's result continues its live process: no fork, no replay.
+                let p2 = call(port, "POST", "/v1/messages", hermes("H", "p2"), body_of("opus", true, [user("tools:1"), tool_turn(ids)], parent))
+                assert streamed_text(sse(p2.body)) == "got r1;"
+                let r1 = row_of(port, "p1", 2_000)
+                let r2 = row_of(port, "p2", 2_000)
+                assert s_at(r2, ["lineageType"]) == "continuation" && s_at(r2, ["sdkSessionId"]) == s_at(r1, ["sdkSessionId"])
+                let line = line_of(port, "p2")
+                assert line.contains(" route=continued ") && line.contains(" key=H/1 ")
+                assert line_of(port, "title").contains(" key=H/2 ")
+                // Four processes in all: the parent, the title and the two delegates.
+                assert argv_files(root) == 4 && runs(parent_pid)
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+test "on a full pool the lane cap takes only idle lanes, and a new conversation waits while none is" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let pool = blood_meridian.cc.PoolConfig { lanes: 2, ..e2e_pool(root, 2, 10_000) }
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(pool), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 20_000)) { port =>
+                let p1 = call(port, "POST", "/v1/messages", hermes("L", "p1"), body_of("opus", true, [user("tools:1")], TOOLS))
+                let ids = tool_ids(sse(p1.body))
+                let parent_pid = tool_pid(ids[0])
+                let d = send_req(port, "POST", "/v1/messages", hermes("L", "d"), body_of("opus", true, [user("slow:d")], system("delegate")))
+                assert poll_until(5_000) { starts(root) == 1 && blood_meridian.cc.Pool.counts().busy == 1 }
+                // Two lanes, one parked and one running: the title waits.
+                let t = send_req(port, "POST", "/v1/messages", hermes("L", "t"), body_of("opus", true, [user("say:title")], system("title")))
+                assert poll_until(5_000) { Flights.waiting() == 1 }
+                assert blood_meridian.cc.Pool.counts().warm == 2
+                let td = streamed_text(sse(read_res(d, 20_000).body))
+                // Once the delegate's lane is idle, the title takes it; the parked parent stays.
+                let tt = streamed_text(sse(read_res(t, 20_000).body))
+                assert td.starts_with("d from ") && tt.starts_with("title from ")
+                assert poll_until(5_000) { !runs(pid_in(td)) }
+                assert runs(parent_pid) && blood_meridian.cc.Pool.counts().parked == 1
+                let p2 = call(port, "POST", "/v1/messages", hermes("L", "p2"), body_of("opus", true, [user("tools:1"), tool_turn(ids)], TOOLS))
+                assert streamed_text(sse(p2.body)) == "got r1;" && s_at(row_of(port, "p2", 2_000), ["lineageType"]) == "continuation"
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+test "a rewritten history starts a new lane, and the old lane idles out" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let pool = blood_meridian.cc.PoolConfig { idle_timeout_ns: 5_000_000_000, ..e2e_pool(root, 4, 10_000) }
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(pool), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 20_000)) { port =>
+                let a = streamed_text(sse(call(port, "POST", "/v1/messages", hermes("K", "k1"), body_of("opus", true, [user("say:a")], "")).body))
+                let old = pid_in(a)
+                let b = streamed_text(sse(call(port, "POST", "/v1/messages", hermes("K", "k2"), body_of("opus", true, [user("say:a"), reply(a), user("say:b")], "")).body))
+                assert b == "b from $old"
+                // Compaction rewrote the history into a summary: nothing saved matches, so it replays on a new lane.
+                let compacted: Vec<str> = [user("Summary: the user said a, then b."), reply("Noted."), user("say:c")]
+                let c = streamed_text(sse(call(port, "POST", "/v1/messages", hermes("K", "k3"), body_of("opus", true, compacted, "")).body))
+                assert c == "unknown" && blood_meridian.cc.Pool.counts().warm == 2 && runs(old)
+                let r3 = row_of(port, "k3", 2_000)
+                assert s_at(r3, ["lineageType"]) == "diverged" && line_of(port, "k3").contains(" key=K/2 ")
+                // The new lane continues; the old one is stopped once it has been idle long enough.
+                compacted.push(reply(c))
+                compacted.push(user("say:d"))
+                let d = streamed_text(sse(call(port, "POST", "/v1/messages", hermes("K", "k4"), body_of("opus", true, compacted, "")).body))
+                assert d.starts_with("d from ") && pid_in(d) != old
+                assert s_at(row_of(port, "k4", 2_000), ["sdkSessionId"]) == s_at(r3, ["sdkSessionId"])
+                assert poll_until(10_000) { !runs(old) }
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+test "two delegates with the same first request take turns once, then each has its own lane" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 4, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 20_000)) { port =>
+                let delegate = system("You are a Hermes subagent.")
+                let d1 = send_req(port, "POST", "/v1/messages", hermes("Q", "q1"), body_of("opus", true, [user("slow:same")], delegate))
+                assert poll_until(5_000) { starts(root) == 1 }
+                let d2 = send_req(port, "POST", "/v1/messages", hermes("Q", "q2"), body_of("opus", true, [user("slow:same")], delegate))
+                // The second repeats the first's running request: it waits for that lane.
+                assert poll_until(5_000) { Flights.waiting() == 1 }
+                assert blood_meridian.cc.Pool.counts().busy == 1
+                let t1 = streamed_text(sse(read_res(d1, 20_000).body))
+                let t2 = streamed_text(sse(read_res(d2, 20_000).body))
+                assert t1.starts_with("same from ") && t2.starts_with("same from ") && pid_in(t1) != pid_in(t2)
+                // Their next turns continue their own lanes.
+                let n1 = call(port, "POST", "/v1/messages", hermes("Q", "q3"), body_of("opus", true, [user("slow:same"), reply(t1), user("say:one")], delegate))
+                let n2 = call(port, "POST", "/v1/messages", hermes("Q", "q4"), body_of("opus", true, [user("slow:same"), reply(t2), user("say:two")], delegate))
+                assert streamed_text(sse(n1.body)) == "one from ${pid_in(t1)}" && streamed_text(sse(n2.body)) == "two from ${pid_in(t2)}"
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+test "a waiter records only its own version bump, never one made by another waiter during its try" {
+    let q = WaitQueue {}
+    let w = wq_enqueue(mut q, "S", true, 10) ?? 0
+    let o = wq_enqueue(mut q, "T", true, 10) ?? 0
+    // W reads the version, then O blocks before W records anything: W must not absorb that bump.
+    let start = q.version
+    let _ = wq_block(mut q, o, 1, false)
+    assert version_seen(start, .None) == start && start != q.version
+    // W's own block, right after its read, is absorbed: no retry loop on its own give-back.
+    let start2 = q.version
+    assert wq_reserve(mut q, w, 10)
+    let mine = wq_block(mut q, w, 2, false)
+    assert version_seen(start2, .Some(mine)) == q.version
+    // Another bump first, then W's own: W keeps its start value and tries once more.
+    let start3 = q.version
+    let _ = wq_block(mut q, o, 3, false)
+    let late = wq_block(mut q, w, 4, false)
+    assert version_seen(start3, .Some(late)) == start3
+}
+
+test "a request behind a slot waiter gives its permit back to another session's continuation" {
+    let q = WaitQueue {}
+    let delegate = wq_enqueue(mut q, "S", true, 10) ?? 0
+    let side = wq_enqueue(mut q, "S", true, 10) ?? 0
+    let other = wq_enqueue(mut q, "T", true, 10) ?? 0
+    // The delegate found no free slot: it keeps its permit.
+    assert wq_reserve(mut q, delegate, 2)
+    let _ = wq_block(mut q, delegate, SLOT_LANE, true)
+    // The side call got the last permit but is only behind the delegate: it gives it back.
+    assert wq_reserve(mut q, side, 2) && !wq_reserve(mut q, other, 2)
+    let _ = wq_block(mut q, side, SLOT_LANE, false)
+    assert q.permits == 1 && !wq_may_try(q, side)
+    // Another session's continuation takes it.
+    assert wq_may_try(q, other) && wq_reserve(mut q, other, 2)
 }

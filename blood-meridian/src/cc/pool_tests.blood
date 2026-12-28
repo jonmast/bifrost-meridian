@@ -315,21 +315,21 @@ test "a divergent history forks from the last matching point" {
                 let session = session_of(s1)
                 let (t2, _, _) = start("a", conv([user("say:a"), assistant("a from $pid"), user("say:b")]))
                 let _ = wait_turn(t2, 10_000)
-                // The client edits its second message: fork after the first reply.
+                // The client edits its second message: fork after the first reply, on a new lane.
                 let (t3, s3, r3) = start("a", conv([user("say:a"), assistant("a from $pid"), user("say:c")]))
-                assert r3 == Route.Forked
+                assert r3 == Route.Forked && s3 != s1
                 let events = wait_turn(t3, 10_000)
                 let pid3 = pid_of(s3)
                 assert pid3 != pid && pid3 != 0
                 assert final_of(events) == "done:c from $pid3"
-                assert gone_within(pid, "fake-claude", 3_000)
+                assert runs(pid, "fake-claude")
                 let argv = read_file("${dir.path()}/profiles/claude/fake-$pid3.argv")
                 let at = last_uuid(dir.path(), pid, "msg_${pid}_1")
                 assert argv.contains("--resume\n$session\n--fork-session\n--resume-session-at\n$at\n--session-id\n${session_of(s3)}\n")
                 // A changed system prompt is a new launch key: the conversation forks onto it.
                 let other = LaunchSpec { system_prompt: "changed", ..spec() }
                 let (t4, s4, r4) = start_with(other, "a", conv([user("say:a"), assistant("a from $pid"), user("say:c"), assistant("c from $pid3"), user("say:d")]))
-                assert r4 == Route.Forked
+                assert r4 == Route.Forked && s4 == s3
                 assert final_of(wait_turn(t4, 10_000)) == "done:d from ${pid_of(s4)}"
                 // Nothing matches an edited first message: a new process gets the history as text.
                 let (t5, _, r5) = start("a", conv([user("say:x"), assistant("never said"), user("say:y")]))
@@ -502,7 +502,7 @@ test "conversations run in parallel; a repeated request waits for its turn" {
                 let (ta, sa, _) = start("a", conv([user("slow:a")]))
                 let (tb, sb, _) = start("b", conv([user("slow:b")]))
                 assert ta != 0 && tb != 0 && sa != sb
-                assert Pool.acquire(TurnRequest { spec: spec(), messages: conv([user("slow:a")]), session: "a" }) == Acquired.SessionBusy
+                assert Pool.acquire(TurnRequest { spec: spec(), messages: conv([user("slow:a")]), session: "a" }) == Acquired.SessionBusy { lane: 1 }
                 // Both started their second-long reply before either finished.
                 let both = false
                 let deadline = std.sys.Clock.now() + 5_000_000_000
@@ -655,9 +655,75 @@ priv fn pure_state(slots: u64) -> PoolState {
 
 /// Ends the slot's turn as an actor would: idle after replying `reply`.
 priv fn finish_idle(mut s: PoolState, slot: u64, reply: str, uuid: str) {
+    idle_at(mut s, slot, reply, uuid, 3)
+}
+
+priv fn idle_at(mut s: PoolState, slot: u64, reply: str, uuid: str, now: u64) {
     let gen = s.slots[slot].gen
-    let _ = take_commands_in(mut s, slot, 2)
-    let _ = report_in(mut s, slot, gen, .Idle { digest: reply_digest(reply, []), msg_id: "m-$uuid", uuid: uuid.clone() }, 3, 3)
+    let _ = take_commands_in(mut s, slot, now)
+    let _ = report_in(mut s, slot, gen, .Idle { digest: reply_digest(reply, []), msg_id: "m-$uuid", uuid: uuid.clone() }, now, now)
+}
+
+/// Ends the slot's turn on the client tool calls `ids`, now parked.
+priv fn park_at(mut s: PoolState, slot: u64, ids: [str], uuid: str, now: u64) {
+    let gen = s.slots[slot].gen
+    let _ = take_commands_in(mut s, slot, now)
+    let _ = report_in(mut s, slot, gen, .Parked { digest: reply_digest("", ids), msg_id: "m-$uuid", uuid: uuid.clone(), pending: ids.to_vec() }, now, now)
+}
+
+priv fn lanes_state(slots: u64, lanes: u64) -> PoolState {
+    PoolState.new(PoolConfig { claude_path: "", config_root: "/cfg", slots, lanes, profiles: [blood_meridian.config.Profile { id: "claude", oauth_token: "t" }] })
+}
+
+test "a session holds several conversations, each on its own lane, up to its lane cap on a full pool" {
+    let s = lanes_state(3, 3)
+    let any = LaunchSpec { profile_id: "claude" }
+    let parent = LaunchSpec { profile_id: "claude", system_prompt: "parent" }
+    let child = LaunchSpec { profile_id: "claude", system_prompt: "delegate" }
+    // The parent parks on a tool call; two delegates start beside it, each on a lane of its own.
+    assert acquire_in_session(mut s, conv([user("main")]), "claude", "H", parent, "") is .Started { slot: 0, route: .Fresh, .. }
+    park_at(mut s, 0, ["t1"], "u1", 3)
+    assert acquire_in_session(mut s, conv([user("task one")]), "claude", "H", child, "") is .Started { slot: 1, route: .Fresh, .. }
+    assert acquire_in_session(mut s, conv([user("task two")]), "claude", "H", child, "") is .Started { slot: 2, route: .Fresh, .. }
+    assert s.slots[0].status == SlotStatus.Parked && s.slots[0].inbox.is_empty()
+    assert s.slots[0].lane == 1 && s.slots[1].lane == 2 && s.slots[2].lane == 3
+    // At the cap with no idle lane, another conversation waits for the cap, and a repeat of a
+    // running lane's request waits for that lane.
+    assert acquire_in_session(mut s, conv([user("title?")]), "claude", "H", any, "") == Acquired.SessionBusy { lane: 0 }
+    assert acquire_in_session(mut s, conv([user("task one")]), "claude", "H", child, "") == Acquired.SessionBusy { lane: 2 }
+    idle_at(mut s, 1, "one done", "u2", 4)
+    idle_at(mut s, 2, "two done", "u3", 5)
+    // A request queued behind one waiting for the cap may continue a lane but not start one.
+    let title = conv([user("title?")])
+    assert acquire_req(mut s, title, TurnRequest { spec: any.clone(), messages: title.clone(), session: "H", behind_cap: true }) == Acquired.SessionBusy { lane: 0 }
+    // The cap now takes the least recently used idle lane, never the parked parent.
+    assert acquire_in_session(mut s, title, "claude", "H", any, "") is .Started { slot: 1, route: .Fresh, .. }
+    // It keeps that lane's number.
+    assert s.slots[1].lane == 2 && s.slots[1].inbox[0] == Command.Stop
+    assert s.slots[0].status == SlotStatus.Parked && s.slots[0].inbox.is_empty()
+    // The parent's results continue its own process, and so does the second delegate's next turn.
+    let results = conv([user("main"), tool_calls(["t1"]), tool_results(["t1"])])
+    assert acquire_in_session(mut s, results, "claude", "H", parent, "") is .Started { slot: 0, route: .Continued, .. }
+    assert acquire_in_session(mut s, conv([user("task two"), assistant("two done"), user("more")]), "claude", "H", child, "") is .Started { slot: 2, route: .Continued, .. }
+}
+
+test "a full pool stops idle lanes of sessions with several lanes first, and never the requester's parked lane" {
+    let s = lanes_state(3, 4)
+    let any = LaunchSpec { profile_id: "claude" }
+    let _ = acquire_in_session(mut s, conv([user("a")]), "claude", "A", any, "")
+    idle_at(mut s, 0, "ra", "ua", 3)
+    let _ = acquire_in_session(mut s, conv([user("b1")]), "claude", "B", any, "")
+    idle_at(mut s, 1, "rb", "ub", 5)
+    let _ = acquire_in_session(mut s, conv([user("b2")]), "claude", "B", any, "")
+    park_at(mut s, 2, ["t"], "uc", 6)
+    // A's idle process is older, but B holds two lanes: its idle one goes.
+    assert acquire_in_session(mut s, conv([user("c")]), "claude", "C", any, "") is .Started { slot: 1, .. }
+    // B's next conversation takes A's idle slot; then nothing is free for it but its own parked lane.
+    assert acquire_in_session(mut s, conv([user("b3")]), "claude", "B", any, "") is .Started { slot: 0, .. }
+    assert acquire_in_session(mut s, conv([user("b4")]), "claude", "B", any, "") == Acquired.Full
+    assert s.slots[2].status == SlotStatus.Parked && s.slots[2].inbox.is_empty()
+    // Another session may still take a parked process when nothing else is free.
+    assert acquire_in_session(mut s, conv([user("d")]), "claude", "D", any, "") is .Started { slot: 2, .. }
 }
 
 test "acquire refuses bad requests and never takes a slot running a turn" {
@@ -669,9 +735,11 @@ test "acquire refuses bad requests and never takes a slot running a turn" {
     let first = acquire_pure(mut s, conv([user("x")]), "claude")
     assert first == Acquired.Started { turn: 1, slot: 0, route: .Fresh }
     assert s.slots[0].inbox.len() == 1 && s.slots[0].status == SlotStatus.Starting
-    // The session waits for its running turn, whatever it sends; another session finds no free slot.
-    assert acquire_pure(mut s, conv([user("x")]), "claude") == Acquired.SessionBusy
-    assert acquire_pure(mut s, conv([user("x"), assistant("other"), user("z")]), "claude") == Acquired.SessionBusy
+    // A request that repeats the running turn's request waits for its lane; another conversation,
+    // of this session or another, finds no free slot.
+    assert acquire_pure(mut s, conv([user("x")]), "claude") == Acquired.SessionBusy { lane: 1 }
+    assert acquire_pure(mut s, conv([user("x"), assistant("other"), user("z")]), "claude") == Acquired.SessionBusy { lane: 1 }
+    assert acquire_pure(mut s, conv([user("y")]), "claude") == Acquired.Full
     let any = LaunchSpec { profile_id: "claude" }
     assert acquire_in_session(mut s, conv([user("other")]), "claude", "o", any, "") == Acquired.Full
     shutdown_in(mut s)
@@ -697,7 +765,7 @@ test "two sessions with identical histories never share a process" {
     assert acquire_in_session(mut s2, conv([user("x")]), "other", "A", any, "") is .Started { slot: 1, .. }
 }
 
-test "a launch-key change forks within the session, onto the old process's slot" {
+test "a launch-key change forks the conversation onto its own lane's slot" {
     let s = pure_state(2)
     let any = LaunchSpec { profile_id: "claude" }
     let _ = acquire_in_session(mut s, conv([user("x")]), "claude", "A", any, "")
@@ -709,11 +777,13 @@ test "a launch-key change forks within the session, onto the old process's slot"
     assert s.slots[0].inbox.len() == 2 && s.slots[0].inbox[0] == Command.Stop
     assert s.slots[0].inbox[1] is .Spawn { job } && job.start is .Fork { from: "sid-1", at: .Some("u1"), .. }
     assert s.slots[1].status == SlotStatus.Empty
-    // An edited history in the same session replays on that same slot.
+    assert s.slots[0].lane == 1
+    // An edited history in the same session replays on a new lane; the old one stays.
     let s2 = pure_state(2)
     let _ = acquire_in_session(mut s2, conv([user("x")]), "claude", "A", any, "")
     finish_idle(mut s2, 0, "hi", "u1")
-    assert acquire_in_session(mut s2, conv([user("q"), assistant("r"), user("y")]), "claude", "A", any, "") is .Started { slot: 0, route: .Replayed, .. }
+    assert acquire_in_session(mut s2, conv([user("q"), assistant("r"), user("y")]), "claude", "A", any, "") is .Started { slot: 1, route: .Replayed, .. }
+    assert s2.slots[1].lane == 2 && s2.slots[0].status == SlotStatus.Idle && s2.slots[0].inbox.is_empty()
 }
 
 test "a compaction request forks from its parent's saved point and leaves the parent's process alone" {
@@ -750,7 +820,7 @@ test "a stopping process takes no turn, and its queued turns fail when it goes" 
     assert poll_in(mut s, turn, mut out, 4)
     assert final_of(out) == "failed:Crashed:claude exited"
     // The session waits while its process stops, then forks from its saved point.
-    assert acquire_pure(mut s, conv([user("x"), assistant("hi"), user("y")]), "claude") == Acquired.SessionBusy
+    assert acquire_pure(mut s, conv([user("x"), assistant("hi"), user("y")]), "claude") == Acquired.SessionBusy { lane: 0 }
     assert report_in(mut s, 0, gen, .Exited { kind: .Crashed, reason: "claude exited" }, 5, 5)
     assert s.slots[0].status == SlotStatus.Empty && s.generation == 2
     let again = acquire_pure(mut s, conv([user("x"), assistant("hi"), user("y")]), "claude")
@@ -835,7 +905,7 @@ test "a session forks only once the process holding its transcript has stopped" 
     // B evicts A's idle process; A comes straight back.
     assert acquire_in_session(mut s, conv([user("b")]), "claude", "B", any, "") is .Started { slot: 0, .. }
     let next = conv([user("x"), assistant("hi"), user("y")])
-    assert acquire_in_session(mut s, next, "claude", "A", any, "") == Acquired.SessionBusy
+    assert acquire_in_session(mut s, next, "claude", "A", any, "") == Acquired.SessionBusy { lane: 0 }
     // Once B's process has spawned, A's old one is gone; A waits only for a slot.
     let gen = s.slots[0].gen
     let _ = take_commands_in(mut s, 0, 2)
@@ -916,9 +986,49 @@ test "a child doesn't fork a transcript whose process is stopping in its own slo
     // The parent's process is told to stop (an idle timeout), and is still stopping.
     s.slots[0].status = .Stopping
     let child = conv([user("x"), assistant("hi"), user("summarize")])
-    assert acquire_in_session(mut s, child, "claude", "ses#fork-compaction", any, "ses") == Acquired.SessionBusy
+    assert acquire_in_session(mut s, child, "claude", "ses#fork-compaction", any, "ses") == Acquired.SessionBusy { lane: 0 }
     // Every slot busy: a request that would replay is refused as Full.
     let t = pure_state(1)
     let _ = acquire_in_session(mut t, conv([user("x")]), "claude", "A", any, "")
     assert acquire_in_session(mut t, conv([user("q"), assistant("r"), user("y")]), "claude", "B", any, "") == Acquired.Full
+}
+
+test "the lane cap is soft: past it a session takes empty slots, and is held to it only on a full pool" {
+    let s = lanes_state(6, 4)
+    let any = LaunchSpec { profile_id: "claude" }
+    // Four lanes, all parked on each other's side calls.
+    for k in 0..4 {
+        assert acquire_in_session(mut s, conv([user("conversation $k")]), "claude", "H", any, "") is .Started { route: .Fresh, .. }
+        park_at(mut s, k, ["t$k"], "u$k", 3 + k)
+    }
+    // A fifth runs while the pool has an empty slot, and so does a sixth.
+    assert acquire_in_session(mut s, conv([user("fifth")]), "claude", "H", any, "") is .Started { slot: 4, route: .Fresh, .. }
+    assert s.slots[4].lane == 5
+    assert acquire_in_session(mut s, conv([user("sixth")]), "claude", "H", any, "") is .Started { slot: 5, .. }
+    // The pool is full: the cap holds, and with no idle lane the next one waits.
+    assert acquire_in_session(mut s, conv([user("seventh")]), "claude", "H", any, "") == Acquired.SessionBusy { lane: 0 }
+    // Parked lanes still continue.
+    assert acquire_in_session(mut s, conv([user("conversation 0"), tool_calls(["t0"]), tool_results(["t0"])]), "claude", "H", any, "") is .Started { slot: 0, route: .Continued, .. }
+}
+
+test "under pool pressure, idle lanes of sessions over their cap go first" {
+    let s = lanes_state(6, 2)
+    let any = LaunchSpec { profile_id: "claude" }
+    // B: two idle lanes, at its cap.
+    let _ = acquire_in_session(mut s, conv([user("b1")]), "claude", "B", any, "")
+    idle_at(mut s, 0, "r", "b1", 3)
+    let _ = acquire_in_session(mut s, conv([user("b2")]), "claude", "B", any, "")
+    idle_at(mut s, 1, "r", "b2", 4)
+    // H: three lanes, over its cap (there was room), the newest idle.
+    for k in 2..5 {
+        let _ = acquire_in_session(mut s, conv([user("h$k")]), "claude", "H", any, "")
+        if k < 4 { park_at(mut s, k, ["t$k"], "h$k", 5 + k) } else { idle_at(mut s, k, "r", "h$k", 9) }
+    }
+    let _ = acquire_in_session(mut s, conv([user("c")]), "claude", "C", any, "")
+    // B's idle lanes are older, but H is over its cap: its idle lane goes.
+    assert acquire_in_session(mut s, conv([user("d")]), "claude", "D", any, "") is .Started { slot: 4, .. }
+    // A request queued behind one waiting for a slot starts no process, but may continue a lane.
+    let next = conv([user("b1"), assistant("r"), user("more")])
+    assert acquire_req(mut s, conv([user("b9")]), TurnRequest { spec: any.clone(), messages: conv([user("b9")]), session: "B", behind_slot: true }) == Acquired.SessionBusy { lane: SLOT_WAIT }
+    assert acquire_req(mut s, next, TurnRequest { spec: any.clone(), messages: next.clone(), session: "B", behind_slot: true }) is .Started { slot: 0, route: .Continued, .. }
 }

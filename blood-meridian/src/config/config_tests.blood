@@ -109,8 +109,9 @@ test "process pool, paths and retention settings" {
         let d = from_env()?
         assert d.home == "/home/claude" && d.config_root == "/home/claude/.config/meridian" && d.workdir == ""
         assert d.warm_processes == 10 && d.process_idle_ms == 600_000 && d.upstream_idle_ms == 90_000
-        assert d.retention_days == 30 && d.retention_interval_hours == 24
+        assert d.retention_days == 30 && d.retention_interval_hours == 24 && d.lanes_per_session == 4
         std.sys.Env.Test.set("MERIDIAN_CONFIG_DIR", "/cfg")
+        std.sys.Env.Test.set("BLOOD_MERIDIAN_LANES_PER_SESSION", "2")
         std.sys.Env.Test.set("MERIDIAN_WORKDIR", "/app")
         std.sys.Env.Test.set("BLOOD_MERIDIAN_WARM_PROCESSES", "3")
         std.sys.Env.Test.set("BLOOD_MERIDIAN_PROCESS_IDLE_SECONDS", "60")
@@ -120,7 +121,7 @@ test "process pool, paths and retention settings" {
         let s = from_env()?
         assert s.config_root == "/cfg" && s.workdir == "/app"
         assert s.warm_processes == 3 && s.process_idle_ms == 60_000 && s.upstream_idle_ms == 1000
-        assert s.retention_days == 7 && s.retention_interval_hours == 24
+        assert s.retention_days == 7 && s.retention_interval_hours == 24 && s.lanes_per_session == 2
         assert s.warnings.len() == 1 && s.warnings[0].contains("MERIDIAN_RETENTION_INTERVAL_HOURS")
     }
 }

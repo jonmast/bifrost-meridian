@@ -21,6 +21,7 @@ pub fn pool_config(s: blood_meridian.config.Settings) -> PoolConfig needs { std.
         run_dir: if s.config_root.is_empty() { "/tmp/blood-meridian" } else { std.path.join(s.config_root, "run") },
         profiles: s.profiles.clone(),
         slots: s.warm_processes,
+        lanes: s.lanes_per_session,
         idle_timeout_ns: s.process_idle_ms * 1_000_000,
         stall_timeout_ns: s.upstream_idle_ms * 1_000_000,
         host_env: host_env(),
