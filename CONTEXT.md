@@ -12,8 +12,12 @@ _Avoid_: proxy, router
 The bridge that exposes a Claude subscription as an Anthropic/OpenAI-compatible API. It is an **Upstream** of the Gateway, not a client entry point.
 _Avoid_: Claude proxy, CC gateway
 
+**Blood Meridian**:
+Our reimplementation of **Meridian** in Blood, which keeps one Claude Code process per **Session**. It is the same kind of **Upstream**; at any time either it or Meridian serves the Gateway's Claude requests, never both.
+_Avoid_: Meridian 2, the Blood port
+
 **Upstream**:
-A provider the Gateway forwards requests to (Meridian, or a direct vendor API).
+A provider the Gateway forwards requests to (Meridian or Blood Meridian, or a direct vendor API).
 
 **Virtual Key**:
 The Gateway's credential for one user's client, or for one user's client on one machine when the Gateway creates it on a Pocket ID sign-in. The Gateway mints and owns it; it is not an Upstream's key. Clients present a Virtual Key or a Pocket ID token, which the Gateway swaps for the Virtual Key of that user, client and machine, so the Gateway attributes every request to a Virtual Key.
@@ -40,12 +44,16 @@ The full Claude account sign-in that the **Telemetry Hub** holds only to read Cl
 _Avoid_: usage login, credentials file
 
 **Telemetry Hub**:
-Sextant, the standalone service that keeps history the Gateway and Upstreams don't: each Upstream's **Quota** with projected exhaustion, and every request joined across the Gateway and Meridian.
+Sextant, the standalone service that keeps history the Gateway and Upstreams don't: each Upstream's **Quota** with projected exhaustion, and every request joined across the Gateway and Meridian (or Blood Meridian).
 _Avoid_: Quota Service (its old name), quota plugin
 
 **Session**:
-A client's conversation, identified by the client's own session ID (an OpenCode session). A subagent runs in its own Session, linked to the Session that spawned it. Not Meridian's internal Claude Code session.
+A client's conversation, identified by the client's own session ID (an OpenCode session). A subagent runs in its own Session, linked to the Session that spawned it. Not Meridian's or Blood Meridian's internal Claude Code session.
 _Avoid_: conversation, thread
+
+**Detached one-shot**:
+A Claude request that belongs to no **Session**: a client's side call, such as OpenCode's title or summary, sent without a Session ID. It is answered once and nothing carries over from it.
+_Avoid_: sessionless request
 
 **Cache Miss**:
 A request that reads less from the prompt cache than the previous request in its **Session** left there. Distinct from the Gateway's own response cache.
