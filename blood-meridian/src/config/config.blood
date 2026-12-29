@@ -11,7 +11,9 @@ pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 120_000
 pub const DEFAULT_CLAUDE_PATH: str = "/usr/local/bin/claude"
 pub const DEFAULT_WARM_PROCESSES: u64 = 8
 pub const DEFAULT_LANES_PER_SESSION: u64 = 4
-pub const DEFAULT_PROCESS_IDLE_SECONDS: u64 = 120
+pub const DEFAULT_PROCESS_IDLE_SECONDS: u64 = 30
+pub const DEFAULT_PARKED_IDLE_SECONDS: u64 = 120
+pub const DEFAULT_PROCESS_MAX_RSS_MB: u64 = 1024
 pub const DEFAULT_UPSTREAM_IDLE_MS: u64 = 90_000
 pub const DEFAULT_RETENTION_DAYS: u64 = 30
 pub const DEFAULT_RETENTION_INTERVAL_HOURS: u64 = 24
@@ -56,8 +58,15 @@ pub struct Settings {
     pub warm_processes: u64 = DEFAULT_WARM_PROCESSES,
     /// The most live processes (lanes) one session holds at once (`BLOOD_MERIDIAN_LANES_PER_SESSION`).
     pub lanes_per_session: u64 = DEFAULT_LANES_PER_SESSION,
-    /// An idle or parked process is stopped after this long unused.
-    pub process_idle_ms: u64 = 120_000,
+    /// An idle process (its turn ended, nothing parked) is stopped after this long unused
+    /// (`BLOOD_MERIDIAN_PROCESS_IDLE_SECONDS`).
+    pub process_idle_ms: u64 = seconds_ms(DEFAULT_PROCESS_IDLE_SECONDS),
+    /// A parked process (waiting for the client's tool results) is stopped after this long
+    /// (`BLOOD_MERIDIAN_PARKED_IDLE_SECONDS`).
+    pub parked_idle_ms: u64 = seconds_ms(DEFAULT_PARKED_IDLE_SECONDS),
+    /// A process past this resident memory when a turn ends idle is stopped; `0` never
+    /// (`BLOOD_MERIDIAN_PROCESS_MAX_RSS_MB`).
+    pub process_max_rss_mb: u64 = DEFAULT_PROCESS_MAX_RSS_MB,
     /// A running turn fails after this long without output (`MERIDIAN_UPSTREAM_IDLE_MS`).
     pub upstream_idle_ms: u64 = DEFAULT_UPSTREAM_IDLE_MS,
     pub retention_days: u64 = DEFAULT_RETENTION_DAYS,
@@ -88,6 +97,11 @@ pub struct Settings {
     pub proxy_cwd: str = "",
     /// Values that were ignored for their defaults, to report at startup.
     pub warnings: Vec<str> = [],
+}
+
+/// `seconds` in milliseconds, for field defaults.
+pub fn seconds_ms(seconds: u64) -> u64 {
+    seconds * 1000
 }
 
 /// A setting that can't be used. `message` names the variable but never echoes a secret.
@@ -125,6 +139,8 @@ pub fn from_env() -> Settings needs { std.sys.Env } fails { Invalid } {
     s.warm_processes = blood_positive(mut s.warnings, "BLOOD_MERIDIAN_WARM_PROCESSES", std.num.max(DEFAULT_WARM_PROCESSES, s.max_concurrent))
     s.lanes_per_session = blood_positive(mut s.warnings, "BLOOD_MERIDIAN_LANES_PER_SESSION", DEFAULT_LANES_PER_SESSION)
     s.process_idle_ms = blood_positive(mut s.warnings, "BLOOD_MERIDIAN_PROCESS_IDLE_SECONDS", DEFAULT_PROCESS_IDLE_SECONDS) * 1000
+    s.parked_idle_ms = blood_positive(mut s.warnings, "BLOOD_MERIDIAN_PARKED_IDLE_SECONDS", DEFAULT_PARKED_IDLE_SECONDS) * 1000
+    s.process_max_rss_mb = blood_whole(mut s.warnings, "BLOOD_MERIDIAN_PROCESS_MAX_RSS_MB", DEFAULT_PROCESS_MAX_RSS_MB)
     s.upstream_idle_ms = positive(mut s.warnings, "UPSTREAM_IDLE_MS", DEFAULT_UPSTREAM_IDLE_MS)
     s.retention_days = positive(mut s.warnings, "RETENTION_DAYS", DEFAULT_RETENTION_DAYS)
     s.retention_interval_hours = positive(mut s.warnings, "RETENTION_INTERVAL_HOURS", DEFAULT_RETENTION_INTERVAL_HOURS)
@@ -152,6 +168,20 @@ pub fn blood_positive(mut warnings: Vec<str>, name: str, fallback: u64) -> u64 n
     let n = std.num.parse_u64(raw) ?? 0
     if n == 0 || n > 1_000_000_000 {
         warnings.push("$name must be a positive whole number, got \"$raw\"; using $fallback")
+        return fallback
+    }
+    n
+}
+
+/// A whole number (`0` allowed) from the variable `name`, or `fallback` with a warning.
+pub fn blood_whole(mut warnings: Vec<str>, name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var_non_empty(name) else { return fallback }
+    let .Some(n) = (try std.num.parse_u64(raw)).ok() else {
+        warnings.push("$name must be a whole number, got \"$raw\"; using $fallback")
+        return fallback
+    }
+    if n > 1_000_000_000 {
+        warnings.push("$name must be a whole number up to 1000000000, got \"$raw\"; using $fallback")
         return fallback
     }
     n

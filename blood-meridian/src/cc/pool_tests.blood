@@ -155,7 +155,7 @@ test "a fresh turn: initialize, the MCP handshake, streamed events and a result"
         let dir = std.r#test.TempDir.with_prefix("bm-cc")?
         defer dir.close_quiet()
         let cfg = test_config(dir.path(), 2)
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory } {
             let ok = with_slots() {
                 let (turn, slot, route) = start("a", conv([user("say:hello")]))
                 let events = wait_turn(turn, 10_000)
@@ -191,7 +191,7 @@ test "multi-turn: one process serves every turn of a conversation" {
         let dir = std.r#test.TempDir.with_prefix("bm-cc")?
         defer dir.close_quiet()
         let cfg = test_config(dir.path(), 2)
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory } {
             let ok = with_slots() {
                 let (t1, s1, _) = start("a", conv([user("say:a")]))
                 let first = final_of(wait_turn(t1, 10_000))
@@ -223,7 +223,7 @@ test "one parked tool call, then its result on the same process" {
         let dir = std.r#test.TempDir.with_prefix("bm-cc")?
         defer dir.close_quiet()
         let cfg = test_config(dir.path(), 2)
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory } {
             let ok = with_slots() {
                 let (t1, s1, _) = start("a", conv([user("tools:1")]))
                 let ids = parked_ids(wait_turn(t1, 10_000))
@@ -246,7 +246,7 @@ test "parallel, late and serial tool calls all park and resume" {
         let dir = std.r#test.TempDir.with_prefix("bm-cc")?
         defer dir.close_quiet()
         let cfg = test_config(dir.path(), 2)
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory } {
             let ok = with_slots() {
                 let (t1, _, _) = start("a", conv([user("tools:3")]))
                 let ids = parked_ids(wait_turn(t1, 10_000))
@@ -286,7 +286,7 @@ test "an unstreamed reply parks on all its tool calls, not the first block's" {
         let dir = std.r#test.TempDir.with_prefix("bm-cc")?
         defer dir.close_quiet()
         let cfg = test_config(dir.path(), 1)
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory } {
             let ok = with_slots() {
                 let (t1, s1, _) = start("a", conv([user("unstreamed:3")]))
                 let ids = parked_ids(wait_turn(t1, 10_000))
@@ -307,7 +307,7 @@ test "a divergent history forks from the last matching point" {
         let dir = std.r#test.TempDir.with_prefix("bm-cc")?
         defer dir.close_quiet()
         let cfg = test_config(dir.path(), 2)
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory } {
             let ok = with_slots() {
                 let (t1, s1, _) = start("a", conv([user("say:a")]))
                 let _ = wait_turn(t1, 10_000)
@@ -347,7 +347,7 @@ test "a fork from a parked point resumes at the tool call's last transcript entr
         let dir = std.r#test.TempDir.with_prefix("bm-cc")?
         defer dir.close_quiet()
         let cfg = test_config(dir.path(), 2)
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory } {
             let ok = with_slots() {
                 let (t1, s1, _) = start("a", conv([user("tools:2")]))
                 let ids = parked_ids(wait_turn(t1, 10_000))
@@ -377,7 +377,7 @@ test "a fork that dies before answering drops its saved point; the next try repl
         let dir = std.r#test.TempDir.with_prefix("bm-cc")?
         defer dir.close_quiet()
         let cfg = test_config(dir.path(), 2)
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory } {
             let ok = with_slots() {
                 let (t1, s1, _) = start("a", conv([user("say:a")]))
                 let _ = wait_turn(t1, 10_000)
@@ -404,7 +404,7 @@ test "the warm cap evicts idle before parked processes, and unused ones time out
         let dir = std.r#test.TempDir.with_prefix("bm-cc")?
         defer dir.close_quiet()
         let cfg = test_config(dir.path(), 2)
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory } {
             let ok = with_slots() {
                 let (t1, s1, _) = start("p", conv([user("tools:1")]))
                 let _ = wait_turn(t1, 10_000)
@@ -427,8 +427,8 @@ test "the warm cap evicts idle before parked processes, and unused ones time out
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.with_prefix("bm-cc")?
         defer dir.close_quiet()
-        let cfg = PoolConfig { idle_timeout_ns: 300_000_000, ..test_config(dir.path(), 2) }
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
+        let cfg = PoolConfig { idle_timeout_ns: 300_000_000, parked_timeout_ns: 300_000_000, ..test_config(dir.path(), 2) }
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory } {
             let ok = with_slots() {
                 let (t1, s1, _) = start("a", conv([user("say:one")]))
                 let _ = wait_turn(t1, 10_000)
@@ -450,7 +450,7 @@ test "a crashed process fails its turn and the conversation resumes from disk" {
         let dir = std.r#test.TempDir.with_prefix("bm-cc")?
         defer dir.close_quiet()
         let cfg = test_config(dir.path(), 2)
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory } {
             let ok = with_slots() {
                 let (t1, s1, _) = start("a", conv([user("say:a")]))
                 let _ = wait_turn(t1, 10_000)
@@ -474,7 +474,7 @@ test "a turn sent to a process that exits on its own still ends" {
         let dir = std.r#test.TempDir.with_prefix("bm-cc")?
         defer dir.close_quiet()
         let cfg = test_config(dir.path(), 1)
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory } {
             let ok = with_slots() {
                 let (t1, s1, _) = start("a", conv([user("exitsoon")]))
                 assert final_of(wait_turn(t1, 10_000)) == "done:ok"
@@ -497,7 +497,7 @@ test "conversations run in parallel; a repeated request waits for its turn" {
         let dir = std.r#test.TempDir.with_prefix("bm-cc")?
         defer dir.close_quiet()
         let cfg = test_config(dir.path(), 3)
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory } {
             let ok = with_slots() {
                 let (ta, sa, _) = start("a", conv([user("slow:a")]))
                 let (tb, sb, _) = start("b", conv([user("slow:b")]))
@@ -533,7 +533,7 @@ test "malformed output, bad results, stalls and interrupts never take the server
         let dir = std.r#test.TempDir.with_prefix("bm-cc")?
         defer dir.close_quiet()
         let cfg = PoolConfig { stall_timeout_ns: 2_000_000_000, ..test_config(dir.path(), 2) }
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory } {
             let ok = with_slots() {
                 let (t1, s1, _) = start("g", conv([user("garbage")]))
                 assert final_of(wait_turn(t1, 10_000)) == "done:ok"
@@ -570,7 +570,7 @@ test "an interrupt before initialize is answered stops the process without a tur
         let dir = std.r#test.TempDir.with_prefix("bm-cc")?
         defer dir.close_quiet()
         let cfg = test_config(dir.path(), 1)
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory } {
             let ok = with_slots() {
                 // `hang` as the model makes the fake never answer initialize.
                 let s = LaunchSpec { model: "hang-init", ..spec() }
@@ -598,7 +598,7 @@ test "shutdown leaves no child or grandchild behind" {
         let dir = std.r#test.TempDir.with_prefix("bm-cc")?
         defer dir.close_quiet()
         let cfg = test_config(dir.path(), 4)
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory } {
             let seen = with_slots() {
                 let seen: Vec<u64> = []
                 let (t1, s1, _) = start("a", conv([user("say:idle")]))
@@ -661,7 +661,7 @@ priv fn finish_idle(mut s: PoolState, slot: u64, reply: str, uuid: str) {
 priv fn idle_at(mut s: PoolState, slot: u64, reply: str, uuid: str, now: u64) {
     let gen = s.slots[slot].gen
     let _ = take_commands_in(mut s, slot, now)
-    let _ = report_in(mut s, slot, gen, .Idle { digest: reply_digest(reply, []), msg_id: "m-$uuid", uuid: uuid.clone() }, now, now)
+    let _ = report_in(mut s, slot, gen, .Idle { digest: reply_digest(reply, []), msg_id: "m-$uuid", uuid: uuid.clone(), recycle: false }, now, now)
 }
 
 /// Ends the slot's turn on the client tool calls `ids`, now parked.
@@ -808,7 +808,7 @@ test "a stopping process takes no turn, and its queued turns fail when it goes" 
     let _ = acquire_pure(mut s, conv([user("x")]), "claude")
     let gen = s.slots[0].gen
     let _ = take_commands_in(mut s, 0, 2)
-    assert report_in(mut s, 0, gen, .Idle { digest: reply_digest("hi", []), msg_id: "m1", uuid: "u1" }, 3, 3)
+    assert report_in(mut s, 0, gen, .Idle { digest: reply_digest("hi", []), msg_id: "m1", uuid: "u1", recycle: false }, 3, 3)
     assert s.generation == 1
     // A continuation is queued, then the process reports it is ending.
     let next = acquire_pure(mut s, conv([user("x"), assistant("hi"), user("y")]), "claude")
@@ -911,7 +911,7 @@ test "a session forks only once the process holding its transcript has stopped" 
     let _ = take_commands_in(mut s, 0, 2)
     let _ = report_in(mut s, 0, gen, .Spawned { pid: 7 }, 2, 2)
     assert acquire_in_session(mut s, next, "claude", "A", any, "") == Acquired.Full
-    let _ = report_in(mut s, 0, gen, .Idle { digest: reply_digest("bb", []), msg_id: "m", uuid: "ub" }, 3, 3)
+    let _ = report_in(mut s, 0, gen, .Idle { digest: reply_digest("bb", []), msg_id: "m", uuid: "ub", recycle: false }, 3, 3)
     assert acquire_in_session(mut s, next, "claude", "A", any, "") is .Started { slot: 0, route: .Forked, .. }
 }
 
@@ -954,7 +954,7 @@ test "a one-shot's process exits after its reply" {
         let dir = std.r#test.TempDir.with_prefix("bm-cc")?
         defer dir.close_quiet()
         let cfg = test_config(dir.path(), 2)
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, Wake.None, Pool.Memory(cfg), Fifo, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory } {
             let ok = with_slots() {
                 let got = Pool.acquire(TurnRequest { spec: spec(), messages: conv([user("say:title")]), session: "", detached: true })
                 let .Started { turn, slot, .. } = got else { return false }
@@ -1031,4 +1031,80 @@ test "under pool pressure, idle lanes of sessions over their cap go first" {
     let next = conv([user("b1"), assistant("r"), user("more")])
     assert acquire_req(mut s, conv([user("b9")]), TurnRequest { spec: any.clone(), messages: conv([user("b9")]), session: "B", behind_slot: true }) == Acquired.SessionBusy { lane: SLOT_WAIT }
     assert acquire_req(mut s, next, TurnRequest { spec: any.clone(), messages: next.clone(), session: "B", behind_slot: true }) is .Started { slot: 0, route: .Continued, .. }
+}
+
+test "idle and parked processes have their own timeouts" {
+    let s = PoolState.new(PoolConfig { claude_path: "", config_root: "/cfg", slots: 2, idle_timeout_ns: 10, parked_timeout_ns: 100, profiles: [blood_meridian.config.Profile { id: "claude", oauth_token: "t" }] })
+    let any = LaunchSpec { profile_id: "claude" }
+    let _ = acquire_in_session(mut s, conv([user("x")]), "claude", "I", any, "")
+    let _ = acquire_in_session(mut s, conv([user("y")]), "claude", "P", any, "")
+    idle_at(mut s, 0, "hi", "u1", 5)
+    park_at(mut s, 1, ["t1"], "u2", 5)
+    assert idle_deadline_in(s, 0) == Option<u64>.Some(15) && idle_deadline_in(s, 1) == Option<u64>.Some(105)
+    // Past the idle timeout only the idle process stops.
+    assert take_commands_in(mut s, 0, 20) == [Command.Stop] && take_commands_in(mut s, 1, 20).is_empty()
+    assert s.slots[0].status == SlotStatus.Stopping && s.slots[1].status == SlotStatus.Parked
+    let c = counts_in(s)
+    assert c.warm == 2 && c.parked == 1 && c.idle == 0 && c.busy == 0
+    assert take_commands_in(mut s, 1, 106) == [Command.Stop] && s.slots[1].status == SlotStatus.Stopping
+    // Its saved point stays: once it is gone, the results fork from it.
+    let gen = s.slots[1].gen
+    let _ = report_in(mut s, 1, gen, .Exited { kind: .Replaced, reason: "stopped" }, 107, 107)
+    let results = conv([user("y"), tool_calls(["t1"]), tool_results(["t1"])])
+    assert acquire_in_session(mut s, results, "claude", "P", any, "") is .Started { slot: 1, route: .Forked, .. }
+    assert s.slots[1].inbox[0] is .Spawn { job } && job.start is .Fork { at: .Some("u2"), .. } && job.input.user.contains("\"tool_result\"")
+}
+
+test "a process recycled for its size stops after its turn and keeps its saved point" {
+    let s = pure_state(2)
+    let any = LaunchSpec { profile_id: "claude" }
+    let _ = acquire_in_session(mut s, conv([user("x")]), "claude", "A", any, "")
+    let gen = s.slots[0].gen
+    let _ = take_commands_in(mut s, 0, 2)
+    assert !report_in(mut s, 0, gen, .Idle { digest: reply_digest("hi", []), msg_id: "m1", uuid: "u1", recycle: true }, 3, 3)
+    assert s.slots[0].status == SlotStatus.Stopping && s.slots[0].inbox == [Command.Stop]
+    assert s.checkpoints.len() == 1 && s.checkpoints[0].uuid == "u1"
+    let next = conv([user("x"), assistant("hi"), user("y")])
+    // It forks once the old process is gone.
+    assert acquire_in_session(mut s, next, "claude", "A", any, "") == Acquired.SessionBusy { lane: 0 }
+    let _ = report_in(mut s, 0, gen, .Exited { kind: .Replaced, reason: "stopped" }, 4, 4)
+    assert acquire_in_session(mut s, next, "claude", "A", any, "") is .Started { route: .Forked, .. }
+}
+
+test "resident memory is read from a /proc status file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-rss")?
+        defer dir.close_quiet()
+        std.sys.Fs.make_dir_all("${dir.path()}/42")?
+        std.sys.write_text("${dir.path()}/42/status", "Name:\tclaude\nVmPeak:\t  999 kB\nVmRSS:\t  123456 kB\nThreads:\t9\n")?
+        assert rss_kb(dir.path(), "42") == Option<u64>.Some(123456)
+        assert rss_kb(dir.path(), "43").is_none()
+        std.sys.write_text("${dir.path()}/42/status", "Name:\tclaude\n")?
+        assert rss_kb(dir.path(), "42").is_none()
+        // The real /proc, where there is one.
+        if std.sys.Fs.exists("/proc/self/status") ?? false { assert (rss_kb("/proc", "self") ?? 0) > 0 }
+    }
+}
+
+test "a scoped session gives back the client's key" {
+    assert unscoped_session(scoped_session("claude", "H")) == "H"
+    assert unscoped_session(scoped_session("a:b", "x:1")) == "x:1"
+    assert unscoped_session("") == ""
+}
+
+test "processes that stop after their turn anyway are never size-checked" {
+    let s = pure_state(3)
+    let any = LaunchSpec { profile_id: "claude" }
+    let _ = acquire_in_session(mut s, conv([user("x")]), "claude", "ses", any, "")
+    let _ = acquire_in_session(mut s, conv([user("g")]), "claude", "ses#subagent-generate", any, "ses")
+    let _ = acquire_one_shot(mut s, conv([user("t")]))
+    assert s.slots[0].inbox[0] is .Spawn { job } && !job.stops_after_turn
+    assert s.slots[1].inbox[0] is .Spawn { job } && job.stops_after_turn
+    assert s.slots[2].inbox[0] is .Spawn { job } && job.stops_after_turn
+}
+
+test "API errors about tool_use and tool_result pairing are told apart from others" {
+    assert is_pairing_error("API Error: 400 messages.1.content.0: unexpected `tool_use_id` found in `tool_result` blocks")
+    assert is_pairing_error("tool_use ids were found without tool_result blocks immediately after: toolu_1")
+    assert !is_pairing_error("API Error: Rate limit reached") && !is_pairing_error("")
 }

@@ -77,10 +77,22 @@ pub struct ProcCtx {
     /// Why the process must end; empty while it runs.
     pub ending: str = "",
     pub end_kind: FailKind = .Crashed,
+    /// The CLI's pid, and where and past what its resident memory (kB) recycles it.
+    pub pid: u64 = 0,
+    pub proc_root: str = "/proc",
+    pub max_rss_kb: u64 = 0,
+    /// The resident memory (kB) of a process just recycled for its size, to log.
+    pub recycled: Option<u64> = .None,
+    /// It stops once its turn ends idle anyway: its size isn't checked.
+    pub stops_after_turn: bool = false,
+    /// For a fork until its first turn ends: the saved point it resumed at (CLI session, uuid).
+    pub fork: Option<(str, str)> = .None,
+    /// The text of the turn's synthetic messages (API errors).
+    pub synthetic: str = "",
 }
 
 /// Runs slot `slot` until the pool shuts down.
-pub fn slot_actor(slot: u64) needs { Fifo, Pool, Wake, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+pub fn slot_actor(slot: u64) needs { Fifo, Pool, Wake, blood_meridian.telemetry.Telemetry, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Stdio } {
     let p = std.sys.Poll.open() catch {
         std.sys.IoError { kind, .. } => {
             refuse_jobs(slot, "no poller: $kind")
@@ -131,7 +143,7 @@ priv fn refuse_jobs(slot: u64, why: str) needs { Pool, std.sys.Clock } {
 }
 
 /// Starts `job`'s process and drives it until it ends. Returns a spawn queued behind its stop.
-pub fn run_process(slot: u64, job: SpawnJob, mut p: std.sys.Poller, mut evs: Vec<std.sys.PollEvent>) -> Option<SpawnJob> needs { Fifo, Pool, Wake, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+pub fn run_process(slot: u64, job: SpawnJob, mut p: std.sys.Poller, mut evs: Vec<std.sys.PollEvent>) -> Option<SpawnJob> needs { Fifo, Pool, Wake, blood_meridian.telemetry.Telemetry, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Stdio } {
     let cfg = Pool.config()
     let base = std.path.join(cfg.run_dir, "${job.start.session_id()}-${job.gen}")
     let out_path = "$base.out"
@@ -189,7 +201,7 @@ priv fn remove_fifos(out_path: str, err_path: str) needs { std.sys.Fs } {
     std.sys.Fs.remove(err_path) ?? ()
 }
 
-priv fn drive(slot: u64, job: SpawnJob, cfg: PoolConfig, mut p: std.sys.Poller, mut evs: Vec<std.sys.PollEvent>, rfd: std.os.Fd, efd: std.os.Fd, out_path: str, err_path: str) -> Option<SpawnJob> needs { Pool, Wake, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+priv fn drive(slot: u64, job: SpawnJob, cfg: PoolConfig, mut p: std.sys.Poller, mut evs: Vec<std.sys.PollEvent>, rfd: std.os.Fd, efd: std.os.Fd, out_path: str, err_path: str) -> Option<SpawnJob> needs { Pool, Wake, blood_meridian.telemetry.Telemetry, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Stdio } {
     let cmd = std.sys.command(cfg.claude_path)
     for a in argv(job.spec, job.start) {
         std.sys.arg(mut cmd, a)
@@ -197,7 +209,8 @@ priv fn drive(slot: u64, job: SpawnJob, cfg: PoolConfig, mut p: std.sys.Poller, 
     cmd.cwd = job.spec.cwd.clone()
     cmd.env = .Some(child_env(job.spec, cfg.host_env, job.oauth_token.expose(), job.config_dir))
     let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .File { path: out_path.clone() }, stderr: .File { path: err_path.clone() }, own_group: true, reset_sigpipe: true }
-    let ctx = ProcCtx { slot, gen: job.gen, tools: job.spec.tools.clone(), turn: job.turn, effort: job.spec.effort.clone() }
+    let ctx = ProcCtx { slot, gen: job.gen, tools: job.spec.tools.clone(), turn: job.turn, effort: job.spec.effort.clone(), proc_root: cfg.proc_root.clone(), max_rss_kb: cfg.max_rss_kb, stops_after_turn: job.stops_after_turn }
+    if job.start is .Fork { from, at, .. } { ctx.fork = .Some((from.clone(), if at is .Some(u) { u.clone() } else { "" })) }
     let child = std.sys.spawn_io(cmd, opts) catch {
         std.sys.IoError { kind, path } => {
             remove_fifos(out_path, err_path)
@@ -208,7 +221,8 @@ priv fn drive(slot: u64, job: SpawnJob, cfg: PoolConfig, mut p: std.sys.Poller, 
     }
     // Both ends are open now; the names aren't needed.
     remove_fifos(out_path, err_path)
-    Pool.report(slot, job.gen, .Spawned { pid: child.pid().to_u64() })
+    ctx.pid = child.pid().to_u64()
+    Pool.report(slot, job.gen, .Spawned { pid: ctx.pid })
     let interest = std.sys.Interest.of(.Readable)
     let registered = try {
         std.sys.Poll.register_fd(mut p, rfd.borrow(), OUT_TOKEN, interest)?
@@ -239,6 +253,7 @@ priv fn drive(slot: u64, job: SpawnJob, cfg: PoolConfig, mut p: std.sys.Poller, 
         write_pending(mut ctx, mut child)
         check_timeouts(mut ctx, cfg)
         flush(mut ctx)
+        if std.mem.replace(mut ctx.recycled, .None) is .Some(rss) { log_recycled(slot, ctx.pid, rss, ctx.max_rss_kb) }
         if !ctx.ending.is_empty() { break }
         let timeout = next_timeout(ctx, cfg, Pool.idle_deadline(slot))
         let _ = try std.sys.Poll.wait(mut p, mut evs, timeout)
@@ -389,6 +404,7 @@ priv fn start_turn(mut ctx: ProcCtx, turn: u64, input: TurnInput) needs { std.sy
     ctx.turn = turn
     ctx.reply = ReplyState {}
     ctx.interrupted = false
+    ctx.synthetic = ""
     ctx.last_output_ns = std.sys.Clock.now()
     if ctx.phase is .Init {
         ctx.pending_input = .Some(input.clone())
@@ -440,7 +456,7 @@ priv fn deliver(mut ctx: ProcCtx, id: str, content: str, is_error: bool) {
     ctx.early.push((id.clone(), content.clone(), is_error))
 }
 
-priv fn handle_line(mut ctx: ProcCtx, line: Vec<u8>) needs { Pool, Wake, std.sys.Clock } {
+priv fn handle_line(mut ctx: ProcCtx, line: Vec<u8>) needs { Pool, Wake, std.sys.Clock, std.sys.Fs } {
     let msg = decode_line(line)
     if !(msg is .KeepAlive) { ctx.last_output_ns = std.sys.Clock.now() }
     // An unstreamed message is complete once something other than its assistant entries follows.
@@ -477,6 +493,9 @@ priv fn handle_line(mut ctx: ProcCtx, line: Vec<u8>) needs { Pool, Wake, std.sys
         .Assistant { msg, raw } => {
             if msg.parent_tool_use_id.is_some() { return }
             if msg.message.model == "<synthetic>" {
+                for b in msg.message.content {
+                    if b.r#type == "text" { ctx.synthetic.push("${b.text}\n") }
+                }
                 emit(mut ctx, .Notice { r#type: "assistant", raw: raw.clone() })
                 return
             }
@@ -615,6 +634,7 @@ priv fn park(mut ctx: ProcCtx, ids: Vec<str>, msg_id: str) needs { Pool, Wake } 
     let uuid: str = if ctx.reply.uuid_msg == msg_id { ctx.reply.uuid.clone() } else { "" }
     ctx.uuid_wanted = msg_id.clone()
     ctx.early = []
+    ctx.fork = .None
     ctx.phase = .Parked
     emit(mut ctx, .Parked { tool_use_ids: ids.clone() })
     flush(mut ctx)
@@ -622,7 +642,7 @@ priv fn park(mut ctx: ProcCtx, ids: Vec<str>, msg_id: str) needs { Pool, Wake } 
     Pool.report(ctx.slot, ctx.gen, .Parked { digest, msg_id: msg_id.clone(), uuid, pending: ids.clone() })
 }
 
-priv fn on_result(mut ctx: ProcCtx, msg: ResultMsg, raw: str) needs { Pool, Wake } {
+priv fn on_result(mut ctx: ProcCtx, msg: ResultMsg, raw: str) needs { Pool, Wake, std.sys.Fs } {
     ctx.produced = true
     ctx.saw_result = true
     if ctx.turn == 0 {
@@ -638,6 +658,7 @@ priv fn on_result(mut ctx: ProcCtx, msg: ResultMsg, raw: str) needs { Pool, Wake
         ctx.end(.Interrupted, "interrupted")
         return
     }
+    if fork_refused(mut ctx, msg) { return }
     let digest = reply_digest(ctx.reply.text, ctx.reply.ids)
     let uuid = ctx.reply.uuid.clone()
     let msg_id = ctx.reply.uuid_msg.clone()
@@ -648,7 +669,63 @@ priv fn on_result(mut ctx: ProcCtx, msg: ResultMsg, raw: str) needs { Pool, Wake
     emit(mut ctx, .Done { result: msg.clone(), raw: raw.clone() })
     flush(mut ctx)
     ctx.turn = 0
-    Pool.report(ctx.slot, ctx.gen, .Idle { digest, msg_id, uuid })
+    let recycle = over_rss(mut ctx)
+    Pool.report(ctx.slot, ctx.gen, .Idle { digest, msg_id, uuid, recycle })
+}
+
+/// A fork's first turn failed with an API error about tool_use/tool_result pairing: the saved
+/// point it resumed at can't be resumed (it ends on tool calls whose results we sent, and the CLI
+/// may not take them that way). That point and the later ones are dropped, the turn fails with
+/// `ForkRefused` and the process stops, so the next request replays the history.
+priv fn fork_refused(mut ctx: ProcCtx, msg: ResultMsg) -> bool needs { Pool, Wake } {
+    let .Some((from, at)) = std.mem.replace(mut ctx.fork, .None) else { return false }
+    if !(msg.is_error || msg.subtype.starts_with("error")) { return false }
+    let text = "${ctx.synthetic}${msg.result ?? ""}".trim()
+    if !is_pairing_error(text) { return false }
+    Pool.report(ctx.slot, ctx.gen, .ForkFailed { from, at })
+    ctx.phase = .Idle
+    fail_turn(mut ctx, .ForkRefused, text)
+    ctx.end(.ForkRefused, "the fork was refused: $text")
+    true
+}
+
+/// An API error about tool_use/tool_result pairing (`unexpected tool_use_id`, `tool_use ids were
+/// found without tool_result blocks`).
+pub fn is_pairing_error(text: str) -> bool {
+    let t = std.text.lower(text)
+    t.contains("tool_use") || t.contains("tool_result")
+}
+
+/// Whether the process, its turn just ended idle, has grown past `max_rss_kb` (then noted in
+/// `recycled`). Only the CLI's own pid is read, not its process group: its tools are the
+/// client's, run over our MCP server, so the group holds no tool processes, and summing it would
+/// mean listing all of `/proc` after every turn. An unreadable `status` (no `/proc`) never recycles.
+priv fn over_rss(mut ctx: ProcCtx) -> bool needs { std.sys.Fs } {
+    if ctx.max_rss_kb == 0 || ctx.pid == 0 || ctx.stops_after_turn { return false }
+    let .Some(rss) = rss_kb(ctx.proc_root, "${ctx.pid}") else { return false }
+    if rss <= ctx.max_rss_kb { return false }
+    ctx.recycled = .Some(rss)
+    true
+}
+
+/// The resident memory of process `pid` in kB: `VmRSS` in `<proc_root>/<pid>/status`, or `.None`
+/// when that can't be read.
+pub fn rss_kb(proc_root: str, pid: str) -> Option<u64> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$proc_root/$pid/status") ?? ""
+    for line in text.lines() {
+        if !line.starts_with("VmRSS:") { continue }
+        let fields = line[6..].trim().split(" ")
+        if fields.is_empty() { return .None }
+        return (try std.num.parse_u64(fields[0])).ok()
+    }
+    .None
+}
+
+priv fn log_recycled(slot: u64, pid: u64, rss_kb: u64, limit_kb: u64) needs { Pool, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Stdio } {
+    let key = if Pool.slot_info(slot) is .Some(i) { "${unscoped_session(i.session)}/${i.lane}" } else { "" }
+    let line = "[lifecycle] recycled claude pid=$pid rss=${rss_kb / 1024}MB limit=${limit_kb / 1024}MB key=$key"
+    std.sys.Stdio.eprintln(line)
+    blood_meridian.telemetry.log(.Info, .Lifecycle, .None, line)
 }
 
 /// Stops the process. Any turn on it fails with the ending's kind; a process holding a turn or
@@ -692,7 +769,7 @@ priv fn finish(mut ctx: ProcCtx, move child: std.sys.IoChild, rfd: std.os.Fd, ef
 /// For tests: runs `body` with one actor task per slot, then shuts the pool down and joins them.
 /// `@inline` keeps `body` on the calling task, so it may assert.
 @inline
-priv fn with_slots<R>(body: () -> R) -> R needs { Fifo, Pool, Wake, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } {
+priv fn with_slots<R>(body: () -> R) -> R needs { Fifo, Pool, Wake, blood_meridian.telemetry.Telemetry, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     scope {
         let actors = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for i in 0..Pool.slot_count() {

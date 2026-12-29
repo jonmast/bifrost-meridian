@@ -13,7 +13,6 @@ pub const DEFAULT_WARM_PROCESSES: u64 = 8
 pub const SLOT_WAIT: u64 = std.u64.MAX
 /// Live processes (lanes) one session may hold at once.
 pub const DEFAULT_LANES_PER_SESSION: u64 = 4
-pub const DEFAULT_PROCESS_IDLE_MS: u64 = 120_000
 pub const DEFAULT_STALL_MS: u64 = 90_000
 /// Saved fork points kept for divergent requests, oldest dropped first.
 pub const MAX_CHECKPOINTS: u64 = 4096
@@ -34,8 +33,17 @@ pub struct PoolConfig {
     pub slots: u64 = DEFAULT_WARM_PROCESSES,
     /// The most lanes (live processes) one session holds at once.
     pub lanes: u64 = DEFAULT_LANES_PER_SESSION,
-    /// An idle or parked process is stopped after this long unused.
+    /// An idle process (its turn ended, nothing parked) is stopped after this long unused.
     pub idle_timeout_ns: u64 = 600_000_000_000,
+    /// A parked process (its reply stopped on client tool calls) is stopped after this long
+    /// without their results.
+    pub parked_timeout_ns: u64 = 600_000_000_000,
+    /// A process whose resident memory is past this (kB) when a turn ends idle is stopped; its
+    /// session keeps its saved points, so the next turn forks. `0`: never.
+    pub max_rss_kb: u64 = 0,
+    /// Where each process's `<pid>/status` is read for its resident memory; tests point it at the
+    /// fake CLI's.
+    pub proc_root: str = "/proc",
     /// A running turn with no output this long fails.
     pub stall_timeout_ns: u64 = 90_000_000_000,
     /// How long `initialize` may take to be answered.
@@ -77,6 +85,15 @@ pub struct TurnRequest {
 /// length-prefixed, so no pair of (profile, session) strings can collide.
 pub fn scoped_session(profile_id: str, session: str) -> str {
     "${profile_id.len()}:$profile_id$session"
+}
+
+/// The client's session key of a `scoped_session`.
+pub fn unscoped_session(scoped: str) -> str {
+    let .Some(colon) = (try scoped.find(":")).ok() else { return scoped.clone() }
+    let n = std.num.parse_u64(scoped[0..colon].clone()) ?? 0
+    let at = colon + 1 + n
+    if at > scoped.len() { return scoped.clone() }
+    scoped[at..].clone()
 }
 
 /// How a turn was routed.
@@ -136,6 +153,10 @@ pub enum FailKind {
     Crashed,
     /// The turn was cancelled.
     Interrupted,
+    /// A fork's first turn was refused by the API over its tool_use/tool_result pairing (the
+    /// saved point it resumed at ends on tool calls without results): that saved point is dropped,
+    /// so the next request replays.
+    ForkRefused,
     /// The server is shutting down.
     Shutdown,
     /// Another conversation took the process.
@@ -171,6 +192,9 @@ pub struct SpawnJob {
     pub oauth_token: Secret,
     pub config_dir: str,
     pub input: TurnInput,
+    /// Its process stops once its turn ends idle anyway (a detached one-shot, a one-off child),
+    /// so its size is never checked.
+    pub stops_after_turn: bool = false,
 }
 
 /// No `Show`: `Spawn` carries the login token.
@@ -188,7 +212,9 @@ pub enum Report {
     Spawned { pid: u64 },
     /// The turn ended; the process waits for the next user message. `msg_id` and `uuid` name the
     /// reply's last API message and its transcript entry.
-    Idle { digest: str, msg_id: str, uuid: str },
+    /// `recycle`: the process grew past `PoolConfig.max_rss_kb`, so it stops, keeping its saved
+    /// point.
+    Idle { digest: str, msg_id: str, uuid: str, recycle: bool },
     /// The reply ended on client tool calls, now parked.
     Parked { digest: str, msg_id: str, uuid: str, pending: Vec<str> },
     /// A later transcript entry of API message `msg_id`: the saved point moves to it.
@@ -499,7 +525,8 @@ pub fn acquire_in(mut s: PoolState, req: TurnRequest, msgs: [ClientMsg], hashes:
     }
     let inbox = std.mem.take(mut s.slots[i].inbox)
     let input = TurnInput { user, effort }
-    inbox.push(.Spawn { job: SpawnJob { gen, turn, spec: spec.clone(), start, oauth_token: Secret.new(token), config_dir, input } })
+    let stop_when_idle = !parent.is_empty() && route is .Fresh | .Replayed
+    inbox.push(.Spawn { job: SpawnJob { gen, turn, spec: spec.clone(), start, oauth_token: Secret.new(token), config_dir, input, stops_after_turn: req.detached || stop_when_idle } })
     s.slots[i] = Slot {
         status: .Starting,
         gen,
@@ -514,7 +541,7 @@ pub fn acquire_in(mut s: PoolState, req: TurnRequest, msgs: [ClientMsg], hashes:
         last_used_ns: now,
         inbox,
         detached: req.detached,
-        stop_when_idle: !parent.is_empty() && route is .Fresh | .Replayed,
+        stop_when_idle,
         stopping_sid,
     }
     s.boxes.insert(turn, TurnBox {})
@@ -649,17 +676,23 @@ priv fn reap_boxes(mut s: PoolState, now: u64) {
     }
 }
 
+/// How long a process in `status` may go unused: a parked one waits for its tool results longer
+/// than an idle one waits for a next turn.
+pub fn unused_timeout(c: PoolConfig, status: SlotStatus) -> u64 {
+    if status is .Parked { c.parked_timeout_ns } else { c.idle_timeout_ns }
+}
+
 /// The monotonic time the slot's process becomes idle-expired, if it is idle or parked.
 pub fn idle_deadline_in(s: PoolState, i: u64) -> Option<u64> {
     let slot = s.slots.get_view(i) ?? return .None
     if !(slot.status is .Idle | .Parked) { return .None }
-    .Some(slot.last_used_ns.checked_add(s.config.idle_timeout_ns) ?? std.u64.MAX)
+    .Some(slot.last_used_ns.checked_add(unused_timeout(s.config, slot.status)) ?? std.u64.MAX)
 }
 
-/// The slot's queued commands. An idle or parked process past the idle timeout is told to stop.
+/// The slot's queued commands. An idle or parked process past its timeout is told to stop.
 pub fn take_commands_in(mut s: PoolState, i: u64, now: u64) -> Vec<Command> {
     if i >= s.slots.len() { return [] }
-    let idle_ns = s.config.idle_timeout_ns
+    let idle_ns = unused_timeout(s.config, s.slots[i].status)
     let last = s.slots[i].last_used_ns
     if s.slots[i].status is .Idle | .Parked && now > last && now - last > idle_ns {
         s.slots[i].status = .Stopping
@@ -678,13 +711,13 @@ pub fn report_in(mut s: PoolState, i: u64, gen: u64, r: Report, now: u64, wall_m
             s.slots[i].stopping_sid = ""
             false
         },
-        .Idle { digest, msg_id, uuid } => {
+        .Idle { digest, msg_id, uuid, recycle } => {
             let none: Vec<str> = []
             end_turn(mut s.slots[i], .Idle, digest, none, now)
             if s.slots[i].detached { return stop_one_shot(mut s, i) }
             let cp = checkpoint_of(s.slots[i], msg_id, uuid, wall_ms)
             s.add_checkpoint(cp)
-            if s.slots[i].stop_when_idle { return stop_one_shot(mut s, i) }
+            if s.slots[i].stop_when_idle || recycle { return stop_one_shot(mut s, i) }
             s.generation += 1
             true
         },
@@ -727,8 +760,8 @@ pub fn report_in(mut s: PoolState, i: u64, gen: u64, r: Report, now: u64, wall_m
     }
 }
 
-/// A one-shot's turn ended: its process stops, keeps no saved point, and its slot frees when it
-/// exits.
+/// A one-shot's turn ended, or an idle process is recycled: its process stops, and its slot frees
+/// when it exits. A detached one-shot keeps no saved point; any other keeps the one just made.
 priv fn stop_one_shot(mut s: PoolState, i: u64) -> bool {
     s.slots[i].status = .Stopping
     s.slots[i].inbox.push(.Stop)

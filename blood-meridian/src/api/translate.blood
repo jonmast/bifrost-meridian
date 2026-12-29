@@ -272,6 +272,7 @@ pub fn failed(kind: blood_meridian.cc.FailKind, reason: str, resets_at_ms: u64, 
         .Shutdown => Failure { status: 503, kind: "overloaded_error", message: "Meridian is shutting down and is not accepting new requests. Retry against another instance." },
         .Replaced => Failure { status: 503, kind: "overloaded_error", message: "The Claude Code process serving this request was stopped. Retry the request." },
         .Overflow => Failure { status: 500, kind: "api_error", message: "The reply outran its reader ($reason)" },
+        .ForkRefused => Failure { status: 502, kind: "api_error", message: "Claude Code could not resume this conversation from its saved point ($reason). The saved point was dropped: retry the request and the history is replayed." },
         .SpawnFailed => Failure { status: 500, kind: "api_error", message: "Claude Code could not be started: $reason" },
         .InitFailed | .Crashed => {
             let c = classify(reason)

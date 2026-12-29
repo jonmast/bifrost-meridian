@@ -24,6 +24,11 @@
 #                interrupt) ends the turn at once with an error result, like the CLI's
 #   cold:W       reply W with usage that read nothing from the cache
 #   slips:N      tools:N, but each call's streamed input carries the number as a string
+#   fat:W        reply W, its status file now claiming 2 GiB resident
+#   refuse:N     tools:N, and mark the session (fake-refuse-<sid>) so that a fork resuming it
+#                answers its first tool_result with the API's 400 about unmatched tool_use_ids
+# It writes a /proc-style status (VmRSS 10 MiB) in proc/<pid>/status under that directory, for
+# the pool's memory check when a test points PoolConfig.proc_root there.
 # Every control request it receives is appended to fake-<pid>.control.
 # A model named hang-init never gets its initialize answered.
 # Assistant messages come one per content block; the last block's comes after message_stop.
@@ -33,14 +38,21 @@ out=${CLAUDE_CONFIG_DIR:-.}
 mkdir -p "$out"
 printf '%s\n' "$@" >"$out/fake-$$.argv"
 env >"$out/fake-$$.env"
+mkdir -p "$out/proc/$$"
+rss() {
+	printf 'Name:\tfake-claude\nVmRSS:\t%8d kB\n' "$1" >"$out/proc/$$/status"
+}
+rss 10240
 
 sid=fake-session
 model=
+refuse=0
 prev=
 for a in "$@"; do
 	[ "$prev" = --session-id ] && sid=$a
 	[ "$prev" = --model ] && model=$a
 	[ "$prev" = --resume ] && [ -e "$out/fake-broken-$a" ] && exit 1
+	[ "$prev" = --resume ] && [ -e "$out/fake-refuse-$a" ] && refuse=1
 	prev=$a
 done
 
@@ -200,6 +212,18 @@ while IFS= read -r line; do
 	*'"type":"user"'*)
 		printf '%s\n' "$line" >>"$out/fake-$$.users"
 		init_session
+		case "$line" in
+		*'"type":"tool_result"'*)
+			if [ "$refuse" = 1 ]; then
+				refuse=0
+				msg='API Error: 400 messages.1.content.0: unexpected `tool_use_id` found in `tool_result` blocks. Each `tool_result` block must have a corresponding `tool_use` block in the previous message.'
+				uuid
+				printf '{"type":"assistant","uuid":"%s","session_id":"%s","parent_tool_use_id":null,"message":{"id":"syn","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"%s"}]}}\n' "$u" "$sid" "$msg"
+				error_result "$msg"
+				continue
+			fi
+			;;
+		esac
 		text=$(field "$line" text)
 		case "$text" in
 		say:*) say "${text#say:} from $$" ;;
@@ -261,6 +285,15 @@ while IFS= read -r line; do
 			say "ok"
 			;;
 		hang) ;;
+		refuse:*)
+			: >"$out/fake-refuse-$sid"
+			tool_reply "${text#refuse:}"
+			calls "${text#refuse:}"
+			;;
+		fat:*)
+			rss 2097152
+			say "${text#fat:} from $$"
+			;;
 		cold:*)
 			usage=$COLD
 			say "${text#cold:}"
