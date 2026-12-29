@@ -1203,3 +1203,115 @@ test "a request behind a slot waiter gives its permit back to another session's 
     // Another session's continuation takes it.
     assert wq_may_try(q, other) && wq_reserve(mut q, other, 2)
 }
+
+test "an idle process stops after the short timeout, a parked one after its own, and the tool results then fork" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let pool = blood_meridian.cc.PoolConfig { idle_timeout_ns: 1_000_000_000, parked_timeout_ns: 10_000_000_000, ..e2e_pool(root, 4, 10_000) }
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(pool), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 20_000)) { port =>
+                let p1 = call(port, "POST", "/v1/messages", ocr("P", "park-1"), body_of("opus", true, [user("tools:1")], TOOLS))
+                let ids = tool_ids(sse(p1.body))
+                assert p1.status == 200 && ids.len() == 1
+                let parked = tool_pid(ids[0])
+                let i1 = streamed_text(sse(call(port, "POST", "/v1/messages", oc("I"), body_of("opus", true, [user("say:i")], "")).body))
+                let idle = pid_in(i1)
+                assert runs(parked) && runs(idle)
+                // The idle process goes after a second; the parked one, older, stays.
+                assert poll_until(5_000) { !runs(idle) }
+                assert runs(parked)
+                // A stopping process counts as warm until it is reported gone.
+                assert poll_until(2_000) { n_at(jv(call(port, "GET", "/health", [], "").body), ["processes", "warm"]) == 1 }
+                let health = jv(call(port, "GET", "/health", [], "").body)
+                assert n_at(health, ["processes", "parked"]) == 1 && n_at(health, ["processes", "idle"]) == 0
+                // Then the parked one goes too.
+                assert poll_until(15_000) { !runs(parked) }
+                assert poll_until(2_000) { blood_meridian.cc.Pool.counts().warm == 0 }
+                // Its tool results fork from the saved point on a new process.
+                let p2 = call(port, "POST", "/v1/messages", ocr("P", "park-2"), body_of("opus", true, [user("tools:1"), tool_turn(ids)], TOOLS))
+                let ev = sse(p2.body)
+                assert p2.status == 200 && names(ev).contains("message_stop") && !streamed_text(ev).is_empty()
+                assert line_of(port, "park-2").contains(" route=forked ")
+                let r2 = row_of(port, "park-2", 2_000)
+                assert n_at(r2, ["status"]) == 200 && s_at(r2, ["lineageType"]) == "continuation"
+                assert s_at(r2, ["sdkSessionId"]) != s_at(row_of(port, "park-1", 2_000), ["sdkSessionId"])
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+priv fn lifecycle_logs(port: u16) -> str needs { std.sys.Net, std.sys.Clock } {
+    call(port, "GET", "/telemetry/logs?category=lifecycle&limit=500", [], "").body
+}
+
+test "a process past the memory limit is recycled once its turn ends idle, and its next turn forks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        // fake-claude claims 10 MiB resident, or 2 GiB after `fat:`.
+        let pool = blood_meridian.cc.PoolConfig { max_rss_kb: 1024 * 1024, proc_root: "$root/profiles/claude/proc", ..e2e_pool(root, 4, 10_000) }
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(pool), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 20_000)) { port =>
+                // Under the limit: the process stays and continues.
+                let s1 = streamed_text(sse(call(port, "POST", "/v1/messages", hermes("S", "s1"), body_of("opus", true, [user("say:small")], "")).body))
+                let small = pid_in(s1)
+                let s2 = streamed_text(sse(call(port, "POST", "/v1/messages", hermes("S", "s2"), body_of("opus", true, [user("say:small"), reply(s1), user("say:again")], "")).body))
+                assert s2 == "again from $small" && line_of(port, "s2").contains(" route=continued ")
+                // Over it: the reply goes out, then the process stops.
+                let f1 = streamed_text(sse(call(port, "POST", "/v1/messages", hermes("F", "f1"), body_of("opus", true, [user("fat:big")], "")).body))
+                let fat = pid_in(f1)
+                assert f1 == "big from $fat"
+                assert poll_until(5_000) { !runs(fat) }
+                assert runs(small)
+                let logs = lifecycle_logs(port)
+                assert logs.contains("recycled claude pid=$fat rss=2048MB limit=1024MB key=F/1")
+                assert !logs.contains("pid=$small ")
+                // Its next turn forks from the saved point.
+                let f2 = streamed_text(sse(call(port, "POST", "/v1/messages", hermes("F", "f2"), body_of("opus", true, [user("fat:big"), reply(f1), user("say:next")], "")).body))
+                assert f2.starts_with("next from ") && pid_in(f2) != fat
+                assert line_of(port, "f2").contains(" route=forked ")
+                assert s_at(row_of(port, "f2", 2_000), ["lineageType"]) == "continuation"
+                true
+            }?
+            assert ok
+        }
+    }
+}
+
+test "a fork from a parked point that the API refuses fails clearly, and the next request replays" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let pool = blood_meridian.cc.PoolConfig { parked_timeout_ns: 1_000_000_000, ..e2e_pool(root, 4, 10_000) }
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(pool), Flights.Memory, blood_meridian.cc.Fifo } {
+            let ok = with_server(e2e_settings(root, 20_000)) { port =>
+                let p1 = call(port, "POST", "/v1/messages", ocr("R", "refuse-1"), body_of("opus", true, [user("refuse:1")], TOOLS))
+                let ids = tool_ids(sse(p1.body))
+                assert p1.status == 200 && ids.len() == 1
+                let parked = tool_pid(ids[0])
+                assert poll_until(5_000) { !runs(parked) }
+                assert poll_until(2_000) { blood_meridian.cc.Pool.counts().warm == 0 }
+                // The results fork from the parked point; the API refuses the unmatched tool_use_id.
+                let msgs: Vec<str> = [user("refuse:1"), tool_turn(ids)]
+                let r2 = call(port, "POST", "/v1/messages", ocr("R", "refuse-2"), body_of("opus", false, msgs, TOOLS))
+                let err = jv(r2.body)
+                assert r2.status == 502 && s_at(err, ["error", "type"]) == "api_error"
+                assert s_at(err, ["error", "message"]).contains("saved point was dropped") && s_at(err, ["error", "message"]).contains("tool_use_id")
+                assert line_of(port, "refuse-2").contains(" route=forked ")
+                assert failed_row(row_of(port, "refuse-2", 2_000), 502, "api_error")
+                // The same request again replays the history and is answered.
+                let r3 = call(port, "POST", "/v1/messages", ocr("R", "refuse-3"), body_of("opus", false, msgs, TOOLS))
+                assert r3.status == 200 && s_at(jv(r3.body), ["stop_reason"]) == "end_turn"
+                assert line_of(port, "refuse-3").contains(" route=replayed ")
+                true
+            }?
+            assert ok
+        }
+    }
+}

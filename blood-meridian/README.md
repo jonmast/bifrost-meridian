@@ -132,7 +132,7 @@ Ignored: `anthropic-beta`, `anthropic-version`, `x-meridian-profile` (the first 
   | 429 | `rate_limit_error` | Usage and rate limits ("hit your … limit", HTTP 429, out of credits). |
   | 499 | `request_cancelled` | The client left; its turn is interrupted (telemetry only: nothing reaches the client). |
   | 500 | `api_error` | The CLI couldn't start, no profile is configured, or an unclassified CLI error (its text). |
-  | 502 | `api_error` | The CLI exited unexpectedly, or the API had a server error. |
+  | 502 | `api_error` | The CLI exited unexpectedly, the API had a server error, or a fork was refused over tool_use/tool_result pairing (its saved point is dropped, so a retry replays). |
   | 503 | `overloaded_error` / `api_error` | No process or permit within the queue wait (`retry_after: 5`; for a stream, an error frame after its `200`, and the row still says 503), shutting down (`x-meridian-draining: 1`), the API overloaded, or the CLI stopped by a signal (exit 143/137). The worker lane also sheds requests past 1024 in flight with a plain `503` and `Retry-After: 5`. |
   | 504 | `upstream_timeout` / `timeout_error` | No output for `MERIDIAN_UPSTREAM_IDLE_MS`, or the CLI reported a timeout. |
 
@@ -166,10 +166,12 @@ Ignored: `anthropic-beta`, `anthropic-version`, `x-meridian-profile` (the first 
   - Past `BLOOD_MERIDIAN_QUEUE_WAIT_MS`, a non-streaming request gets a `503`, and a stream an `overloaded_error` frame.
   - A full pool stops an idle one-shot's process first, then the least recently used idle lane of a session over its lane cap, then of a session with several lanes, then any idle one, else a parked one (first of a session over its lane cap); never a running one, a waiting child's parent, or a parked lane of the requesting session.
 - **Lifecycle.**
-  - An unused process stops after `BLOOD_MERIDIAN_PROCESS_IDLE_SECONDS`.
+  - **Warm during a tool loop, not between turns:** memory, not CPU, is the scarce resource. A parked process (its reply stopped on client tool calls) stops after `BLOOD_MERIDIAN_PARKED_IDLE_SECONDS` (300) without their results; an idle one (its turn ended) after `BLOOD_MERIDIAN_PROCESS_IDLE_SECONDS` (30). A stopped process's session keeps its saved points: its next turn forks, and tool results that come after a parked process stopped fork from the point where it parked.
+  - **Recycling by size:** after a turn ends idle (never while running or parked), the CLI's resident memory (`VmRSS` in `/proc/<pid>/status`) is read, and a process past `BLOOD_MERIDIAN_PROCESS_MAX_RSS_MB` is stopped; its next turn forks. A long-lived CLI's memory is reported to grow without bound. Only the CLI's own pid is read, not its process group: its tools are the client's, served over our MCP server, so it runs no tool processes, and summing the group would mean listing all of `/proc` after each turn. Without a readable `/proc` (a non-Linux dev box) nothing is recycled. Each recycle logs `[lifecycle] recycled claude pid=… rss=…MB limit=…MB key=<session>/<lane>` on stderr and as a `lifecycle` telemetry entry.
   - A turn with no output for `MERIDIAN_UPSTREAM_IDLE_MS` fails.
   - Stopping interrupts the process's turn or parked calls, closes stdin, waits, then kills its process group (grandchildren included).
   - A process that exits fails its turn, and its session forks from disk next time. A fork that dies before answering drops its saved point, so the next try replays.
+  - **A refused fork:** if a fork's first turn ends in an API error about tool_use/tool_result pairing (e.g. `unexpected tool_use_id`, `tool_use ids were found without tool_result blocks`), as it might when forking from a parked point, the saved point and the later ones are dropped and the request fails with `502 api_error` ("could not resume this conversation from its saved point … retry the request and the history is replayed"). The retry replays.
   - A client that leaves (streaming or not) interrupts its turn.
   - **One-off children:** a child session's turn with nothing to resume (no saved point of its own and none of its parent's used, e.g. OpenCode's `generate` or `summary` with a session id) stops its process once the turn ends idle. The process keeps its saved point, so a later turn of that child forks. A child that parks on tool calls keeps its process until it ends idle.
   - `/health` reports the counts as `processes`.
@@ -221,7 +223,7 @@ This replaces the chart's Node `retention` sidecar.
 
 | Area | Difference |
 |---|---|
-| Process model | One process per conversation (a lane of its session), reused across turns; tool calls park instead of Meridian's deny-and-resume, so a tool round trip doesn't fork a new transcript. |
+| Process model | One process per conversation (a lane of its session), reused across turns; tool calls park instead of Meridian's deny-and-resume, so a tool round trip doesn't fork a new transcript. A process stays warm through a tool loop (300 s parked) but stops 30 s after its turn ends, or at once when it has grown past 1 GiB; the next turn then forks, as every Meridian turn did. |
 | Plugins | No plugin API and no `MERIDIAN_PLUGINS`; the three scrubs are built in. |
 | Session id | Required (`400` without one), except for detached `subagent-*` one-shots. Meridian fell back to a history fingerprint, so Hermes needs `session_affinity_header: x-session-id`; nothing else about Hermes is special. |
 | Routing | By session key and, within it, by lane, not by Meridian's durable lineage store. A parked process accepts only all of its results (`400` otherwise) where Meridian replayed. Children (`#<source>`) never share their parent's process. |
@@ -269,7 +271,9 @@ The image builds with `BLOOD_CPU=generic`, since some nodes have no AVX2 and Blo
 | `BLOOD_MERIDIAN_CLAUDE_PATH` | `/usr/local/bin/claude` | The Claude Code CLI. |
 | `BLOOD_MERIDIAN_WARM_PROCESSES` | `max(8, MERIDIAN_MAX_CONCURRENT)` | Most Claude Code processes alive at once. Parked processes hold slots, so a cap below `MERIDIAN_MAX_CONCURRENT` would leave turns waiting. Sessions with several lanes fill the pool faster, so a full pool may stop other sessions' parked processes, which then fork on their next turn. |
 | `BLOOD_MERIDIAN_LANES_PER_SESSION` | `4` | Processes (lanes) one session holds on a full pool: a conversation and its subagents and side calls sharing one id. Soft: with an empty slot a session may go past it, and its idle lanes are then the first a full pool stops. |
-| `BLOOD_MERIDIAN_PROCESS_IDLE_SECONDS` | `120` | An idle or parked process is stopped after this long unused. Short, because memory is the scarcer resource: tool round trips within a turn are seconds apart and stay warm, and a conversation that pauses frees its process and forks from its saved point next time. |
+| `BLOOD_MERIDIAN_PROCESS_IDLE_SECONDS` | `30` | An idle process (its turn ended, nothing parked) is stopped after this long unused. Short, because memory is the scarcer resource: a conversation that pauses frees its process and forks from its saved point next time. |
+| `BLOOD_MERIDIAN_PARKED_IDLE_SECONDS` | `300` | A parked process (waiting for the client's tool results) is stopped after this long. Long enough for an OpenCode `task` subagent: in live traffic under 1% of next requests came later than 300 s, 5% later than 120 s. Once stopped, the results fork from the saved point. |
+| `BLOOD_MERIDIAN_PROCESS_MAX_RSS_MB` | `1024` | A process whose resident memory is past this when a turn ends idle is stopped (recycled), and its next turn forks. `0` turns it off. |
 | `MERIDIAN_CONFIG_DIR` | `$HOME/.config/meridian` | Each profile's `CLAUDE_CONFIG_DIR` is `<this>/profiles/<id>`, as in Meridian; the FIFOs go under `<this>/run`. |
 | `MERIDIAN_WORKDIR` | empty | The CLI's working directory (it names the transcript directory); empty inherits ours. |
 | `MERIDIAN_1M_CONTEXT_SUPPORT` | on | `0`, `false` or `no`: no `[1m]` aliases. |
@@ -317,6 +321,7 @@ These can only be confirmed against the real CLI and a real model:
   - Text sent with tool results is delivered with `priority: "next"` before them.
 - **Settings and flags:** the CLI honours `advisorModel` from `--settings`; `--system-prompt-snapshot off` keeps per-session prompts; and no `--thinking` flag leaves the CLI's default as Meridian's SDK did.
 - **Forking:** a compaction child can fork its parent's transcript while the parent's process is alive (`--resume-session-at` should cut it at the saved entry).
+- **Forking from a parked point:** after a parked process times out (it is interrupted first), the CLI accepts `--resume-session-at <the assistant entry whose tool_use has no result>` followed by our tool_results. If it doesn't, the API's pairing error should drop that saved point (`502`, then a replay); check the error text matches `tool_use`/`tool_result`.
 - **Usage:** the real API's `message_start` and `message_delta` carry the 5m/1h split and `iterations`, which pass through untouched.
 - **Errors:** the CLI's synthetic messages, `rate_limit_event` (`resetsAt` in seconds) and `api_retry` give the text `classify` expects. Crash reasons carry no exit code yet, so exits 143 and 137 map to `503` only when the text names them.
 - **Structured output:** the CLI registers its StructuredOutput tool and emits `structured_output` under `--tools ""`, as it did through the SDK.
