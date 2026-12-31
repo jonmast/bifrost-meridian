@@ -376,3 +376,23 @@ jobs:
           else
             gh release create "$TAG" --title "$TAG" --notes-file /tmp/notes.md --verify-tag
           fi
+
+  # The tag's caches can only be read by reruns of this release.
+  cache-cleanup:
+    needs: github-release
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/delete-ref-caches.sh
+          sparse-checkout-cone-mode: false
+
+      # GitHub has listed a tag's caches under refs/heads/refs/tags/<tag>.
+      - name: Delete the tag's caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: scripts/delete-ref-caches.sh "$GITHUB_REF" "refs/heads/$GITHUB_REF"

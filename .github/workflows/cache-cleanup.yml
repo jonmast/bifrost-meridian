@@ -1,0 +1,28 @@
+name: Cache cleanup
+
+# A PR's caches can only be read by that PR's runs, so once it closes they
+# only take room in the repo's 10 GB. The release deletes its tag's caches
+# itself. main's caches expire 7 days after their last use.
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  delete-pr-caches:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/delete-ref-caches.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Delete this PR's caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REF: refs/pull/${{ github.event.pull_request.number }}/merge
+        run: scripts/delete-ref-caches.sh "$REF"
