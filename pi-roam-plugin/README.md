@@ -25,7 +25,7 @@ A session's title bar shows the time since its last Bifrost reply over its promp
 ## Quota
 
 The agents' `quota` tool refreshes and shows each Upstream's Quota windows and today's Gateway traffic. The provider's
-Settings show the last reading. While a session is on screen, Quota is polled and the title bar tells verdict changes
+Settings show a meter per window against an even pace, and today's traffic. While a session is on screen, Quota is polled and the title bar tells verdict changes
 and Upstream warnings until someone dismisses them. Options: `quotaURL`, `quotaPollMs` (default 60000, `0`: off) and
 `quotaTimeoutMs` (default 10000).
 

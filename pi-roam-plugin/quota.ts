@@ -212,7 +212,7 @@ function percent(value: number | null | undefined) {
 }
 
 /** `900`, `4.2k`, `84k`, `1.3M`, `2.1B`. */
-function count(n: number): string {
+export function count(n: number): string {
 	for (const [size, suffix] of [
 		[1e9, "B"],
 		[1e6, "M"],

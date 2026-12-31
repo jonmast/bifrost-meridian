@@ -4,6 +4,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { changeSeverity, type QuotaBody, renderQuota, type Severity, verdictTracker, warningTracker } from "./quota.ts";
 import { errorMessage, getQuota, getUsageSummary, refreshQuota, type Sextant } from "./quota-sextant.ts";
+import { type UpstreamView, type UsageView, upstreamViews, usageView } from "./quota-view.ts";
 
 export const DEFAULT_QUOTA_POLL_MS = 60_000;
 export const DEFAULT_QUOTA_TIMEOUT_MS = 10_000;
@@ -13,8 +14,10 @@ export type MonitorOptions = { readonly quotaURL: string; readonly pollMs: numbe
 export type Notice = { id: number; severity: Severity; text: string };
 
 export type QuotaView = {
-	/** The last reading as text, and when it was read; `null` before the first. */
-	last: { text: string; at: number } | null;
+	/** The last reading, and when it was read; `null` before the first. */
+	last: { upstreams: UpstreamView[]; at: number } | null;
+	/** Today's Gateway traffic as the last report had it: polls don't ask for it. */
+	usage: UsageView | null;
 	/** Whether the newest poll or reading failed, so `last` is old. */
 	failed: boolean;
 	/** What to tell people, until dismissed: one per window and per Upstream warning. */
@@ -29,18 +32,19 @@ export function quotaMonitor() {
 	const notices = new Map<string, Notice>();
 	const listeners = new Set<(view: QuotaView) => void>();
 	let last: QuotaView["last"] = null;
+	let usage: UsageView | null = null;
 	let failed = false;
 	let nextID = 0;
 	let shown = 0;
 	let polling: Promise<void> | undefined;
 
-	const view = (): QuotaView => ({ last, failed, notices: [...notices.values()] });
+	const view = (): QuotaView => ({ last, usage, failed, notices: [...notices.values()] });
 	const publish = () => {
 		const now = view();
 		for (const listener of listeners) listener(now);
 	};
 
-	const observe = (ticket: number, body: QuotaBody, text: string) => {
+	const observe = (ticket: number, body: QuotaBody) => {
 		if (ticket < shown) return;
 		shown = ticket;
 		for (const change of verdicts.observe(ticket, body)) {
@@ -57,7 +61,7 @@ export function quotaMonitor() {
 		for (const { upstream, text } of warnings.observe(ticket, body)) {
 			notices.set(`${upstream}/warning`, { id: ++nextID, severity: "warning", text: `Quota: ${upstream}: ${text}` });
 		}
-		last = { text, at: Date.now() };
+		last = { upstreams: upstreamViews(body), at: Date.now() };
 		failed = false;
 		publish();
 	};
@@ -65,8 +69,7 @@ export function quotaMonitor() {
 	const pollOnce = async (sextant: Sextant) => {
 		const ticket = verdicts.ticket();
 		try {
-			const body = await getQuota(sextant);
-			observe(ticket, body, renderQuota({ body, fresh: true }));
+			observe(ticket, await getQuota(sextant));
 		} catch {
 			// Best-effort: an outage notifies nobody; the report says what is wrong.
 			if (sextant.signal?.aborted || ticket < shown) return;
@@ -97,12 +100,13 @@ export function quotaMonitor() {
 		/** Refreshes and reads Quota and today's traffic, as asked for; it feeds the trackers like a poll. */
 		async report(sextant: Sextant): Promise<QuotaReport> {
 			const ticket = verdicts.ticket();
-			const usage = getUsageSummary(sextant).catch(() => undefined);
+			const traffic = getUsageSummary(sextant).catch(() => undefined);
 			try {
 				const reading = await refreshQuota(sextant);
-				const text = renderQuota(reading, new Date(), await usage);
-				observe(ticket, reading.body, text);
-				return { ok: true, report: text };
+				const today = await traffic;
+				if (today !== undefined) usage = usageView(today);
+				observe(ticket, reading.body);
+				return { ok: true, report: renderQuota(reading, new Date(), today) };
 			} catch (error) {
 				failed = true;
 				publish();

@@ -3,7 +3,7 @@
 
 import type { SessionId } from "@earendil-works/pi-roam/v1";
 import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
-import { ErrorLine, useAction, useHeld, useMessages } from "@earendil-works/pi-roam/v1/web";
+import { useAction, useHeld, useMessages } from "@earendil-works/pi-roam/v1/web";
 import { TitleBarItem } from "@earendil-works/pi-roam/v1/web/chrome";
 import { useMainConversation } from "@earendil-works/pi-roam/v1/web/sessions";
 import { type ComposerButtonProps, composerPart } from "@earendil-works/pi-roam/v1/web/transcript";
@@ -59,51 +59,6 @@ export function QuotaNotices() {
 				</button>
 			)}
 		</TitleBarItem>
-	);
-}
-
-/** The Settings section: the last reading, and a refresh. */
-export function QuotaSettings() {
-	const { t } = useMessages(messages);
-	const hold = useHeld(QuotaRemote, {}, READ);
-	const held = hold.kind === "ready" ? hold.held : undefined;
-	const action = useAction();
-	if (held === undefined) return null;
-	const { last, failed, notices } = held.data.status;
-	const read = held.can.read;
-	return (
-		<section data-bifrost-quota-settings="">
-			<h3>{t("quota")}</h3>
-			{notices.map((notice) => (
-				<p key={notice.id} style={COLORS[notice.severity]}>
-					{notice.text}
-				</p>
-			))}
-			{failed ? <p style={COLORS.warning}>{t("quotaFailed")}</p> : null}
-			{last === null ? (
-				<p>{t("quotaNone")}</p>
-			) : (
-				<>
-					<p style={COLORS.info}>{t("quotaReadAt", new Date(last.at).toLocaleTimeString())}</p>
-					<pre style={{ whiteSpace: "pre-wrap" }}>{last.text}</pre>
-				</>
-			)}
-			{read === undefined ? null : (
-				<button
-					disabled={action.pending}
-					onClick={() =>
-						void action.run(async (ctx) => {
-							const answer = await read.report({}, ctx);
-							if (!answer.ok) throw new Error(answer.error);
-						})
-					}
-					type="button"
-				>
-					{t("quotaRefresh")}
-				</button>
-			)}
-			<ErrorLine text={action.error} />
-		</section>
 	);
 }
 
