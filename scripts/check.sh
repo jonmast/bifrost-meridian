@@ -113,7 +113,6 @@ run_part() {
 	node)
 		node --test "$root/charts/bifrost-meridian/files/meridian-retention.test.mjs"
 		node --test "$root/meridian/patch-subagent-cache-ttl.test.mjs"
-		node --test "$root/meridian/patch-client-tool-changes.test.mjs"
 		;;
 	quota)
 		# The Quota Service is its own module, outside go.work.

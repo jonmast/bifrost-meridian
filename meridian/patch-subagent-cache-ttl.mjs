@@ -4,22 +4,23 @@
 //
 //   node patch-subagent-cache-ttl.mjs <dist-dir>
 //
-// Meridian builds the SDK subprocess env per request from `envOverrides`, and
-// starts a fresh CLI process per request, so the TTL can't leak between
-// subagent and main-thread requests. The anchor is an exact line of Meridian's
-// bundled (unminified) output: if a Meridian bump moves or renames it, the
-// image build fails rather than shipping unpatched.
+// Meridian builds the SDK subprocess env per request from `cacheTtlEnv` (merged
+// into `envOverrides` with the model pin), and starts a fresh CLI process per
+// request, so the TTL can't leak between subagent and main-thread requests.
+// The anchor is an exact line of Meridian's bundled (unminified) output: if a
+// Meridian bump moves or renames it, the image build fails rather than
+// shipping unpatched.
 import { readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
-// Meridian 1.93.0 already forces a 5m cache for auxiliary (title/summary)
-// requests; that branch is kept as is, and subagents and compactions get
-// their own. Compaction is `x-meridian-source: fork-compaction`, which keeps
-// the conversation's model tier, so it isn't an isSubagentRequest.
-const ANCHOR =
-  'const envOverrides = requestMeta.auxiliaryRequest ? { ...explicitModelPin(requestedModel), FORCE_PROMPT_CACHING_5M: "1" } : explicitModelPin(requestedModel);'
+// Meridian 1.101.0 forces a 5m cache for auxiliary (title/summary) requests,
+// and for any request with `x-meridian-cache-ttl: 5m` (`cacheTtl.env`). Both
+// are kept as is; subagents and compactions get 5m without the header.
+// Compaction is `x-meridian-source: fork-compaction`, which keeps the
+// conversation's model tier, so it isn't an isSubagentRequest.
+const ANCHOR = 'const cacheTtlEnv = requestMeta.auxiliaryRequest ? { FORCE_PROMPT_CACHING_5M: "1" } : cacheTtl.env;'
 const PATCHED =
-  'const envOverrides = requestMeta.auxiliaryRequest ? { ...explicitModelPin(requestedModel), FORCE_PROMPT_CACHING_5M: "1" } : isSubagentRequest || requestSource === "fork-compaction" ? { ...explicitModelPin(requestedModel), CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" } : explicitModelPin(requestedModel);'
+  'const cacheTtlEnv = requestMeta.auxiliaryRequest ? { FORCE_PROMPT_CACHING_5M: "1" } : isSubagentRequest || requestSource === "fork-compaction" ? { CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" } : cacheTtl.env;'
 // The patched line reads these, so each must be declared once before it.
 const DECLS = ["const isSubagentRequest = ", 'const requestSource = c.req.header("x-meridian-source")']
 

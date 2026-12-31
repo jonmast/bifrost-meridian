@@ -381,7 +381,7 @@ pub fn strip_advisor(tools: [std.json.Value]) -> Vec<std.json.Value> {
     out
 }
 
-/// Our `patch-client-tool-changes.mjs`: Pi's `tool_addition` / `tool_removal` blocks in `system`
+/// Our former Meridian patch (`patch-client-tool-changes.mjs`, dropped at Meridian 1.101.0): Pi's `tool_addition` / `tool_removal` blocks in `system`
 /// messages, in transcript order. A by-value addition defines (or redefines) a tool; a by-reference
 /// addition activates a declared one; both drop `defer_loading`. A removal drops a tool by name.
 pub fn apply_tool_changes(tools: [std.json.Value], messages: Option<std.json.Value>) -> Vec<std.json.Value> {

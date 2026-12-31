@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { test } from "node:test"
 import { patchDist, patchSource } from "./patch-subagent-cache-ttl.mjs"
 
-// The lines around the anchor in Meridian 1.93.0's bundled dist/cli-*.js.
+// The lines around the anchor in Meridian 1.101.0's bundled dist/cli-*.js.
 const BUNDLE = `
         const requestSource = c.req.header("x-meridian-source")?.slice(0, 64) || undefined;
         const declaredAgentMode = adapter.getAgentMode?.(c, body) ?? (adapter.baseName === "polytoken" || adapter.name === "polytoken" ? undefined : c.req.header("x-opencode-agent-mode")) ?? null;
@@ -14,10 +14,13 @@ const BUNDLE = `
         const agentMode = isSubagentRequest ? "subagent" : declaredAgentMode;
         const requestedModel = typeof body.model === "string" ? body.model : "sonnet";
         const benchSessionKey = adapter.getSessionId(c, body) || undefined;
-        let model = mapModelToClaudeModel(requestedModel, authStatus?.subscriptionType, agentMode, profile.id, benchSessionKey);
+        const benchParentSessionKey = adapter.getExtendedContextBenchParentSessionId?.(c, body) || undefined;
+        let model = mapModelToClaudeModel(requestedModel, authStatus?.subscriptionType, agentMode, profile.id, benchSessionKey, benchParentSessionKey);
         attemptedModel = model;
         attemptedRequestModel = typeof body.model === "string" ? body.model : undefined;
-        const envOverrides = requestMeta.auxiliaryRequest ? { ...explicitModelPin(requestedModel), FORCE_PROMPT_CACHING_5M: "1" } : explicitModelPin(requestedModel);
+        const cacheTtlEnv = requestMeta.auxiliaryRequest ? { FORCE_PROMPT_CACHING_5M: "1" } : cacheTtl.env;
+        const requestEnvOverrides = cacheTtlEnv ? { ...explicitModelPin(requestedModel), ...cacheTtlEnv } : explicitModelPin(requestedModel);
+        let envOverrides = requestEnvOverrides;
         const extractedClientWorkingDirectory = adapter.extractClientWorkingDirectory?.(body);
 `
 
@@ -25,12 +28,15 @@ function explicitModelPin(requestedModel) {
   return requestedModel.startsWith("claude-") ? { ANTHROPIC_DEFAULT_SONNET_MODEL: requestedModel } : undefined
 }
 
-// Evaluates the patched envOverrides line for one request.
-function envOverridesFor(source, isSubagentRequest, requestedModel, auxiliaryRequest = false, requestSource = undefined) {
-  const line = source.split("\n").find((l) => l.includes("const envOverrides ="))
+// Evaluates the patched cacheTtlEnv and envOverrides lines for one request; `headerEnv` is what
+// an `x-meridian-cache-ttl` header gave (`cacheTtl.env`).
+function envOverridesFor(source, isSubagentRequest, requestedModel, auxiliaryRequest = false, requestSource = undefined, headerEnv = undefined) {
+  const lines = source.split("\n")
+  const from = lines.findIndex((l) => l.includes("const cacheTtlEnv ="))
+  const body = lines.slice(from, from + 3).join("\n")
   return new Function(
-    "isSubagentRequest", "requestSource", "requestedModel", "explicitModelPin", "requestMeta", `${line}\nreturn envOverrides`,
-  )(isSubagentRequest, requestSource, requestedModel, explicitModelPin, { auxiliaryRequest })
+    "isSubagentRequest", "requestSource", "requestedModel", "explicitModelPin", "requestMeta", "cacheTtl", `${body}\nreturn envOverrides`,
+  )(isSubagentRequest, requestSource, requestedModel, explicitModelPin, { auxiliaryRequest }, { env: headerEnv })
 }
 
 function dist(t, files) {
@@ -70,6 +76,14 @@ test("auxiliary requests keep Meridian's own 5m caching, subagent or not", () =>
   for (const isSubagentRequest of [false, true]) {
     assert.deepEqual(envOverridesFor(patched, isSubagentRequest, "sonnet", true), { FORCE_PROMPT_CACHING_5M: "1" })
   }
+})
+
+test("main-thread requests keep Meridian's x-meridian-cache-ttl header", () => {
+  const patched = patchSource(BUNDLE)
+  assert.deepEqual(envOverridesFor(patched, false, "claude-sonnet-4-5", false, undefined, { FORCE_PROMPT_CACHING_5M: "1" }), {
+    ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-4-5",
+    FORCE_PROMPT_CACHING_5M: "1",
+  })
 })
 
 test("returns null when the anchor is absent", () => {

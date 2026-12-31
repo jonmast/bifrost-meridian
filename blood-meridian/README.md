@@ -74,7 +74,7 @@ A `/v1/messages` request runs on a worker of the server's worker lane (`BodyPlan
 - **Structured output.** `output_config.format` (`json_schema` with an object schema, validated with Meridian's messages; never with tools) becomes `--json-schema`, a root `$schema` dropped. The turn's events stay hidden, and the reply is the CLI's `structured_output` as one text block (streamed as a synthetic message, or as JSON). Without a `structured_output` the request fails with `500`. Such a reply's digest doesn't match the client's echo, so the next turn forks or replays.
 - **Advisor.** An `advisor_*` tool is removed from the tools and its `model` becomes the CLI's `advisorModel` setting (in `--settings`).
 - **Pi tool changes.**
-  - `tool_addition` and `tool_removal` blocks in `system` messages apply in transcript order, as `meridian/patch-client-tool-changes.mjs` does.
+  - `tool_addition` and `tool_removal` blocks in `system` messages apply in transcript order, as the Meridian patch we carried before 1.101.0 did (upstream 1.101.0 handles only by-value additions, and keeps `defer_loading`).
   - A by-value definition adds or redefines a tool, and a `tool_reference` activates a declared one; both drop `defer_loading`. A removal drops a tool by name.
   - The model sees these blocks as `[Client added tool: <name>]` and `[Client removed tool: <name>]`.
 - **System prompt.**
