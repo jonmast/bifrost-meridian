@@ -1,86 +1,28 @@
-// The Bifrost Gateway plugin on the server: sign-in flow, token storage, one hardcoded Claude model.
+// The Bifrost Gateway plugin on the server: sign-in and the live model catalog.
 
 import {
-	constant,
+	type Ctx,
 	defineFacet,
+	type IdOf,
 	invalid,
-	type JsonValue,
-	method,
-	nul,
-	obj,
 	type PersonId,
+	type PiRoamPrincipal,
 	PluginError,
-	str,
-	ThingId,
-	union,
 } from "@earendil-works/pi-roam/v1";
-import { flowOf } from "@earendil-works/pi-roam/v1/auth";
-import {
-	DEFAULT_PROMPT_CACHE,
-	type ModelId,
-	type ModelsRefreshedAt,
-	PromptCache,
-	type ProviderTypeId,
-} from "@earendil-works/pi-roam/v1/providers";
+import type { AttemptId } from "@earendil-works/pi-roam/v1/auth";
+import { DEFAULT_PROMPT_CACHE, PromptCache } from "@earendil-works/pi-roam/v1/providers";
 import { thingServer } from "@earendil-works/pi-roam/v1/server";
 import { CredentialFlows, saveSignInCredential } from "@earendil-works/pi-roam/v1/server/auth";
-import {
-	ModelDefinitions,
-	ModelRows,
-	modelInfo,
-	modelRows,
-	setPromptCache,
-} from "@earendil-works/pi-roam/v1/server/providers";
-import { Secrets, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
-import { claudeBaseURL, DEFAULT_GATEWAY_URL, GatewayKind } from "./contract.ts";
+import { ModelDefinitions, setPromptCache } from "@earendil-works/pi-roam/v1/server/providers";
+import { serveSessionCache } from "./cache-server.ts";
+import { GATEWAY_PROVIDER_TYPE } from "./catalog-models.ts";
+import { GATEWAY_MODEL_DEFINITIONS, GatewayCatalog, serveCatalog } from "./catalog-server.ts";
+import { GatewayKind } from "./contract.ts";
 import { messages } from "./messages.ts";
 import { bifrostPlugin } from "./plugin.ts";
-
-/** The pi-ai provider type id for our gateway (anthropic-messages API). */
-const GATEWAY_PROVIDER_TYPE = "anthropic" as ProviderTypeId;
-
-/** The one hardcoded Claude model (pi-ai's Model shape, plain JSON). */
-const CLAUDE_MODEL = {
-	id: "anthropic/claude-sonnet-4-6" as ModelId,
-	name: "Claude Sonnet 4.6",
-	api: "anthropic-messages",
-	provider: GATEWAY_PROVIDER_TYPE,
-	baseUrl: claudeBaseURL(DEFAULT_GATEWAY_URL),
-	reasoning: false,
-	input: ["text" as const, "image" as const],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 200_000,
-	maxTokens: 64_000,
-};
-
-/** ModelInfo summaries for the model list. */
-const INFOS = [modelInfo(CLAUDE_MODEL)];
-
-/** Table storing one Secrets token per gateway thing. */
-const TokenTable = bifrostPlugin.table("tokens", {
-	version: 1,
-	columns: { thing: ThingId, token: str() },
-	key: ["thing"],
-});
-
-/** Local service wrapping the token table: keyed reads and writes. */
-const GatewayTokenStore = bifrostPlugin.local("token-store", {
-	version: 1,
-	params: {},
-	members: {
-		put: method(obj({ thing: ThingId, token: str({ max: 500 }) })),
-		/** Returns the token or null when none is stored. */
-		get: method(obj({ thing: ThingId }), union([str({ max: 500 }), nul()])),
-		remove: method(obj({ thing: ThingId })),
-	},
-});
-
-/** Local service serving the model rows (same list for every thing). */
-const GatewayModelRows = bifrostPlugin.local("model-rows", {
-	version: 1,
-	params: {},
-	members: { rows: ModelRows },
-});
+import { GatewayCredential, machineHeaders, type StoredSecret, serveCredentials } from "./pocket-id-credentials.ts";
+import { flow, gatewayFlow } from "./pocket-id-flow.ts";
+import { serveQuota } from "./quota-server.ts";
 
 /** Prompt cache settings per gateway thing. */
 const PromptCacheValue = bifrostPlugin.thingValue(GatewayKind, "prompt-cache", {
@@ -89,93 +31,48 @@ const PromptCacheValue = bifrostPlugin.thingValue(GatewayKind, "prompt-cache", {
 	empty: DEFAULT_PROMPT_CACHE,
 });
 
-/** The sign-in flow: one method (API key). Named as the kind. */
-const flow = flowOf(GatewayKind);
-
 export default defineFacet((host, self) => {
-	// Serve the token store.
-	host.serve(GatewayTokenStore, (_params, object) => {
-		const tokens = object.table(TokenTable);
-		return {
-			put: ({ thing, token }, ctx) =>
-				object.tx(async (tx) => {
-					tx.put(tokens, { thing, token });
-					return null;
-				}, ctx),
-			get: ({ thing }, ctx) => object.tx(async (tx) => (await tx.get(tokens, { thing }))?.token ?? null, ctx),
-			remove: ({ thing }, ctx) =>
-				object.tx(async (tx) => {
-					tx.delete(tokens, { thing });
-					return null;
-				}, ctx),
-		};
-	});
+	serveCredentials(host, self);
 
-	// Serve model rows (same list for every gateway thing).
-	host.serve(GatewayModelRows, (_params, object) => ({
-		rows: modelRows(object, constant(INFOS)),
-	}));
+	serveCatalog(host);
+	serveSessionCache(host);
+	serveQuota(host);
 
 	thingServer(host, GatewayKind, {
 		values: [PromptCacheValue],
 		implement: ({ thing, caller, self: object }) => {
 			const promptCache = PromptCacheValue.at(object, thing);
 
+			const credential = object.get(GatewayCredential, { thing });
+
+			const catalog = object.get(GatewayCatalog, { thing });
+
 			return {
-				// Always report signedIn; authorize fails at request time if no key is stored.
-				info: constant({
+				info: object.derive([credential.signIn, catalog.catalog], ([signIn, listed]) => ({
 					providerType: GATEWAY_PROVIDER_TYPE,
 					providerName: "Bifrost Gateway",
-					method: "api_key" as const,
-					status: "signedIn" as const,
-					catalog: { kind: "listed" as const },
-				}),
-				models: object.list("models", object.get(GatewayModelRows, {}).rows).value,
+					...signIn,
+					catalog: listed,
+				})),
+				models: object.list("models", catalog.rows).value,
 				authorize: async (_args, ctx) => {
-					const tokenStore = object.get(GatewayTokenStore, {});
-					const token = await tokenStore.get({ thing }, ctx);
-					if (!token) {
-						throw new PluginError(
-							bifrostPlugin.id("sign-in-again"),
-							"bifrost: not signed in to the Bifrost Gateway",
-							{ message: messages.message("notSignedIn") },
-						);
-					}
-					// Resolve Secrets lazily so the test (no secrets plugin) can hold the kind.
-					return withSecret(
-						object.get(Secrets, {}),
-						{ thing, token },
-						(bytes) => {
-							const credential = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as {
-								type: string;
-								key: string;
-							};
-							if (credential.type !== "api_key" || !credential.key) {
-								throw new PluginError(
-									bifrostPlugin.id("sign-in-again"),
-									"bifrost: stored credential is invalid",
-									{ message: messages.message("notSignedIn") },
-								);
-							}
-							return { auth: { apiKey: credential.key } };
-						},
-						ctx,
-					);
+					const { apiKey, machine } = await credential.auth({}, ctx);
+					return { auth: { apiKey, ...machineHeaders(machine) } };
 				},
 				signInAgain: async ({ attempt }, ctx) => {
-					const person = personOf(caller);
-					const tokenStore = object.get(GatewayTokenStore, {});
-					const { token } = await saveSignInCredential(
-						{ person, attempt, flow, thing, binding: "unbound" },
-						(credential) => ({ value: credential as JsonValue, metadata: null }),
-						ctx,
-					);
-					await tokenStore.put({ thing, token }, ctx);
+					await credential.select(await adopt(personOf(caller), attempt, thing, ctx), ctx);
+					await catalog.keyChanged({}, ctx);
 					return null;
 				},
-				modelsRefreshedAt: constant<ModelsRefreshedAt>({ kind: "none" }),
-				refreshModels: async () => {
-					throw invalid("args", "bifrost: no live catalog to refresh");
+				modelsRefreshedAt: object.derive([catalog.refreshedAt], ([at]) => at),
+				refreshModels: async (_args, ctx) => {
+					const failure = await catalog.refresh({}, ctx);
+					if (failure !== null) {
+						throw new PluginError(bifrostPlugin.id("refresh-failed"), `bifrost: ${failure}`, {
+							message: messages.message("modelsUnlisted"),
+						});
+					}
+					return null;
 				},
 				promptCache: promptCache.value,
 				setPromptCache: (change, ctx) => setPromptCache(promptCache, change, ctx),
@@ -184,46 +81,31 @@ export default defineFacet((host, self) => {
 		making: async ({ thing, input, by }, ctx) => {
 			// A make without an attempt is valid: the person signs in after via signInAgain.
 			if (!input.attempt) return;
-			const person = personOf(by);
-			const { token } = await saveSignInCredential(
-				{ person, attempt: input.attempt, flow, thing, binding: "unbound" },
-				(credential) => ({ value: credential as JsonValue, metadata: null }),
-				ctx,
-			);
-			const tokenStore = await ctx.get(GatewayTokenStore, {});
-			await tokenStore.put({ thing, token }, ctx);
+			const selected = await adopt(personOf(by), input.attempt, thing, ctx);
+			await (await ctx.get(GatewayCredential, { thing })).select(selected, ctx);
+			// The catalog may have opened before there was a key.
+			await (await ctx.get(GatewayCatalog, { thing })).keyChanged({}, ctx);
 		},
 		deleted: async (thing, ctx) => {
-			await (await ctx.get(GatewayTokenStore, {})).remove({ thing }, ctx);
+			await (await ctx.get(GatewayCredential, { thing })).remove({}, ctx);
+			await (await ctx.get(GatewayCatalog, { thing })).remove({}, ctx);
 		},
 	});
 
-	// Register the API-key sign-in flow for this kind.
-	self.contribute(CredentialFlows, [
-		{
-			flow,
-			methods: [{ method: "api_key" as const, label: messages.message("apiKey") }],
-			failures: "own" as const,
-			run: async (interaction) => {
-				const key = await interaction.prompt({
-					type: "secret",
-					message: "Virtual Key for the Bifrost Gateway",
-				});
-				const credential: JsonValue = { type: "api_key", key };
-				return credential;
-			},
-		},
-	]);
+	self.contribute(CredentialFlows, [gatewayFlow]);
 
-	// Register model definitions so SessionModels can resolve our model.
-	self.contribute(ModelDefinitions, [
-		{
-			kind: GatewayKind.name,
-			definition: async (_thing, model) =>
-				CLAUDE_MODEL.id === model ? (CLAUDE_MODEL as unknown as JsonValue) : undefined,
-		},
-	]);
+	self.contribute(ModelDefinitions, [GATEWAY_MODEL_DEFINITIONS]);
 });
+
+/** Stores the finished sign-in in Secrets under `thing`; its token and how it signs in. */
+async function adopt(person: PersonId, attempt: AttemptId, thing: IdOf<typeof GatewayKind>, ctx: Ctx<PiRoamPrincipal>) {
+	const { token, metadata } = await saveSignInCredential(
+		{ person, attempt, flow, thing, binding: "unbound" },
+		(credential) => ({ value: credential, metadata: (credential as StoredSecret).type }),
+		ctx,
+	);
+	return { token, method: metadata };
+}
 
 /** Extract PersonId from a Source/Caller; throws if it isn't a person. */
 function personOf(by: unknown): PersonId {

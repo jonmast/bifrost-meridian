@@ -27,8 +27,9 @@ it("serves info and models for a viewer", async () => {
 		assert.equal(info.providerType, "anthropic");
 		assert.equal(info.providerName, "Bifrost Gateway");
 		assert.equal(info.method, "api_key");
-		assert.equal(info.status, "signedIn");
-		// modelsRefreshedAt: { kind: "none" } since no live catalog
-		assert.equal(ref.modelsRefreshedAt?.value.kind, "none");
+		// No credential and no BIFROST_API_KEY.
+		assert.equal(info.status, process.env.BIFROST_API_KEY ? "signedIn" : "signInAgain");
+		// Never refreshed: nobody has signed in.
+		assert.equal(ref.modelsRefreshedAt?.value.kind, "never");
 	});
 });
