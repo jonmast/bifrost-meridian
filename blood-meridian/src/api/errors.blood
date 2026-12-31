@@ -55,6 +55,20 @@ pub struct Failure {
     pub kind: str,
     pub message: str,
     pub retry_after: Option<u64> = .None,
+    /// What the failure was classified from (the CLI's text and raw messages), for the proxy log
+    /// only; the client never sees it.
+    pub detail: str = "",
+}
+
+/// The most of a failure's `detail` kept, and of each raw CLI message in it.
+pub const MAX_FAILURE_DETAIL: u64 = 8192
+pub const MAX_RAW_IN_DETAIL: u64 = 4096
+
+/// `s` cut to at most `max` bytes on a character boundary, with `...` when cut.
+pub fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut = s.floor_char_boundary(max)
+    "${s[0..cut]}..."
 }
 
 @derive(std.Json)
@@ -169,8 +183,9 @@ pub fn classify(text: str) -> Failure {
         || t.contains("payment required") || t.contains("update your payment") {
         return Failure { status: 402, kind: "billing_error", message: "Claude Max subscription issue. Check your subscription status at https://claude.ai/settings/subscription" }
     }
-    if t.contains("prompt is too long") || t.contains("input length and max_tokens exceed context limit") || t.contains("context_length_exceeded") || t.contains("prompt_too_long") {
-        return Failure { status: 400, kind: "invalid_request_error", message: "Prompt is too long for the model's context window. Compact or trim the conversation before retrying — an identical retry fails the same way." }
+    if matching_line(text, TOO_LONG) is .Some(l) {
+        let said = " (Claude Code: ${clip(l, 300)})"
+        return Failure { status: 400, kind: "invalid_request_error", message: "Prompt is too long for the model's context window. Compact or trim the conversation before retrying — an identical retry fails the same way.$said" }
     }
     if t.contains("does not support this model") {
         return Failure { status: 400, kind: "invalid_request_error", message: "${text.trim()} (Meridian: the Claude Code CLI it resolved is older than the requested model.)" }
@@ -215,6 +230,21 @@ pub fn process_exit(text: str, t: str) -> Failure {
     }
     let _ = text
     Failure { status: 502, kind: "api_error", message: "Claude Code process exited unexpectedly (code $code). Check proxy logs for details. If this persists, try 'claude login' to refresh authentication." }
+}
+
+/// What the CLI or the API says when a prompt is past the context window, lower case.
+priv const TOO_LONG: [str; 4] = ["prompt is too long", "input length and max_tokens exceed context limit", "context_length_exceeded", "prompt_too_long"]
+
+/// The first line of `text` holding one of `needles` (lower case; matched case-insensitively),
+/// trimmed.
+priv fn matching_line(text: str, needles: [str; 4]) -> Option<str> {
+    for line in text.lines() {
+        let l = std.text.lower(line)
+        for n in needles {
+            if l.contains(n) { return .Some(line.trim()) }
+        }
+    }
+    .None
 }
 
 /// The `N` of `exited with code N`.

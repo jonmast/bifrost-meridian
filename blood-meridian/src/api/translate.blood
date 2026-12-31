@@ -52,6 +52,8 @@ pub struct Translator {
     pub message_id: str = "",
     /// Text from the CLI's synthetic messages and retries, for classifying a failure.
     pub notes: Vec<str> = [],
+    /// The CLI's synthetic messages as sent (each clipped), for the proxy log of a failure.
+    pub synthetic: Vec<str> = [],
     /// When a `rate_limit_event` said the limit resets (epoch ms), or 0.
     pub resets_at_ms: u64 = 0,
     /// The JSON reply's blocks, when building one.
@@ -207,6 +209,7 @@ priv fn Translator.on_notice(mut t: Translator, kind: str, raw: str) {
     if kind == "assistant" {
         // A synthetic message (`model: "<synthetic>"`): API errors and limit notices.
         let .Some(msg) = v.get_view("message") else { return }
+        t.synthetic.push(clip(raw, MAX_RAW_IN_DETAIL))
         let .Some(content) = msg.get_view("content") else { return }
         if content.as_str_view() is .Some(s) { t.notes.push(s.to_owned()) }
         for i in 0..content.len() {
@@ -247,6 +250,12 @@ pub fn Translator.ending(mut t: Translator, e: blood_meridian.cc.Event, now_ms: 
                 let all = std.text.join(parts, "\n")
                 let f = classify(all)
                 f.retry_after = retry_after(f.status, all, t.resets_at_ms, now_ms)
+                let seen: Vec<str> = [all.clone()]
+                for s in t.synthetic {
+                    seen.push("synthetic: $s")
+                }
+                seen.push("result: ${clip(raw, MAX_RAW_IN_DETAIL)}")
+                f.detail = clip(std.text.join(seen, "\n"), MAX_FAILURE_DETAIL)
                 return .Error { failure: f }
             }
             if t.structured {
@@ -282,6 +291,7 @@ pub fn failed(kind: blood_meridian.cc.FailKind, reason: str, resets_at_ms: u64, 
         },
     }
     f.retry_after = retry_after(f.status, reason, resets_at_ms, now_ms)
+    f.detail = clip(reason, MAX_FAILURE_DETAIL)
     f
 }
 

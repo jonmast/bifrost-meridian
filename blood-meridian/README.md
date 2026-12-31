@@ -208,7 +208,7 @@ A stream that failed after its 200 is recorded with the error's status, so Sexta
 - **What changes for Sextant.**
   - `sdkSessionId` is the session's CLI session, and it stays the same across continued turns: Meridian forked a new one every turn. More turns now have a previous row, so `cache_miss` alerts that were mostly `warn` become `error`, and `context_spike` and `output_explosion`, which need a previous row, can now fire.
   - `adapter` is `generic` for Hermes and other unrecognised clients, where Meridian said `opencode`.
-- **Log lines.** Each routed request also logs Meridian's request line (`[PROXY] <id> adapter=… model=… stream=… tools=… lineage=… session=… route=… key=<session>/<lane> …`) on stderr and as a `session` log entry, plus `[PROXY] <id> usage: …` on success.
+- **Log lines.** Each routed request also logs Meridian's request line (`[PROXY] <id> adapter=… model=… stream=… tools=… lineage=… session=… route=… key=<session>/<lane> …`) on stderr and as a `session` log entry, plus `[PROXY] <id> usage: …` on success. A failed turn logs `[PROXY] <id> error <status> <type>: <message>` followed by what it was classified from (the CLI's text, its synthetic messages and its raw result, clipped to 8 KiB), on stderr and as an `error` log entry; the client gets only the message. A too-long prompt's message ends with Claude Code's own line, e.g. `(Claude Code: Prompt is too long: 250000 tokens > 200000 maximum)`.
 
 ## Retention
 

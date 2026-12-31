@@ -793,6 +793,16 @@ pub fn finish_row(mut f: Flight, status: u64, move error: Option<str>) needs { b
     blood_meridian.telemetry.Telemetry.record(move row)
 }
 
+/// Logs a failed ending with what it was classified from: `[PROXY] <id> error <status> <type>:
+/// <message>` and the detail on stderr, and an `error` log entry.
+priv fn log_failure(request_id: str, e: blood_meridian.api.Ending) needs { blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Stdio } {
+    let .Error { failure } = e else { return }
+    let line = "$request_id error ${failure.status} ${failure.kind}: ${failure.message}"
+    let full = if failure.detail.is_empty() { line } else { "$line\n${failure.detail}" }
+    std.sys.Stdio.eprintln("[PROXY] $full")
+    blood_meridian.telemetry.log(.Error, .Error, .Some(request_id.clone()), full)
+}
+
 /// The status and error a turn's ending gives its row.
 priv fn outcome_of(e: blood_meridian.api.Ending) -> (u64, Option<str>) {
     match e {
@@ -838,6 +848,7 @@ pub fn pull_flight(id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { b
     if ending.is_none() && f.queued.is_none() { ending = advance(mut f, mut events) }
     if move ending is .Some(e) {
         let (status, error) = outcome_of(e)
+        log_failure(f.row.request_id, e)
         f.tr.finish(e, mut events)
         write_frames(events, mut out)
         if f.permit { release_permit(0) }
@@ -885,6 +896,7 @@ priv fn answer_json(id: u64, move f: Flight, sid: str) -> http.Outcome needs { b
         if move advance(mut f, mut events) is .Some(e) {
             release_permit(0)
             let (status, error) = outcome_of(e)
+            log_failure(f.row.request_id, e)
             let res: http.Response = match e {
                 .Reply { stop, result_text } => {
                     if !f.tr.started {

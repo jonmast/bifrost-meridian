@@ -81,8 +81,9 @@ test "a failure after message_start closes blocks, stops at max_tokens, then sen
     let t = Translator { model: "sonnet" }
     let out = feed(mut t, [START, r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#])
     let res = blood_meridian.cc.ResultMsg { is_error: true, subtype: "error_during_execution", result: .Some("API Error: 429 rate limit retry-after: 30") }
-    let ending = t.ending(.Done { result: res, raw: "" }, 0)
-    assert ending == Ending.Error { failure: Failure { status: 429, kind: "rate_limit_error", message: "Claude Max rate limit reached. Wait a moment and try again.", retry_after: .Some(30) } }
+    let ending = t.ending(.Done { result: res, raw: "{}" }, 0)
+    let detail = "API Error: 429 rate limit retry-after: 30\nerror_during_execution\nresult: {}"
+    assert ending == Ending.Error { failure: Failure { status: 429, kind: "rate_limit_error", message: "Claude Max rate limit reached. Wait a moment and try again.", retry_after: .Some(30), detail } }
     t.finish(ending, mut out)
     let text = frames(out)
     assert text.contains("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":0}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Claude Max rate limit reached. Wait a moment and try again.\",\"retry_after\":30}}\n\nevent: message_stop\n")
@@ -117,6 +118,22 @@ test "errors classify as Meridian classifies them" {
     assert failed(.Crashed, "claude exited: boom", 0, 0).status == 502
     assert failed(.Interrupted, "x", 0, 0).status == 499
     assert failed(.Shutdown, "x", 0, 0).retry_after == Option<u64>.Some(5)
+}
+
+test "a too-long prompt keeps Claude Code's words, and the log gets the raw messages" {
+    let said = classify("note\n  Prompt is too long: 250000 tokens > 200000 maximum \nerror_during_execution")
+    assert said.message.ends_with("before retrying — an identical retry fails the same way. (Claude Code: Prompt is too long: 250000 tokens > 200000 maximum)")
+    assert classify("API Error: 400 PROMPT_TOO_LONG").message.ends_with("(Claude Code: API Error: 400 PROMPT_TOO_LONG)")
+    let t = Translator { model: "sonnet" }
+    let synthetic = r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"Prompt is too long"}]},"error":"invalid_request"}"#
+    t.on_event(.Notice { r#type: "assistant", raw: synthetic.clone() }, mut [])
+    let raw = r#"{"type":"result","subtype":"success","is_error":true,"result":"Prompt is too long"}"#
+    let e = t.ending(.Done { result: blood_meridian.cc.ResultMsg { is_error: true, subtype: "success", result: .Some("Prompt is too long") }, raw: raw.clone() }, 0)
+    assert e is .Error { failure } && failure.status == 400 && failure.message.ends_with("(Claude Code: Prompt is too long)")
+    assert e is .Error { failure } && failure.detail.contains("\nsynthetic: $synthetic\n") && failure.detail.ends_with("\nresult: $raw")
+    assert !failure_json(classify("prompt is too long")).contains("detail")
+    assert clip("abcdef", 3) == "abc..." && clip("abc", 3) == "abc"
+    assert failed(.Crashed, "claude exited: boom", 0, 0).detail == "claude exited: boom"
 }
 
 test "the non-streaming body is Meridian's shape" {
