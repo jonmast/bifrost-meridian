@@ -79,8 +79,8 @@ pub struct Settings {
     pub max_queued: u64 = DEFAULT_MAX_QUEUED,
     /// `false` when `MERIDIAN_1M_CONTEXT_SUPPORT` is `0`, `false` or `no`: no `[1m]` aliases.
     pub one_m_support: bool = true,
-    /// `MERIDIAN_OPUS_MODEL=opus` / `MERIDIAN_FABLE_MODEL=fable` opt out of `[1m]`;
-    /// `MERIDIAN_SONNET_MODEL=sonnet[1m]` opts sonnet in.
+    /// `MERIDIAN_OPUS_MODEL=opus` / `MERIDIAN_FABLE_MODEL=fable` / `MERIDIAN_SONNET_MODEL=sonnet`
+    /// opt out of `[1m]`.
     pub opus_model: str = "",
     pub fable_model: str = "",
     pub sonnet_model: str = "",

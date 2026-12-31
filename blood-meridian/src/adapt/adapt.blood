@@ -200,7 +200,7 @@ pub fn model_alias(requested: str, subagent: bool, s: blood_meridian.config.Sett
     match family {
         "fable" => if s.fable_model == "fable" || !long { "fable" } else { "fable[1m]" },
         "opus" => if s.opus_model == "opus" || !long { "opus" } else { "opus[1m]" },
-        _ => if s.sonnet_model == "sonnet[1m]" && long { "sonnet[1m]" } else { "sonnet" },
+        _ => if s.sonnet_model == "sonnet" || !long { "sonnet" } else { "sonnet[1m]" },
     }
 }
 

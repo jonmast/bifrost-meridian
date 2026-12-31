@@ -45,8 +45,8 @@ A `/v1/messages` request runs on a worker of the server's worker lane (`BodyPlan
 | Compaction | `x-meridian-source: fork-compaction` | 1M | `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` |
 
 - **Model map** (Meridian's `mapModelToClaudeModel`):
-  - A name containing `haiku` maps to `haiku`, `fable` or `mythos` to `fable[1m]`, and `opus` to `opus[1m]`; anything else (including an unknown model) maps to `sonnet`.
-  - The `[1m]` is dropped for subagents, for ids containing `4-5`/`4.5`, when `MERIDIAN_1M_CONTEXT_SUPPORT` is `0`/`false`/`no`, or when `MERIDIAN_OPUS_MODEL=opus` or `MERIDIAN_FABLE_MODEL=fable`. `MERIDIAN_SONNET_MODEL=sonnet[1m]` opts sonnet in.
+  - A name containing `haiku` maps to `haiku`, `fable` or `mythos` to `fable[1m]`, and `opus` to `opus[1m]`; anything else (including an unknown model) maps to `sonnet[1m]`.
+  - The `[1m]` is dropped for subagents, for ids containing `4-5`/`4.5`, when `MERIDIAN_1M_CONTEXT_SUPPORT` is `0`/`false`/`no`, or when `MERIDIAN_OPUS_MODEL=opus`, `MERIDIAN_FABLE_MODEL=fable` or `MERIDIAN_SONNET_MODEL=sonnet`. Unlike Meridian, sonnet gets `[1m]` by default: current Sonnet models have a 1M window at standard pricing.
   - An id `claude-<sonnet|opus|haiku|fable|mythos>-<digit>…` (case and a `[1m]` suffix ignored) is pinned: `ANTHROPIC_DEFAULT_<TIER>_MODEL=<id>` and `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` (mythos uses the FABLE tier). Unpinned tiers run `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` and `claude-fable-5-1`.
 - **Thinking.**
   - `x-opencode-thinking` (JSON) wins over the body's `thinking`.
@@ -277,8 +277,7 @@ The image builds with `BLOOD_CPU=generic`, since some nodes have no AVX2 and Blo
 | `MERIDIAN_CONFIG_DIR` | `$HOME/.config/meridian` | Each profile's `CLAUDE_CONFIG_DIR` is `<this>/profiles/<id>`, as in Meridian; the FIFOs go under `<this>/run`. |
 | `MERIDIAN_WORKDIR` | empty | The CLI's working directory (it names the transcript directory); empty inherits ours. |
 | `MERIDIAN_1M_CONTEXT_SUPPORT` | on | `0`, `false` or `no`: no `[1m]` aliases. |
-| `MERIDIAN_OPUS_MODEL`, `MERIDIAN_FABLE_MODEL` | empty | `opus` / `fable` opt those tiers out of `[1m]`. |
-| `MERIDIAN_SONNET_MODEL` | empty | `sonnet[1m]` opts sonnet in. |
+| `MERIDIAN_OPUS_MODEL`, `MERIDIAN_FABLE_MODEL`, `MERIDIAN_SONNET_MODEL` | empty | `opus` / `fable` / `sonnet` opt those tiers out of `[1m]`. |
 | `CLAUDE_CODE_DISABLE_1M_CONTEXT` | empty | `1` lists every model with a 200k context and sizes replays for 200k. |
 | `MERIDIAN_DEFER_TOOL_THRESHOLD` | `15` | More OpenCode or generic tools than this defer behind ToolSearch; `0` never defers. |
 | `MERIDIAN_REPLAY_BUDGET_TOKENS` | empty | Replaces the computed replay budget. |

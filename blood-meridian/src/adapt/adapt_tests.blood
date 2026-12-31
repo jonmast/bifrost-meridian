@@ -72,12 +72,16 @@ test "models map to Meridian's aliases and pins" {
     assert model_alias("claude-opus-4-7", false, s) == "opus[1m]"
     assert model_alias("claude-opus-4-5", false, s) == "opus"
     assert model_alias("opus", true, s) == "opus"
-    assert model_alias("claude-sonnet-5-5", false, s) == "sonnet"
-    assert model_alias("gpt-4o", false, s) == "sonnet"
+    assert model_alias("claude-sonnet-5-5", false, s) == "sonnet[1m]"
+    assert model_alias("claude-sonnet-5-5", true, s) == "sonnet"
+    assert model_alias("claude-sonnet-4-5", false, s) == "sonnet"
+    assert model_alias("gpt-4o", false, s) == "sonnet[1m]"
     assert model_alias("claude-haiku-4-5", false, s) == "haiku"
     assert model_alias("claude-fable-5-2", false, s) == "fable[1m]"
     assert model_alias("claude-mythos-1", true, s) == "fable"
-    assert model_alias("sonnet", false, blood_meridian.config.Settings { sonnet_model: "sonnet[1m]" }) == "sonnet[1m]"
+    assert model_alias("sonnet", false, blood_meridian.config.Settings { sonnet_model: "sonnet" }) == "sonnet"
+    assert model_alias("sonnet", false, blood_meridian.config.Settings { one_m_support: false }) == "sonnet"
+    assert context_window("sonnet[1m]", "claude-sonnet-5-5", false) == 1_000_000
     assert model_alias("opus", false, blood_meridian.config.Settings { one_m_support: false }) == "opus"
     assert model_pin("claude-opus-4-7") == Option<blood_meridian.cc.ModelPin>.Some(blood_meridian.cc.ModelPin { tier: "OPUS", id: "claude-opus-4-7" })
     assert model_pin("Claude-Sonnet-5-5[1m]") == Option<blood_meridian.cc.ModelPin>.Some(blood_meridian.cc.ModelPin { tier: "SONNET", id: "claude-sonnet-5-5" })
@@ -199,7 +203,7 @@ test "a plan carries the launch spec Meridian would have run" {
     assert !title.spec.preset && title.spec.cache_kind == blood_meridian.cc.CacheKind.Subagent
     // Only subagents and compaction get the 5m TTL; the header and side calls don't.
     let ttl = plan_of(hdrs([("x-opencode-session", "s"), ("x-meridian-cache-ttl", "5m")]), r#"{"messages":[]}"#)?
-    assert ttl.spec.cache_kind == blood_meridian.cc.CacheKind.Default && ttl.spec.model == "sonnet"
+    assert ttl.spec.cache_kind == blood_meridian.cc.CacheKind.Default && ttl.spec.model == "sonnet[1m]"
     let side = plan_of(hdrs([("x-meridian-agent", "pi"), ("x-session-affinity", "s"), ("x-claude-code-session-id", "s:side:1")]), r#"{"messages":[]}"#)?
     assert side.spec.cache_kind == blood_meridian.cc.CacheKind.Default
 }
