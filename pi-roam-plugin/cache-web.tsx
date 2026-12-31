@@ -11,7 +11,16 @@ import { TitleBarItem } from "@earendil-works/pi-roam/v1/web/chrome";
 import { useMainConversation } from "@earendil-works/pi-roam/v1/web/sessions";
 import { type ComposerButtonProps, composerPart } from "@earendil-works/pi-roam/v1/web/transcript";
 import { type CSSProperties, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
-import { bifrostReplies, type CacheState, cacheView, type Entry, newestStep, SEXTANT_LAG_MS } from "./cache.ts";
+import {
+	bifrostReplies,
+	type CacheState,
+	cacheView,
+	type Entry,
+	newestStep,
+	retryDelay,
+	SEXTANT_LAG_MS,
+	sextantHasNewest,
+} from "./cache.ts";
 import { type SessionCache, SessionCacheRemote } from "./cache-contract.ts";
 import { bifrostPlugin } from "./plugin.ts";
 
@@ -93,33 +102,48 @@ function useNewestStep(session: SessionId, conversation: ConversationKey) {
 }
 
 /**
- * Sextant's view of the session: read once held, and again `lagMs` after a reply. Later replies don't push a read
- * already due back, so an agent loop still refetches.
+ * Sextant's view of the session: read once held, again `lagMs` after a reply, and then until Sextant has that reply
+ * (`retryDelay`). Later replies don't push a read already due back, so an agent loop still refetches.
  */
 function useSextant(session: SessionId, entry: number | undefined, endMs: number | undefined, lagMs: number) {
 	const hold = useHeld(SessionCacheRemote, { session }, NO_READ);
 	const reader = hold.kind === "ready" ? hold.held.can.read : undefined;
 	const action = useAction(hold.kind === "ready" ? hold.held : undefined);
 	const [cache, setCache] = useState<SessionCache | null>();
+	// Counts the reads that ended, so each one is looked at again, whatever it answered.
+	const [reads, setReads] = useState(0);
 	const pending = useRef<ReturnType<typeof setTimeout>>(undefined);
+	/** The reads made for the newest reply. */
+	const tried = useRef({ entry, count: 0 });
 	const read = useEffectEvent(async () => {
 		if (reader === undefined) return;
+		if (tried.current.entry !== entry) tried.current = { entry, count: 0 };
 		const answer = await action.overlap((ctx) => reader.fetch({}, ctx));
 		if (answer.kind !== "failed" && answer.value.reached) setCache(answer.value.cache);
+		tried.current.count++;
+		setReads((n) => n + 1);
 	});
 	const ready = reader !== undefined;
 	useEffect(() => {
 		if (ready) void read();
 	}, [ready]);
-	// An older reply needs no second read: the first one has it.
-	const due = useEffectEvent(() => endMs !== undefined && Date.now() - endMs < lagMs);
+	/** How long until the next read; `undefined`: none is needed. */
+	const wait = useEffectEvent(() => {
+		if (endMs === undefined || sextantHasNewest(cache, endMs)) return undefined;
+		const left = endMs + lagMs - Date.now();
+		if (left > 0) return left;
+		return tried.current.entry === entry && tried.current.count > 0 ? retryDelay(tried.current.count) : 0;
+	});
+	// biome-ignore lint/correctness/useExhaustiveDependencies: `reads` looks again after each read.
 	useEffect(() => {
-		if (entry === undefined || !due() || pending.current !== undefined) return;
+		if (!ready || entry === undefined || pending.current !== undefined) return;
+		const ms = wait();
+		if (ms === undefined) return;
 		pending.current = setTimeout(() => {
 			pending.current = undefined;
 			void read();
-		}, lagMs);
-	}, [entry, lagMs]);
+		}, ms);
+	}, [ready, entry, lagMs, reads]);
 	useEffect(
 		() => () => {
 			clearTimeout(pending.current);

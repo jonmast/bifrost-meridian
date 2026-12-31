@@ -131,10 +131,12 @@ it("shows the session's cache status in the title bar", { skip: BROWSER_SKIP }, 
 	assert.equal(reads.length, 1);
 	assert.match(reads[0] ?? "", /^\/v1\/cache\/[0-9a-f-]{36}$/);
 
-	// Read again 35s after the reply.
+	// Read again 35s after the reply. Sextant is late, so that read finds nothing either and another follows.
+	while (reads.length < 2) await new Promise((done) => setTimeout(done, 250));
+	assert.equal(await browser.evaluate(`${status}.getAttribute("data-bifrost-cache")`), "unknown");
 	ttl = 3600;
 	await browser.wait(`${status}.getAttribute("data-bifrost-cache") === "warm"`);
-	assert.equal(reads.length, 2);
+	assert.equal(reads.length, 3);
 	await browser.wait(`${status}.textContent.endsWith("/ 1h · miss Expired 84k")`);
 	await browser.screenshot(`${SHOTS}cache-session.png`);
 

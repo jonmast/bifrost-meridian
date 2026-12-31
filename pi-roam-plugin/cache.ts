@@ -15,6 +15,15 @@ export const COOLING_FRACTION = 0.1;
 export const SEXTANT_LAG_MS = 35_000;
 
 /**
+ * When to ask again while Sextant still lacks the newest reply: its copy can run late. Bounded, as two clocks far apart
+ * never agree that it has it.
+ */
+const RETRY_MS = [15_000, 30_000, 60_000, 120_000];
+
+/** How long to wait after the `reads`-th read that came too early; `undefined`: give up until the next reply. */
+export const retryDelay = (reads: number): number | undefined => RETRY_MS[reads - 1];
+
+/**
  * How far apart the client's and Sextant's ends of one request may be, across two clocks and Sextant's
  * latency-derived end, and still be the same request.
  */
@@ -89,6 +98,17 @@ export function newestStep(replies: readonly Reply[], seenMs?: number): LocalSte
 	};
 }
 
+const sextantEndOf = (cache: SessionCache | null | undefined): number | undefined => {
+	const parsed = cache ? Date.parse(cache.last_request.ended_at) : Number.NaN;
+	return Number.isFinite(parsed) ? parsed : undefined;
+};
+
+/** Whether Sextant's newest request is the client's newest reply, or a later one. */
+export function sextantHasNewest(cache: SessionCache | null | undefined, endMs: number | undefined): boolean {
+	const end = sextantEndOf(cache);
+	return end !== undefined && (endMs === undefined || end >= endMs - SAME_REQUEST_MS);
+}
+
 /**
  * The widget's view of a Session. `step` is its newest reply as the page saw it, which may be newer than Sextant's
  * newest request. The TTL and the Miss Cause come from Sextant only; a miss Sextant hasn't copied yet shows without a
@@ -104,15 +124,12 @@ export function cacheView(input: {
 	const detail = input.detail ?? "full";
 	const label = detail === "full" ? "cache " : "";
 	const last = cache?.last_request;
-	const parsed = last ? Date.parse(last.ended_at) : Number.NaN;
-	const sextantEnd = Number.isFinite(parsed) ? parsed : undefined;
+	const sextantEnd = sextantEndOf(cache);
 	const ends = [sextantEnd, step?.endMs].filter((end): end is number => end !== undefined);
 	if (ends.length === 0) return { state: "none", text: "" };
 
-	// Sextant's newest request is newer than the client's reply, or is that reply.
-	const sextantHasNewest = sextantEnd !== undefined && (!step || sextantEnd >= step.endMs - SAME_REQUEST_MS);
 	let miss: string | undefined;
-	if (last && sextantHasNewest) {
+	if (last && sextantHasNewest(cache, step?.endMs)) {
 		if (last.classification === "miss") miss = missLabel(last.miss_cause, last.cache_write_tokens, detail);
 	} else if (step?.missed) {
 		miss = missLabel(undefined, step.written, detail);
