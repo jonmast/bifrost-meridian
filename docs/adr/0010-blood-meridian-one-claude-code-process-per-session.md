@@ -2,6 +2,8 @@
 
 _Since 2026-12-28 a Session may hold several Lanes, one process each (see Decision)._
 
+_Since 2027-01 Blood Meridian is the only Claude-subscription Upstream: the chart no longer deploys Meridian or the `anthropicUpstream` switch, and the `anthropic-upstream` Service always selects Blood Meridian. The side-by-side rollout and switching back, described below, no longer apply._
+
 We build Blood Meridian (`blood-meridian/`), a reimplementation of the Meridian Upstream in [Blood](https://github.com/anomalyco/blood) that keeps one Claude Code CLI process per **Session** instead of starting one per request. It serves what this stack uses of Meridian (`/v1/messages`, `/v1/models`, `/health`, `/telemetry/*`) to the same clients, and runs beside Meridian behind the chart's `anthropic-upstream` Service.
 
 Meridian starts a fresh CLI process for every HTTP request (ADR 0003 relied on that). Measured on the production pod over 12 days of uptime, each spawn costs about 2.4 CPU-seconds (2.1 to 2.8) and about 200 MB of RSS for a process that lives only for its request, and those processes are about 54% of the pod's CPU. Client tool calls make it worse: Meridian ends each turn at the first tool call (`--max-turns 1` and a hook that denies the call) and resumes the next request from the transcript with a fork, so the CLI session ID changes on every tool round and every round pays a fresh spawn. Our two patches to Meridian's bundled output (ADR 0003's TTL and the Pi tool-changes fix) match exact lines, and both anchors break on the 1.101 bump.
