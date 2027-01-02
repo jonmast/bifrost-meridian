@@ -3,7 +3,7 @@
 An OpenCode 2.x Client Plugin for the Gateway. It replaces `@jonmast/opencode-cliproxyapi`. It:
 
 - registers these providers:
-  - `bifrost-claude`: Claude through Meridian, on `<gateway>/anthropic_passthrough/v1`, with unprefixed model IDs (`claude-sonnet-4-6`).
+  - `bifrost-claude`: Claude through Blood Meridian, on `<gateway>/anthropic_passthrough/v1`, with unprefixed model IDs (`claude-sonnet-4-6`).
   - `opencode-bifrost-go`: OpenCode Go, on `<gateway>/v1`, with models sent as `opencode-go/<model>`. The ID starts with `opencode` so that OpenCode sends its `x-opencode-*` headers (bifrost#6815).
   - `bifrost-copilot`: GitHub Copilot, on `<gateway>/v1`, with models sent as `github-copilot/<model>`.
   - `bifrost-jev`: OpenCode Go's Jev decision model (`jev-1.14`, sent as `opencode-jev/<model>`), on the Gateway's System One route `<gateway>/typesafe/v1/systemone` through OpenCode's `@opencode/ai/providers/typesafe-ai/decisions` package. They are hardcoded in `src/catalog.ts` and registered without discovery, because the Gateway can't list them (see the chart's `opencode-jev` provider), so keep them in step with the chart. OpenCode calls them through its experimental `POST /api/experimental/generate/decisions`. That runs no plugin hook, so OpenCode resolves the credential through the integration itself, the machine goes as a provider header, and the request carries no `x-request-id`.

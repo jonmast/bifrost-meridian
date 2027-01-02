@@ -3,7 +3,7 @@
 The Client Plugin for [Pi](https://pi.dev) (0.99.x), mirroring the [OpenCode Client Plugin](../client-plugin/README.md). It:
 
 - registers one provider, `bifrost`, with a model per Gateway model:
-  - Claude through Meridian, on `<gateway>/anthropic_passthrough`: `bifrost/anthropic/claude-sonnet-4-6`. Requests name the bare ID, which is all Meridian knows.
+  - Claude through Blood Meridian, on `<gateway>/anthropic_passthrough`: `bifrost/anthropic/claude-sonnet-4-6`. Requests name the bare ID, which is all Meridian knows.
   - OpenCode Go, on `<gateway>/v1`: `bifrost/opencode-go/glm-5.3`, sent as `opencode-go/glm-5.3`.
   - GitHub Copilot, on `<gateway>/v1`: `bifrost/github-copilot/gpt-5.5`, sent as `github-copilot/gpt-5.5`.
   - OpenCode's Jev classifiers, on the Gateway's System One route `<gateway>/typesafe/v1/systemone`: `opencode-jev/jev-1.14`, billed to OpenCode Go. They are hardcoded in `src/models.ts`, because the Gateway can't list them (see the chart's `opencode-jev` provider), so keep them in step with the chart. Classifiers don't appear in `/model`; Pi's `codemode` reaches them with `models.getModelOfType("classifier", "bifrost", "opencode-jev/jev-1.14")` and `models.classify()`.
