@@ -31,7 +31,7 @@ test "the catalog skips default, keeps one entry per id and names it from its ow
     let init = decode_cli_init(INIT_ANSWER)?
     let windows: Vec<(str, u64)> = [("opus", 1_000_000), ("sonnet", 1_000_000), ("claude-sonnet-5-6", 900_000), ("claude-haiku-4-5-20251001", 200_000)]
     let c = build_catalog(init, windows)
-    assert c.is_probed() && c.cli_version == "2.1.358"
+    assert c.is_probed() && c.origin == "cli" && c.cli_version == "2.1.358"
     let ids: Vec<str> = []
     for m in c.models { ids.push(m.id.clone()) }
     assert ids == ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5", "claude-opus-5-5", "claude-haiku-4-5-20251001", "claude-gone-1"]
@@ -48,8 +48,9 @@ test "the catalog skips default, keeps one entry per id and names it from its ow
 }
 
 test "the probe runs without the traffic and telemetry switches or the tier pins" {
-    let host: Vec<(str, str)> = [("PATH", "/usr/bin")]
+    let host: Vec<(str, str)> = [("PATH", "/usr/bin"), ("MERIDIAN_MODELS_API_KEY", "models-secret")]
     let env = probe_env(host, "oauth-1", "/cfg/profiles/claude")
+    assert !env.any { kv => kv.starts_with("MERIDIAN_MODELS_API_KEY=") }
     for name in PROBE_DROPPED_ENV {
         assert !env.any { kv => kv.starts_with("$name=") }
     }

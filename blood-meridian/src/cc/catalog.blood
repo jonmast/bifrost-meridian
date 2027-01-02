@@ -51,12 +51,14 @@ pub struct CatalogModel {
     pub context_window: Option<u64> = .None,
 }
 
-/// What the CLI reported. Empty (`ModelCatalog {}`) until a probe succeeds: every reader then
+/// What a probe reported. Empty (`ModelCatalog {}`) until a probe succeeds: every reader then
 /// falls back to the built-in list and rules.
 @derive(Eq, Show)
 pub struct ModelCatalog {
+    /// `api` (Anthropic's Models API), `cli` (the Claude Code probe), or empty when unset.
+    pub origin: str = "",
     pub cli_version: str = "",
-    /// Distinct model ids, in the CLI's order.
+    /// Distinct model ids, in the source's order.
     pub models: Vec<CatalogModel> = [],
     /// Each alias row's value and the id it resolves to (`sonnet` -> `claude-sonnet-5-6`).
     pub aliases: Vec<(str, str)> = [],
@@ -126,7 +128,7 @@ pub fn CliModel.probed(m: CliModel) -> bool {
 /// (`value == id`) when there is one, since an alias row may name the alias instead; the first
 /// measured window of an id wins.
 pub fn build_catalog(init: CliInit, windows: [(str, u64)]) -> ModelCatalog {
-    let c = ModelCatalog { cli_version: init.claude_code_version.clone() }
+    let c = ModelCatalog { origin: "cli", cli_version: init.claude_code_version.clone() }
     for row in init.models {
         if row.value.is_empty() || row.value == "default" { continue }
         let id = strip_1m(row.resolved_model.trim())

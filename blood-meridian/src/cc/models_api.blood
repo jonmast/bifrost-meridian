@@ -1,0 +1,185 @@
+/// Anthropic's public Models API as a model-catalog source: `GET /v1/models?limit=100` with
+/// `MERIDIAN_MODELS_API_KEY`, paged by `after_id` while `has_more`. The key is used in the
+/// request header only: it never appears in a log line, an error string or a child environment.
+namespace blood_meridian.cc
+
+pub const MODELS_API_URL: str = "https://api.anthropic.com/v1/models?limit=100"
+pub const MODELS_API_VERSION: str = "2023-06-01"
+/// After a success, fetch the catalog again this much later so new models appear without a restart.
+pub const MODELS_API_REPROBE_NS: u64 = 3_600_000_000_000
+pub const MODELS_API_MAX_RESPONSE_BYTES: u64 = 1_048_576
+pub const MODELS_API_MAX_PAGES: u64 = 64
+/// The longest single wait, so shutdown is noticed within about this.
+priv const MODELS_API_POLL_NS: u64 = 1_000_000_000
+
+/// One row of a Models API page, as much as the catalog reads.
+@derive(std.Json, Eq, Show)
+pub struct ApiModel {
+    pub id: str = "",
+    pub display_name: str = "",
+    pub line: str = "",
+    pub max_input_tokens: Option<u64> = .None,
+}
+
+/// A Models API page's envelope.
+@derive(std.Json, Eq, Show)
+pub struct ApiPage {
+    pub data: Vec<ApiModel> = [],
+    pub has_more: bool = false,
+    pub last_id: Option<str> = .None,
+}
+
+pub fn decode_models_page(raw: str) -> ApiPage fails { std.json.Bad } {
+    std.json.decode<ApiPage>(raw)?
+}
+
+pub struct ModelsApiConfig {
+    /// From `MERIDIAN_MODELS_API_KEY`. No `Show`, so no log line can print it.
+    pub api_key: Secret,
+    /// The wait after a failed probe, doubling after each further failure up to `max_retry_ns`.
+    pub first_retry_ns: u64 = PROBE_FIRST_RETRY_NS,
+    pub max_retry_ns: u64 = PROBE_MAX_RETRY_NS,
+    /// After a success, probe again this much later; `0` stops after the first success.
+    pub reprobe_ns: u64 = MODELS_API_REPROBE_NS,
+}
+
+/// The Models API probe configuration when `MERIDIAN_MODELS_API_KEY` is set.
+pub fn models_api_config(s: blood_meridian.config.Settings) -> Option<ModelsApiConfig> {
+    match s.models_api_key {
+        .Some(key) if !key.is_empty() => .Some(ModelsApiConfig { api_key: Secret.new(key) }),
+        _ => .None,
+    }
+}
+
+/// The catalog from one Models API listing: one entry per distinct id in response order,
+/// display name from `display_name`, window from `max_input_tokens` when positive, and for each
+/// tier alias the first model whose `line` names it.
+pub fn build_api_catalog(models: Vec<ApiModel>) -> ModelCatalog {
+    let c = ModelCatalog { origin: "api" }
+    for m in models {
+        let id = m.id.trim()
+        if id.is_empty() { continue }
+        let seen = false
+        for existing in c.models {
+            if existing.id == id { seen = true }
+        }
+        if seen { continue }
+        let window: Option<u64> = match m.max_input_tokens {
+            .Some(n) => if n > 0 { .Some(n) } else { .None },
+            .None => .None,
+        }
+        c.models.push(CatalogModel { id: id.clone(), display_name: m.display_name.clone(), context_window: window })
+    }
+    for (alias, _) in TIER_ALIASES {
+        let found = false
+        for m in models {
+            if !found && m.line == alias && !m.id.trim().is_empty() {
+                c.aliases.push((alias.clone(), m.id.trim().clone()))
+                found = true
+            }
+        }
+    }
+    c
+}
+
+priv fn models_api_request(url: str, key: str) -> http.ClientRequest fails { ProbeFailed } {
+    let req = http.ClientRequest.get(url)
+        .with_max_response_bytes(MODELS_API_MAX_RESPONSE_BYTES)
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 15_000, total_ms: 30_000, idle_ms: 15_000 })
+    let req = req.with_header("x-api-key", key) catch {
+        http.InvalidHeader.EmptyName => fail ProbeFailed { reason: "invalid request header (x-api-key)" },
+        http.InvalidHeader.BadNameByte { .. } => fail ProbeFailed { reason: "invalid request header (x-api-key)" },
+        http.InvalidHeader.BadValueByte { .. } => fail ProbeFailed { reason: "invalid request header (x-api-key)" },
+        http.InvalidHeader.EmptyBearerToken => fail ProbeFailed { reason: "invalid request header (x-api-key)" },
+    }
+    req.with_header("anthropic-version", MODELS_API_VERSION) catch {
+        http.InvalidHeader.EmptyName => fail ProbeFailed { reason: "invalid request header (anthropic-version)" },
+        http.InvalidHeader.BadNameByte { .. } => fail ProbeFailed { reason: "invalid request header (anthropic-version)" },
+        http.InvalidHeader.BadValueByte { .. } => fail ProbeFailed { reason: "invalid request header (anthropic-version)" },
+        http.InvalidHeader.EmptyBearerToken => fail ProbeFailed { reason: "invalid request header (anthropic-version)" },
+    }
+}
+
+/// Fetches every Models API page and builds the catalog. Any transport, HTTP or decode failure is
+/// a failed probe; no reason includes the key or a response body.
+pub fn fetch_models_api(cfg: ModelsApiConfig) -> ModelCatalog needs { http.Client } fails { ProbeFailed } {
+    let models: Vec<ApiModel> = []
+    let after: Option<str> = .None
+    let pages: u64 = 0
+    loop {
+        let url = if after is .Some(id) { "$MODELS_API_URL&after_id=$id" } else { MODELS_API_URL.clone() }
+        let req = models_api_request(url, cfg.api_key.expose())?
+        let resp = http.Client.execute(req) catch {
+            err => fail ProbeFailed { reason: "request failed: ${http.ClientError.describe(err)}" },
+        }
+        if resp.status != 200 { fail ProbeFailed { reason: "HTTP ${resp.status}" } }
+        let raw = resp.text() catch {
+            err => fail ProbeFailed { reason: "response body unreadable: ${http.ClientError.describe(err)}" },
+        }
+        let page = decode_models_page(raw) catch {
+            std.json.Bad { .. } => fail ProbeFailed { reason: "the response doesn't decode" },
+        }
+        let ApiPage { data, has_more, last_id } = page
+        for i in 0..data.len() { models.push(data[i].clone()) }
+        pages += 1
+        if !has_more { break }
+        let .Some(last) = last_id else { break }
+        if last.is_empty() { break }
+        if after is .Some(prev) && prev == last { break }
+        after = .Some(last.clone())
+        if pages >= MODELS_API_MAX_PAGES { fail ProbeFailed { reason: "too many pages" } }
+    }
+    let catalog = build_api_catalog(models)
+    if !catalog.is_probed() { fail ProbeFailed { reason: "the Models API listed no models" } }
+    catalog
+}
+
+/// Probes the Models API at startup, then refreshes the catalog after each success. A failure is
+/// logged without the key, the current catalog (or the built-in list) stays serving, and the
+/// probe retries after 1 min, doubling up to 30 min. Sleeps poll the pool so shutdown is noticed.
+pub fn models_api_loop(cfg: ModelsApiConfig) needs { Catalog, Pool, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Stdio, http.Client } {
+    let delay = cfg.first_retry_ns
+    while !Pool.closing() {
+        let started = std.sys.Clock.now()
+        let r = try fetch_models_api(cfg)
+        if Pool.closing() { return }
+        let wait = match r {
+            .Ok(c) => {
+                log_api_probed(c, (std.sys.Clock.now() - started) / 1_000_000)
+                Catalog.set(c)
+                delay = cfg.first_retry_ns
+                cfg.reprobe_ns
+            },
+            .Err(e) => {
+                let line = "[PROXY] models: the Models API probe failed (${e.reason}); ${if Catalog.current().is_probed() { "keeping the last probed list" } else { "serving the built-in list" }}, retrying in ${delay / 1_000_000_000}s"
+                std.sys.Stdio.eprintln(line)
+                blood_meridian.telemetry.log(.Warn, .Lifecycle, .None, line)
+                let w = delay
+                delay = std.num.min(delay.checked_mul(2) ?? std.u64.MAX, cfg.max_retry_ns)
+                w
+            },
+        }
+        if wait == 0 { return }
+        sleep_api_unless_closing(wait)
+    }
+}
+
+priv fn log_api_probed(c: ModelCatalog, ms: u64) needs { blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Stdio } {
+    let aliases: Vec<str> = []
+    for (a, id) in c.aliases {
+        aliases.push("$a=$id")
+    }
+    let measured = c.models.filter { m => m.context_window.is_some() }.len()
+    let line = "[PROXY] models: Anthropic Models API lists ${c.models.len()} models ($measured with a context window; ${std.text.join(aliases, " ")}) in ${ms}ms"
+    std.sys.Stdio.eprintln(line)
+    blood_meridian.telemetry.log(.Info, .Lifecycle, .None, line)
+}
+
+priv fn sleep_api_unless_closing(ns: u64) needs { Pool, std.sys.Clock } {
+    let until = std.sys.Clock.now().checked_add(ns) ?? std.u64.MAX
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until || Pool.closing() { return }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, MODELS_API_POLL_NS)))
+    }
+}

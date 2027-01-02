@@ -1,0 +1,213 @@
+namespace blood_meridian.cc
+
+priv fn api_pool_config() -> PoolConfig {
+    PoolConfig { claude_path: "", config_root: "", slots: 1 }
+}
+
+priv fn api_test_config(key: str) -> ModelsApiConfig {
+    ModelsApiConfig { api_key: Secret.new(key) }
+}
+
+priv const API_PAGE_1: str = r#"{"data":[
+{"type":"model","id":"claude-sonnet-5-6","display_name":"Claude Sonnet 5.6","created_at":"2026-01-01T00:00:00Z","line":"sonnet","max_input_tokens":1000000,"max_tokens":128000,"capabilities":{}},
+{"type":"model","id":"claude-opus-5-6","display_name":"Claude Opus 5.6","created_at":"2026-01-01T00:00:00Z","line":"opus","max_input_tokens":1000000}],
+"has_more":true,"first_id":"claude-sonnet-5-6","last_id":"claude-opus-5-6"}"#
+
+priv const API_PAGE_2: str = r#"{"data":[
+{"type":"model","id":"claude-haiku-5-5","display_name":"Claude Haiku 5.5","line":"haiku","max_input_tokens":200000},
+{"type":"model","id":"claude-fable-5-2","display_name":"Claude Fable 5.2","line":"fable"},
+{"type":"model","id":"claude-opus-4-5","display_name":"Claude Opus 4.5","line":"opus","max_input_tokens":0}],
+"has_more":false,"first_id":"claude-haiku-5-5","last_id":"claude-opus-4-5"}"#
+
+test "a Models API page decodes unknown fields and missing or zero windows" {
+    let page = decode_models_page(API_PAGE_1)?
+    assert page.data.len() == 2 && page.has_more && page.last_id == Option<str>.Some("claude-opus-5-6")
+    assert page.data[0].id == "claude-sonnet-5-6" && page.data[0].display_name == "Claude Sonnet 5.6"
+    assert page.data[0].line == "sonnet" && page.data[0].max_input_tokens == Option<u64>.Some(1_000_000)
+    assert page.data[1].max_input_tokens == Option<u64>.Some(1_000_000)
+    let p2 = decode_models_page(API_PAGE_2)?
+    assert !p2.has_more && p2.data.len() == 3
+    assert p2.data[1].max_input_tokens.is_none()
+    assert (try decode_models_page("[1]")).is_err()
+    // A page with no fields is an empty page, not a decode failure.
+    let empty = decode_models_page("{}")?
+    assert empty.data.is_empty() && !empty.has_more && empty.last_id.is_none()
+}
+
+test "the API catalog keeps response order, windows, display names and tier aliases" {
+    let models: Vec<ApiModel> = [
+        ApiModel { id: "claude-sonnet-5-6", display_name: "Claude Sonnet 5.6", line: "sonnet", max_input_tokens: .Some(1_000_000) },
+        ApiModel { id: "claude-opus-5-6", display_name: "Claude Opus 5.6", line: "opus", max_input_tokens: .Some(1_000_000) },
+        ApiModel { id: "claude-opus-5-6", display_name: "Duplicate", line: "opus", max_input_tokens: .Some(1) },
+        ApiModel { id: "claude-haiku-5-5", display_name: "Claude Haiku 5.5", line: "haiku", max_input_tokens: .Some(200_000) },
+        ApiModel { id: "claude-fable-5-2", display_name: "Claude Fable 5.2", line: "fable" },
+        ApiModel { id: "claude-opus-4-5", display_name: "Claude Opus 4.5", line: "opus", max_input_tokens: .Some(0) },
+        ApiModel { id: "", display_name: "No id", line: "haiku", max_input_tokens: .Some(1) },
+    ]
+    let c = build_api_catalog(models)
+    assert c.is_probed() && c.origin == "api" && c.cli_version == ""
+    let ids: Vec<str> = []
+    for m in c.models { ids.push(m.id.clone()) }
+    assert ids == ["claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5", "claude-fable-5-2", "claude-opus-4-5"]
+    assert c.models[0].display_name == "Claude Sonnet 5.6" && c.window("claude-sonnet-5-6") == Option<u64>.Some(1_000_000)
+    assert c.window("claude-haiku-5-5") == Option<u64>.Some(200_000)
+    assert c.window("claude-fable-5-2").is_none() && c.window("claude-opus-4-5").is_none()
+    assert c.alias("opus") == Option<str>.Some("claude-opus-5-6")
+    assert c.alias("sonnet") == Option<str>.Some("claude-sonnet-5-6")
+    assert c.alias("haiku") == Option<str>.Some("claude-haiku-5-5")
+    assert c.alias("fable") == Option<str>.Some("claude-fable-5-2")
+    assert c.tier_models() == [
+        ModelPin { tier: "OPUS", id: "claude-opus-5-6" },
+        ModelPin { tier: "SONNET", id: "claude-sonnet-5-6" },
+        ModelPin { tier: "HAIKU", id: "claude-haiku-5-5" },
+        ModelPin { tier: "FABLE", id: "claude-fable-5-2" },
+    ]
+    // A page with no models builds an unprobed catalog.
+    let empty: Vec<ApiModel> = []
+    assert !build_api_catalog(empty).is_probed()
+}
+
+test "the Models API client pages with after_id, sends the key and version headers, and stops on a repeated last_id" {
+    let page1 = API_PAGE_1
+    let page2 = API_PAGE_2
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Target { target: "/v1/models?limit=100" }, 200, page1))
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Target { target: "/v1/models?limit=100&after_id=claude-opus-5-6" }, 200, page2))
+    provide { http.Client.Stub(move cfg) } {
+        let c = fetch_models_api(api_test_config("test-models-key"))?
+        assert c.origin == "api" && c.models.len() == 5
+        assert c.alias("fable") == Option<str>.Some("claude-fable-5-2")
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        for req in sent {
+            assert req.headers.get("x-api-key") == Option<str>.Some("test-models-key")
+            assert req.headers.get("anthropic-version") == Option<str>.Some("2023-06-01")
+        }
+    }
+
+    let repeat = r#"{"data":[{"id":"claude-x-1","display_name":"X","line":"sonnet"}],"has_more":true,"last_id":"claude-x-1"}"#
+    let loop_cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Any, 200, repeat))
+    provide { http.Client.Stub(move loop_cfg) } {
+        let _ = fetch_models_api(api_test_config("k"))?
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "a Models API network, HTTP or decode failure is a failed probe without the key" {
+    let key = "secret-models-key-not-in-errors"
+    let cfg = api_test_config(key)
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Any, http.RequestError.Connect { detail: "refused" })
+        let r = try fetch_models_api(cfg)
+        assert r is .Err(e) && e.reason.contains("request failed") && !e.reason.contains(key)
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/models", 500, "server error")
+        let r = try fetch_models_api(cfg)
+        assert r is .Err(e) && e.reason == "HTTP 500" && !e.reason.contains(key)
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/models", 200, "not json")
+        let r = try fetch_models_api(cfg)
+        assert r is .Err(e) && e.reason == "the response doesn't decode" && !e.reason.contains(key)
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/models", 200, r#"{"data":[],"has_more":false}"#)
+        let r = try fetch_models_api(cfg)
+        assert r is .Err(e) && e.reason == "the Models API listed no models" && !e.reason.contains(key)
+    }
+}
+
+test "the Models API loop keeps the built-in list or last catalog on failure and stops promptly" {
+    let key = "secret-models-key-not-in-logs"
+    let cfg = ModelsApiConfig {
+        api_key: Secret.new(key),
+        first_retry_ns: 60_000_000_000,
+    }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, Wake.None, blood_meridian.telemetry.Telemetry.Memory, Catalog.Memory, Pool.Memory(api_pool_config()), std.tasks.PoolTasks } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Any, 500, "err"))) } {
+            scope {
+                let task = fork { models_api_loop(cfg) }
+                let deadline = std.sys.Clock.now() + 3_000_000_000
+                while blood_meridian.telemetry.Telemetry.logs(blood_meridian.telemetry.Query { limit: 10 }).is_empty() && std.sys.Clock.now() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+                let logs = blood_meridian.telemetry.Telemetry.logs(blood_meridian.telemetry.Query { limit: 10 })
+                assert logs.len() == 1 && logs[0].level == "warn" && logs[0].message.contains("serving the built-in list, retrying in 60s")
+                assert !logs[0].message.contains(key)
+                assert !Catalog.current().is_probed()
+                let stopped = std.sys.Clock.now()
+                Pool.shutdown()
+                std.tasks.Task.join_ok(move task)
+                assert std.sys.Clock.now() - stopped < 3_000_000_000
+            }
+        }
+    }
+
+    let kept = ModelCatalog {
+        origin: "api",
+        models: [CatalogModel { id: "claude-kept-1", display_name: "Kept", context_window: .Some(1_000_000) }],
+        aliases: [("sonnet", "claude-kept-1")],
+    }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, Wake.None, blood_meridian.telemetry.Telemetry.Memory, Catalog.Memory, Pool.Memory(api_pool_config()), std.tasks.PoolTasks } {
+        Catalog.set(kept.clone())
+        provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Any, 503, "down"))) } {
+            scope {
+                let task = fork { models_api_loop(cfg) }
+                let deadline = std.sys.Clock.now() + 3_000_000_000
+                while blood_meridian.telemetry.Telemetry.logs(blood_meridian.telemetry.Query { limit: 10 }).is_empty() && std.sys.Clock.now() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+                let logs = blood_meridian.telemetry.Telemetry.logs(blood_meridian.telemetry.Query { limit: 10 })
+                assert logs.len() == 1 && logs[0].message.contains("keeping the last probed list, retrying in 60s")
+                assert Catalog.current() == kept
+                Pool.shutdown()
+                std.tasks.Task.join_ok(move task)
+            }
+        }
+    }
+}
+
+test "a Models API success logs without the key and refreshes the catalog periodically" {
+    let key = "secret-models-key-for-success"
+    let cfg = ModelsApiConfig {
+        api_key: Secret.new(key),
+        reprobe_ns: 100_000_000,
+    }
+    let body = r#"{"data":[
+{"id":"claude-sonnet-5-6","display_name":"Claude Sonnet 5.6","line":"sonnet","max_input_tokens":1000000},
+{"id":"claude-opus-5-6","display_name":"Claude Opus 5.6","line":"opus","max_input_tokens":1000000}],
+"has_more":false,"last_id":"claude-opus-5-6"}"#
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, Wake.None, blood_meridian.telemetry.Telemetry.Memory, Catalog.Memory, Pool.Memory(api_pool_config()), std.tasks.PoolTasks } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Any, 200, body))) } {
+            scope {
+                let task = fork { models_api_loop(cfg) }
+                let deadline = std.sys.Clock.now() + 3_000_000_000
+                while (!Catalog.current().is_probed() || http.ClientStubCtrl.request_count() < 2) && std.sys.Clock.now() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+                assert Catalog.current().is_probed() && Catalog.current().origin == "api"
+                assert Catalog.current().alias("sonnet") == Option<str>.Some("claude-sonnet-5-6")
+                assert http.ClientStubCtrl.request_count() >= 2
+                let logs = blood_meridian.telemetry.Telemetry.logs(blood_meridian.telemetry.Query { limit: 10 })
+                assert !logs.is_empty()
+                for l in logs {
+                    assert !l.message.contains(key)
+                }
+                assert logs[logs.len() - 1].level == "info" && logs[logs.len() - 1].message.contains("Anthropic Models API lists 2 models")
+                Pool.shutdown()
+                std.tasks.Task.join_ok(move task)
+            }
+        }
+    }
+}
+
+test "the Models API is configured only when its key is present" {
+    assert models_api_config(blood_meridian.config.Settings {}).is_none()
+    assert models_api_config(blood_meridian.config.Settings { models_api_key: .Some("") }).is_none()
+    let cfg = models_api_config(blood_meridian.config.Settings { models_api_key: .Some("k") }) ?? return
+    assert cfg.api_key.expose() == "k" && cfg.reprobe_ns == MODELS_API_REPROBE_NS
+    assert cfg.first_retry_ns == 60_000_000_000 && cfg.max_retry_ns == 1_800_000_000_000
+}

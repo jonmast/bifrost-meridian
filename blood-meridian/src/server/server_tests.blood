@@ -140,6 +140,7 @@ test "/v1/models serves the CLI's catalog once probed, and /health says which li
     provide { blood_meridian.telemetry.Telemetry.Memory, std.sys.Clock.Fixed, std.sys.Random.Live, blood_meridian.cc.Wake.None, blood_meridian.cc.Pool.Memory(idle_pool()), Flights.Memory, blood_meridian.cc.Catalog.Memory, Bell.Memory, std.sys.Stdio.Null, Exchange.Meridian(s) } {
         assert http.call_exchange(http.TestReq.get("/health")).body_text()?.contains(r#""models":{"source":"builtin","count":15}"#)
         blood_meridian.cc.Catalog.set(blood_meridian.cc.ModelCatalog {
+            origin: "cli",
             cli_version: "2.1.358",
             models: [
                 blood_meridian.cc.CatalogModel { id: "claude-opus-5-6", display_name: "Claude Opus 5.6", context_window: .Some(1_000_000) },
@@ -159,6 +160,18 @@ test "/v1/models serves the CLI's catalog once probed, and /health says which li
         let gone = http.call_exchange(with_key(http.TestReq.get("/v1/models?after_id=claude-sonnet-5-5"))).json<ModelsIn>()?
         assert gone.data.is_empty()
         assert http.call_exchange(http.TestReq.get("/health")).body_text()?.contains(r#""models":{"source":"cli","cliVersion":"2.1.358","count":3}"#)
+    }
+}
+
+test "/health reports an API-sourced catalog as api without a CLI version" {
+    let s = keyed()
+    provide { blood_meridian.telemetry.Telemetry.Memory, std.sys.Clock.Fixed, std.sys.Random.Live, blood_meridian.cc.Wake.None, blood_meridian.cc.Pool.Memory(idle_pool()), Flights.Memory, blood_meridian.cc.Catalog.Memory, Bell.Memory, std.sys.Stdio.Null, Exchange.Meridian(s) } {
+        blood_meridian.cc.Catalog.set(blood_meridian.cc.ModelCatalog {
+            origin: "api",
+            models: [blood_meridian.cc.CatalogModel { id: "claude-sonnet-5-6", display_name: "Claude Sonnet 5.6", context_window: .Some(1_000_000) }],
+            aliases: [("sonnet", "claude-sonnet-5-6")],
+        })
+        assert http.call_exchange(http.TestReq.get("/health")).body_text()?.contains(r#""models":{"source":"api","count":1}"#)
     }
 }
 

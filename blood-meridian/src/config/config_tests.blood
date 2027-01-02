@@ -48,6 +48,20 @@ test "an empty MERIDIAN_API_KEY turns auth off" {
     }
 }
 
+test "MERIDIAN_MODELS_API_KEY sets the optional Models API key" {
+    provide { std.sys.Env.Test } {
+        assert from_env()?.models_api_key.is_none()
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("MERIDIAN_MODELS_API_KEY", "anthropic-models-key")
+        assert from_env()?.models_api_key == Option<str>.Some("anthropic-models-key")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("MERIDIAN_MODELS_API_KEY", "")
+        assert from_env()?.models_api_key.is_none()
+    }
+}
+
 test "a bad number falls back to its default with a warning" {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("MERIDIAN_MAX_CONCURRENT", "-1")

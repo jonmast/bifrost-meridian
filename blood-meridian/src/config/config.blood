@@ -36,6 +36,9 @@ pub struct Settings {
     pub port: u16 = DEFAULT_PORT,
     /// Required on every route but `/` and `/health`; `None` turns auth off, as in Meridian.
     pub api_key: Option<str> = .None,
+    /// Anthropic Models API key (`MERIDIAN_MODELS_API_KEY`); `None` uses the CLI probe instead.
+    /// A secret: never logged and never passed to a Claude Code child.
+    pub models_api_key: Option<str> = .None,
     pub profiles: Vec<Profile> = [],
     pub host_id: Option<str> = .None,
     pub max_concurrent: u64 = DEFAULT_MAX_CONCURRENT,
@@ -119,6 +122,7 @@ pub fn from_env() -> Settings needs { std.sys.Env } fails { Invalid } {
         s.addr = parse_ipv4(raw) ?? fail Invalid { message: "MERIDIAN_HOST must be an IPv4 address such as 0.0.0.0, got \"$raw\"" }
     }
     s.api_key = std.sys.Env.var_non_empty("MERIDIAN_API_KEY")
+    s.models_api_key = std.sys.Env.var_non_empty("MERIDIAN_MODELS_API_KEY")
     if std.sys.Env.var_non_empty("MERIDIAN_PROFILES") is .Some(raw) {
         s.profiles = parse_profiles(raw)?
     }

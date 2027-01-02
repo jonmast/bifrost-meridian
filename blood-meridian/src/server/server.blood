@@ -143,7 +143,8 @@ pub struct Health {
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct ModelSource {
-    /// `cli` (the CLI's own list, probed at startup) or `builtin` (until a probe succeeds).
+    /// `api` (Anthropic's Models API), `cli` (the CLI's own list, probed at startup) or
+    /// `builtin` (until a probe succeeds).
     pub source: str,
     @std.Json(omit_empty: true)
     pub cli_version: Option<str> = .None,
@@ -152,7 +153,9 @@ pub struct ModelSource {
 
 pub fn ModelSource.of(c: blood_meridian.cc.ModelCatalog) -> ModelSource {
     if !c.is_probed() { return ModelSource { source: "builtin", count: blood_meridian.api.KNOWN_MODELS.len() } }
-    ModelSource { source: "cli", cli_version: .Some(c.cli_version.clone()), count: c.models.len() }
+    let source = if c.origin == "api" { "api" } else { "cli" }
+    let cli_version: Option<str> = if source == "cli" && !c.cli_version.is_empty() { .Some(c.cli_version.clone()) } else { .None }
+    ModelSource { source: source.clone(), cli_version, count: c.models.len() }
 }
 
 pub fn health(settings: blood_meridian.config.Settings, processes: blood_meridian.cc.Counts, catalog: blood_meridian.cc.ModelCatalog) -> http.Response {
