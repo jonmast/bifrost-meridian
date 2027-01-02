@@ -44,7 +44,10 @@ pub struct Translator {
     /// The last `message_delta` the client may see, withheld until the end, and its stop reason.
     pub pending_delta: str = "",
     pub pending_stop: str = "",
+    /// The usage of the API message now streaming, which is what the client is told.
     pub usage: blood_meridian.cc.Usage = blood_meridian.cc.Usage {},
+    /// The usage of this request's earlier API messages: the CLI calls again after an internal tool.
+    pub earlier: blood_meridian.cc.Usage = blood_meridian.cc.Usage {},
     pub streamed_tools: u64 = 0,
     pub text_events: u64 = 0,
     pub content_blocks: u64 = 0,
@@ -104,6 +107,21 @@ priv fn merge_usage_value(mut u: blood_meridian.cc.Usage, v: std.json.Value) {
     if (try std.json.decode<blood_meridian.cc.Usage>(v.encode())).ok() is .Some(next) { merge_usage(mut u, next) }
 }
 
+priv fn add_tokens(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a.is_none() && b.is_none() { return .None }
+    .Some((a ?? 0) + (b ?? 0))
+}
+
+/// This request's token counts over all its API messages, for telemetry.
+pub fn Translator.total_usage(t: Translator) -> blood_meridian.cc.Usage {
+    blood_meridian.cc.Usage {
+        input_tokens: add_tokens(t.earlier.input_tokens, t.usage.input_tokens),
+        output_tokens: add_tokens(t.earlier.output_tokens, t.usage.output_tokens),
+        cache_read_input_tokens: add_tokens(t.earlier.cache_read_input_tokens, t.usage.cache_read_input_tokens),
+        cache_creation_input_tokens: add_tokens(t.earlier.cache_creation_input_tokens, t.usage.cache_creation_input_tokens),
+    }
+}
+
 /// Feeds one pool event; appends what the client sees.
 pub fn Translator.on_event(mut t: Translator, e: blood_meridian.cc.Event, mut out: Vec<ClientEvent>) {
     match e {
@@ -134,6 +152,10 @@ priv fn Translator.on_stream(mut t: Translator, raw: str, mut out: Vec<ClientEve
             t.internal_tool = false
             t.client_tool = false
             let .Some(msg) = ev.get_view("message") else { return }
+            if t.started {
+                t.earlier = t.total_usage()
+                t.usage = blood_meridian.cc.Usage {}
+            }
             if msg.get_view("usage") is .Some(u) { merge_usage_value(mut t.usage, u) }
             if t.started { return }
             t.started = true
@@ -240,7 +262,9 @@ pub fn Translator.ending(mut t: Translator, e: blood_meridian.cc.Event, now_ms: 
     match e {
         .Parked { .. } => .Reply { stop: "tool_use", result_text: "" },
         .Done { result, raw } => {
-            if result.usage is .Some(u) { merge_usage(mut t.usage, u) }
+            // `result.usage` is the whole CLI turn's, which a parked tool loop spreads over many
+            // requests. Take it only when no message was streamed (structured output, synthetics).
+            if !t.started && result.usage is .Some(u) { merge_usage(mut t.usage, u) }
             let text: str = if result.result is .Some(r) { r.clone() } else { "" }
             if result.is_error || result.subtype.starts_with("error") {
                 let parts: Vec<str> = t.notes.clone()

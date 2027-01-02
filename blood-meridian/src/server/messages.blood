@@ -773,7 +773,7 @@ pub fn finish_row(mut f: Flight, status: u64, move error: Option<str>) needs { b
     row.content_blocks = f.tr.content_blocks
     row.text_events = if f.stream { f.tr.text_events } else { 0 }
     if status == 200 {
-        let u = f.tr.usage
+        let u = f.tr.total_usage()
         let input = u.input_tokens ?? 0
         let read = u.cache_read_input_tokens ?? 0
         let creation = u.cache_creation_input_tokens ?? 0

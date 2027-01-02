@@ -74,7 +74,24 @@ test "the stream echoes the requested model, hides internal tools and renumbers 
     assert text.contains("\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_b\",\"name\":\"read\"")
     assert text.ends_with("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
     assert t.streamed_tools == 2 && t.content_blocks == 3
-    assert t.usage.input_tokens == Option<u64>.Some(5) && t.usage.cache_read_input_tokens == Option<u64>.Some(100)
+    // The client's usage is the last API message's; the request's total counts both.
+    assert t.usage.input_tokens == Option<u64>.Some(5) && t.usage.cache_read_input_tokens.is_none()
+    let total = t.total_usage()
+    assert total.input_tokens == Option<u64>.Some(8) && total.output_tokens == Option<u64>.Some(13)
+    assert total.cache_read_input_tokens == Option<u64>.Some(100) && total.cache_creation_input_tokens == Option<u64>.Some(20)
+}
+
+test "a streamed request keeps its own usage, not the turn's total" {
+    // A parked tool loop is one CLI turn, so the last request's result sums every request's calls.
+    let result = blood_meridian.cc.ResultMsg { usage: .Some(blood_meridian.cc.Usage { input_tokens: .Some(900), cache_read_input_tokens: .Some(5000) }) }
+    let t = Translator { model: "sonnet" }
+    let _ = feed(mut t, [START])
+    let _ = t.ending(.Done { result: result.clone(), raw: "{}" }, 0)
+    assert t.total_usage().input_tokens == Option<u64>.Some(3) && t.total_usage().cache_read_input_tokens == Option<u64>.Some(100)
+    // With nothing streamed, the result's usage is all there is.
+    let u = Translator { model: "sonnet" }
+    let _ = u.ending(.Done { result, raw: "{}" }, 0)
+    assert u.total_usage().input_tokens == Option<u64>.Some(900)
 }
 
 test "a failure after message_start closes blocks, stops at max_tokens, then sends the error" {
