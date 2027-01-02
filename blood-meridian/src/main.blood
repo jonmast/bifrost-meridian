@@ -2,10 +2,10 @@ namespace blood_meridian
 
 /// Serves until SIGINT or SIGTERM, then lets open requests finish for up to
 /// `MERIDIAN_SHUTDOWN_GRACE_MS`. Alongside the server run one actor per warm-pool slot, the
-/// retention sweep, and the worker lane that runs `/v1/messages` requests off the reactor; at
+/// retention sweep, the probe that asks the CLI for its models, and the worker lane that runs `/v1/messages` requests off the reactor; at
 /// shutdown the actors stop their Claude Code processes.
 pub fn run(settings: blood_meridian.config.Settings)
-    needs { blood_meridian.telemetry.Telemetry, blood_meridian.cc.Fifo, blood_meridian.cc.Pool, blood_meridian.cc.Wake, blood_meridian.server.Bell, blood_meridian.server.Flights, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    needs { blood_meridian.telemetry.Telemetry, blood_meridian.cc.Fifo, blood_meridian.cc.Pool, blood_meridian.cc.Catalog, blood_meridian.cc.Wake, blood_meridian.server.Bell, blood_meridian.server.Flights, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
     fails { std.sys.IoError, http.RouteConflict }
 {
     // Opened before bind: the bound server must be consumed on every path.
@@ -25,6 +25,7 @@ pub fn run(settings: blood_meridian.config.Settings)
     let config_root = settings.config_root.clone()
     let days = settings.retention_days
     let hours = settings.retention_interval_hours
+    let probe = blood_meridian.cc.probe_config(settings, blood_meridian.cc.Pool.config().host_env)
     let io_error: Option<std.sys.IoError> = .None
     let conflict: Option<http.RouteConflict> = .None
     scope {
@@ -35,6 +36,9 @@ pub fn run(settings: blood_meridian.config.Settings)
         tasks.push_linear(fork { blood_meridian.server.queue_ticker() })
         if !home.is_empty() || !config_root.is_empty() {
             tasks.push_linear(fork { blood_meridian.cc.retention_loop(home, config_root, days, hours) })
+        }
+        if probe.is_some() {
+            tasks.push_linear(fork { probe_task(probe) })
         }
         provide { http.SseHub.None, blood_meridian.server.MessagesWorker(settings) } {
             let lane = fork { workers.run() }
@@ -58,6 +62,10 @@ pub fn run(settings: blood_meridian.config.Settings)
     std.sys.Stdio.eprintln("blood-meridian stopped")
 }
 
+priv fn probe_task(probe: Option<blood_meridian.cc.ProbeConfig>) needs { blood_meridian.cc.Catalog, blood_meridian.cc.Pool, blood_meridian.telemetry.Telemetry, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if probe is .Some(cfg) { blood_meridian.cc.catalog_loop(cfg) }
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
     let settings = blood_meridian.config.from_env() catch {
         blood_meridian.config.Invalid { message } => {
@@ -70,7 +78,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
     settings.proxy_cwd = provide { std.sys.FsSys } { std.sys.cwd() ?? "" }
     let pool = blood_meridian.cc.pool_config(settings)
-    provide { blood_meridian.telemetry.Telemetry.Memory, std.tasks.PoolTasks, blood_meridian.server.Bell.Memory, blood_meridian.server.ServerWake, blood_meridian.cc.Pool.Memory(pool), blood_meridian.server.Flights.Memory, blood_meridian.cc.Fifo } {
+    provide { blood_meridian.telemetry.Telemetry.Memory, std.tasks.PoolTasks, blood_meridian.server.Bell.Memory, blood_meridian.server.ServerWake, blood_meridian.cc.Pool.Memory(pool), blood_meridian.cc.Catalog.Memory, blood_meridian.server.Flights.Memory, blood_meridian.cc.Fifo } {
         try {
             run(settings)?
             0

@@ -47,7 +47,12 @@ A `/v1/messages` request runs on a worker of the server's worker lane (`BodyPlan
 - **Model map** (Meridian's `mapModelToClaudeModel`):
   - A name containing `haiku` maps to `haiku`, `fable` or `mythos` to `fable[1m]`, and `opus` to `opus[1m]`; anything else (including an unknown model) maps to `sonnet[1m]`.
   - The `[1m]` is dropped for subagents, for ids containing `4-5`/`4.5`, when `MERIDIAN_1M_CONTEXT_SUPPORT` is `0`/`false`/`no`, or when `MERIDIAN_OPUS_MODEL=opus`, `MERIDIAN_FABLE_MODEL=fable` or `MERIDIAN_SONNET_MODEL=sonnet`. Unlike Meridian, sonnet gets `[1m]` by default: current Sonnet models have a 1M window at standard pricing.
-  - An id `claude-<sonnet|opus|haiku|fable|mythos>-<digit>…` (case and a `[1m]` suffix ignored) is pinned: `ANTHROPIC_DEFAULT_<TIER>_MODEL=<id>` and `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` (mythos uses the FABLE tier). Unpinned tiers run `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` and `claude-fable-5-1`.
+  - An id `claude-<sonnet|opus|haiku|fable|mythos>-<digit>…` (case and a `[1m]` suffix ignored) is pinned: `ANTHROPIC_DEFAULT_<TIER>_MODEL=<id>` and `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` (mythos uses the FABLE tier). Unpinned tiers run the model the CLI's own catalog resolves the tier alias to (below), set as `ANTHROPIC_DEFAULT_<TIER>_MODEL`; until the probe succeeds, or for a tier it didn't list, they run `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` and `claude-fable-5-1`.
+  - The context window (which sizes the replay budget) is 1M for a `[1m]` alias, else the window the probe measured for the resolved model, else Meridian's rule (1M for Haiku 5.5, 200k otherwise); `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` makes it 200k.
+- **Model catalog.** At startup a task asks the Claude Code CLI which models it offers, as the first profile (every request runs on it, and profiles share the binary). It starts the CLI with `-p --input-format stream-json --output-format stream-json --verbose --tools "" --strict-mcp-config --setting-sources= --no-session-persistence`, a slot's environment minus `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `DISABLE_TELEMETRY` (with either the CLI lists only its five alias rows) and the tier pins, and sends `initialize`, then `set_model` and `get_context_usage` (`rawMaxTokens`) for each listed model. No user message is sent, so no model is called.
+  - The catalog: one entry per resolved id in the CLI's order (the `default` row skipped), named by the model's own row, with its measured window; and each alias's model. A model `set_model` refuses keeps no window.
+  - Each answer must come within 15 s and the whole probe within 60 s; the process is then always killed and reaped. A failure is logged (`[PROXY] models: …` on stderr and a `lifecycle` warning in `/telemetry/logs`), the built-in list stays, and the probe retries after 1 min, doubling up to 30 min. After a success it doesn't probe again: the CLI version is fixed in the image.
+  - Processes started before the probe succeeded keep the built-in tier pins; their launch key differs, so later requests fork onto new processes once.
 - **Thinking.**
   - `x-opencode-thinking` (JSON) wins over the body's `thinking`.
   - `adaptive` or `enabled` (any `budget_tokens`) becomes `--thinking adaptive`, and `disabled` becomes `--thinking disabled`. No thinking at all leaves the CLI's default.
@@ -294,12 +299,13 @@ The image builds with `BLOOD_CPU=generic`, since some nodes have no AVX2 and Blo
 
 ## Endpoints
 
-- `GET /health` (no auth): `200 {"status":"healthy","version","backend":"claude","mode":"passthrough","claudeExecutable":{"path","source"},"processes":{"warm","busy","parked","idle","slots","lanesPerSession"}}`, `Cache-Control: no-store`.
+- `GET /health` (no auth): `200 {"status":"healthy","version","backend":"claude","mode":"passthrough","claudeExecutable":{"path","source"},"processes":{"warm","busy","parked","idle","slots","lanesPerSession"},"models":{"source":"cli"|"builtin","cliVersion","count"}}`, `Cache-Control: no-store`. `models` says whether `/v1/models` serves the CLI's catalog (with its version) or the built-in list.
 - `GET /` (no auth): `{"status":"ok","service":"blood-meridian","format":"anthropic","endpoints":[...]}`.
 - `GET /v1/models[?limit=&after_id=&before_id=]`: Anthropic's list shape, `{"data":[{"type":"model","id","display_name","created_at","max_input_tokens"}],"has_more","first_id","last_id"}`.
-  - It lists the 15 Claude models Meridian 1.101.0 lists, in its order (`limit` 1 to 1000, default 20).
+  - It lists the CLI's catalog once the probe has succeeded: each model id it resolves, in its order, with its `displayName` and measured window (200k when it had none). Until then it lists the 15 Claude models Meridian 1.101.0 lists, in its order. `limit` is 1 to 1000, default 20; an `after_id` or `before_id` the current list doesn't hold gives an empty page.
   - `created_at` is the time of the request, as Meridian's `created` is.
-  - `max_input_tokens` is 1M or 200k as Meridian reports it, except `claude-opus-4-6`, which is always 200k here: Meridian gives it 1M only on Max, Team and Enterprise plans.
+  - In the built-in list, `max_input_tokens` is 1M or 200k as Meridian reports it, except `claude-opus-4-6`, which is always 200k here: Meridian gives it 1M only on Max, Team and Enterprise plans. `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` caps every model at 200k.
+  - A versioned id the list doesn't hold is still served by `/v1/messages`: it is pinned as above.
 - `POST /v1/messages`, `POST /messages`: above.
 - `GET /telemetry/requests?limit=&since=&model=&hops=` and `GET /telemetry/logs?limit=&since=&category=`: JSON arrays, newest first, of Meridian's `RequestMetric` rows (ring of 1000) and `DiagnosticLog` entries (ring of 500), both in memory.
   - `limit` defaults to 50 (requests) or 100 (logs) and is capped at 500. A `limit` or `since` that isn't a whole number counts as absent.

@@ -1,4 +1,5 @@
-/// `GET /v1/models` in Anthropic's list shape, over the Claude models Meridian 1.101.0 serves.
+/// `GET /v1/models` in Anthropic's list shape, over the models the Claude Code CLI reports (its
+/// catalog), or the Claude models Meridian 1.101.0 serves until a probe has filled that.
 namespace blood_meridian.api
 
 pub const CONTEXT_1M: u64 = 1_000_000
@@ -13,7 +14,7 @@ pub struct KnownModel {
     pub long_context: bool,
 }
 
-/// Meridian 1.101.0's Claude list, in its order. Meridian gives `claude-opus-4-6` 1M only on
+/// Meridian 1.101.0's Claude list, in its order: served until the CLI probe succeeds. Meridian gives `claude-opus-4-6` 1M only on
 /// Max, Team and Enterprise plans, which needs `claude auth status`; this says 200k.
 pub const KNOWN_MODELS: [KnownModel; 15] = [
     KnownModel { id: "claude-sonnet-5-6", display_name: "Claude Sonnet 5.6", long_context: true },
@@ -58,18 +59,47 @@ pub struct ModelPage {
     pub before_id: Option<str> = .None,
 }
 
-/// The page of models `page` asks for. An `after_id` or `before_id` that names no model gives an
-/// empty page.
-pub fn list_models(page: ModelPage, created_at: str, disable_1m: bool) -> ModelList {
-    let n = KNOWN_MODELS.len()
+/// One model as `/v1/models` lists it, before `CLAUDE_CODE_DISABLE_1M_CONTEXT` caps its window.
+@derive(Eq, Show)
+pub struct ListedModel {
+    pub id: str,
+    pub display_name: str,
+    pub context_window: u64,
+}
+
+pub fn builtin_models() -> Vec<ListedModel> {
+    let out: Vec<ListedModel> = []
+    for m in KNOWN_MODELS {
+        out.push(ListedModel { id: m.id.clone(), display_name: m.display_name.clone(), context_window: if m.long_context { CONTEXT_1M } else { CONTEXT_200K } })
+    }
+    out
+}
+
+/// The CLI's catalog when a probe filled it, else the built-in list. A model the CLI names
+/// without a display name takes the built-in one, else its id; one without a measured window
+/// is listed at 200k.
+pub fn served_models(c: blood_meridian.cc.ModelCatalog) -> Vec<ListedModel> {
+    if !c.is_probed() { return builtin_models() }
+    let out: Vec<ListedModel> = []
+    for m in c.models {
+        let name = if !m.display_name.is_empty() { m.display_name.clone() } else if index_of(m.id) is .Some(i) { KNOWN_MODELS[i].display_name.clone() } else { m.id.clone() }
+        out.push(ListedModel { id: m.id.clone(), display_name: name, context_window: m.context_window ?? blood_meridian.cc.CATALOG_DEFAULT_WINDOW })
+    }
+    out
+}
+
+/// The page of `models` that `page` asks for. An `after_id` or `before_id` that names no model
+/// gives an empty page.
+pub fn list_models(models: [ListedModel], page: ModelPage, created_at: str, disable_1m: bool) -> ModelList {
+    let n = models.len()
     let from: u64 = 0
     let to: u64 = n
     if page.after_id is .Some(id) {
-        from = index_of(id) ?? n
+        from = index_in(models, id) ?? n
         if from < n { from += 1 }
     }
     if page.before_id is .Some(id) {
-        to = index_of(id) ?? 0
+        to = index_in(models, id) ?? 0
     }
     if from > to { from = to }
     let limit = std.num.clamp(page.limit, 1, MODELS_MAX_LIMIT)
@@ -81,16 +111,24 @@ pub fn list_models(page: ModelPage, created_at: str, disable_1m: bool) -> ModelL
     }
     let data: Vec<ModelInfo> = []
     for i in lo..hi {
-        let m = KNOWN_MODELS[i]
-        let context = if m.long_context && !disable_1m { CONTEXT_1M } else { CONTEXT_200K }
+        let m = models[i]
+        let context = if disable_1m { std.num.min(m.context_window, CONTEXT_200K) } else { m.context_window }
         data.push(ModelInfo { id: m.id.clone(), display_name: m.display_name.clone(), created_at: created_at.clone(), max_input_tokens: context })
     }
     let has_more = if page.before_id.is_some() && page.after_id.is_none() { lo > from } else { hi < to }
     let first_id: Option<str> = if data.get_view(0) is .Some(m) { .Some(m.id.clone()) } else { .None }
-    let last_id: Option<str> = if hi > lo { .Some(KNOWN_MODELS[hi - 1].id.clone()) } else { .None }
+    let last_id: Option<str> = if hi > lo { .Some(models[hi - 1].id.clone()) } else { .None }
     ModelList { data, has_more, first_id, last_id }
 }
 
+pub fn index_in(models: [ListedModel], id: str) -> Option<u64> {
+    for i in 0..models.len() {
+        if models[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Where `id` is in the built-in list.
 pub fn index_of(id: str) -> Option<u64> {
     for i in 0..KNOWN_MODELS.len() {
         if KNOWN_MODELS[i].id == id { return .Some(i) }

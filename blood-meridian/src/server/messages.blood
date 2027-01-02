@@ -431,7 +431,7 @@ pub layer ServerWake: blood_meridian.cc.Wake needs { Bell } {
 }
 
 /// The `WorkerLane` handler: every `BodyPlan.Worker` route is `/v1/messages`.
-pub layer MessagesWorker(settings: blood_meridian.config.Settings): http.WorkerHandler needs { blood_meridian.cc.Pool, Flights, Bell, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub layer MessagesWorker(settings: blood_meridian.config.Settings): http.WorkerHandler needs { blood_meridian.cc.Pool, blood_meridian.cc.Catalog, Flights, Bell, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         handle_messages(settings, meta.request_id, req)
     }
@@ -611,7 +611,7 @@ priv fn begin_turn(mut f: Flight, turn: u64, slot: u64, route: blood_meridian.cc
 
 /// Runs one Messages request on a worker (or inline, without a worker lane).
 pub fn handle_messages(settings: blood_meridian.config.Settings, id: u64, req: http.Request) -> http.Outcome
-    needs { blood_meridian.cc.Pool, Flights, Bell, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { blood_meridian.cc.Pool, blood_meridian.cc.Catalog, Flights, Bell, blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     let arrival = std.sys.Clock.now()
     let rid = request_id_of(req)
@@ -626,7 +626,7 @@ pub fn handle_messages(settings: blood_meridian.config.Settings, id: u64, req: h
     let headers = headers_of(req)
     row.adapter = .Some(blood_meridian.adapt.detect(headers).name())
     row.request_source = blood_meridian.adapt.request_source(headers)
-    let plan = blood_meridian.adapt.plan(settings, headers, blood_meridian.adapt.Request { model: body.model.clone(), body: body.body }) catch {
+    let plan = blood_meridian.adapt.plan(settings, blood_meridian.cc.Catalog.current(), headers, blood_meridian.adapt.Request { model: body.model.clone(), body: body.body }) catch {
         blood_meridian.adapt.Invalid { message } => return refuse(id, move row, arrival, invalid(message)),
     }
     row.model = plan.spec.model.clone()

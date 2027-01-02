@@ -223,10 +223,13 @@ pub fn model_pin(requested: str) -> Option<blood_meridian.cc.ModelPin> {
     .None
 }
 
-/// The model the CLI will run: the pin, else the tier's default.
-pub fn resolved_model(alias: str, pin: Option<blood_meridian.cc.ModelPin>) -> str {
+/// The model the CLI will run: the pin, else the tier's default: the model the CLI's catalog
+/// resolves the tier's alias to, else the built-in one.
+pub fn resolved_model(alias: str, pin: Option<blood_meridian.cc.ModelPin>, models: blood_meridian.cc.ModelCatalog) -> str {
     if pin is .Some(p) { return p.id.clone() }
-    match model_family(alias) {
+    let family = model_family(alias)
+    if models.alias(family) is .Some(id) { return id }
+    match family {
         "haiku" => "claude-haiku-5-5",
         "fable" => "claude-fable-5-1",
         "opus" => "claude-opus-5-5",
@@ -234,10 +237,13 @@ pub fn resolved_model(alias: str, pin: Option<blood_meridian.cc.ModelPin>) -> st
     }
 }
 
-/// Meridian's `contextWindowFor`, which sizes the replay budget.
-pub fn context_window(alias: str, resolved: str, disable_1m: bool) -> u64 {
+/// Meridian's `contextWindowFor`, which sizes the replay budget: a `[1m]` alias has 1M, then the
+/// window the CLI's catalog measured for the model, then Meridian's rule.
+pub fn context_window(alias: str, resolved: str, disable_1m: bool, models: blood_meridian.cc.ModelCatalog) -> u64 {
     if disable_1m { return 200_000 }
-    if alias.ends_with("[1m]") || resolved.starts_with("claude-haiku-5-5") { return 1_000_000 }
+    if alias.ends_with("[1m]") { return 1_000_000 }
+    if models.window(resolved) is .Some(w) { return w }
+    if resolved.starts_with("claude-haiku-5-5") { return 1_000_000 }
     200_000
 }
 
@@ -710,7 +716,8 @@ pub fn output_schema(body: std.json.Value) -> str fails { Invalid } {
     rewrite_object(schema, [], [r"$schema"])
 }
 
-pub fn plan(s: blood_meridian.config.Settings, h: Headers, req: Request) -> Plan fails { Invalid } {
+/// `models` is the CLI's catalog, or an empty one for the built-in tier defaults and windows.
+pub fn plan(s: blood_meridian.config.Settings, models: blood_meridian.cc.ModelCatalog, h: Headers, req: Request) -> Plan fails { Invalid } {
     let body = req.body
     if h.get("x-meridian-cache-ttl") is .Some(ttl) && ttl.trim() != "5m" {
         fail Invalid { message: "x-meridian-cache-ttl accepts only \"5m\". Omit it to use the default cache lifetime." }
@@ -730,7 +737,7 @@ pub fn plan(s: blood_meridian.config.Settings, h: Headers, req: Request) -> Plan
     let subagent = kind == Kind.Subagent
     let alias = model_alias(req.model, subagent, s)
     let pin = model_pin(req.model)
-    let resolved = resolved_model(alias, pin)
+    let resolved = resolved_model(alias, pin, models)
     let think = thinking(h, field(body, "thinking"))
     if thinking_error(resolved, think) is .Some(message) { fail Invalid { message } }
 
@@ -780,7 +787,7 @@ pub fn plan(s: blood_meridian.config.Settings, h: Headers, req: Request) -> Plan
     for d in defs.defs {
         names.push(d.name.clone())
     }
-    let window = context_window(alias, resolved, s.disable_1m)
+    let window = context_window(alias, resolved, s.disable_1m, models)
     let budget = if s.replay_budget_tokens > 0 { s.replay_budget_tokens } else { blood_meridian.cc.replay_budget(window) }
     let tool_count = defs.defs.len()
     let deferred = !defs.deferred.is_empty()
@@ -789,6 +796,7 @@ pub fn plan(s: blood_meridian.config.Settings, h: Headers, req: Request) -> Plan
         cache_kind: cache,
         model: alias,
         model_pin: pin,
+        tier_models: models.tier_models(),
         preset,
         system_prompt: prompt,
         tools: defs.defs,

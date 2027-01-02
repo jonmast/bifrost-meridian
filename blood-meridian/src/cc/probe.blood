@@ -1,0 +1,201 @@
+/// The model probe: a Claude Code process started only to ask what it offers. It answers
+/// `initialize` with its model list, then `set_model` and `get_context_usage` for each model give
+/// that model's context window. No user message is sent, so no model is called. The process is
+/// always killed and reaped; stdin is closed first and stderr goes nowhere, so neither can block it.
+namespace blood_meridian.cc
+
+pub const PROBE_REPLY_TIMEOUT_NS: u64 = 15_000_000_000
+pub const PROBE_TOTAL_TIMEOUT_NS: u64 = 60_000_000_000
+pub const PROBE_FIRST_RETRY_NS: u64 = 60_000_000_000
+pub const PROBE_MAX_RETRY_NS: u64 = 1_800_000_000_000
+/// How long the probe waits for the CLI to exit on its closed stdin before killing it.
+pub const PROBE_EXIT_GRACE_NS: u64 = 1_000_000_000
+/// The longest single wait, so shutdown is noticed within about this.
+priv const PROBE_POLL_NS: u64 = 1_000_000_000
+
+/// Variables of a slot's environment the probe leaves out. With either of the first two the CLI
+/// skips the remote fetch that lists the versioned models, and offers only its tier aliases; the
+/// tier pins would only echo our own defaults back as the aliases' models.
+pub const PROBE_DROPPED_ENV: [str; 6] = [
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "DISABLE_TELEMETRY",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL",
+]
+
+pub struct ProbeConfig {
+    pub claude_path: str,
+    /// The working directory; empty inherits ours.
+    pub cwd: str = "",
+    pub host_env: Vec<(str, str)> = [],
+    pub oauth_token: Secret,
+    pub config_dir: str,
+    /// Each answer must come within this.
+    pub reply_timeout_ns: u64 = PROBE_REPLY_TIMEOUT_NS,
+    /// The whole conversation must end within this.
+    pub total_timeout_ns: u64 = PROBE_TOTAL_TIMEOUT_NS,
+    /// The wait after a failed probe, doubling after each further failure up to `max_retry_ns`.
+    pub first_retry_ns: u64 = PROBE_FIRST_RETRY_NS,
+    pub max_retry_ns: u64 = PROBE_MAX_RETRY_NS,
+    /// After a success, probe again this much later; `0` never does (the CLI is fixed in the image).
+    pub reprobe_ns: u64 = 0,
+}
+
+/// Why a probe gave up.
+pub struct ProbeFailed {
+    pub reason: str,
+}
+
+/// The probe runs as the first profile: every request plans on it, and all profiles run the same
+/// binary. `.None` without a profile.
+pub fn probe_config(s: blood_meridian.config.Settings, host: [(str, str)]) -> Option<ProbeConfig> {
+    let p = s.profiles.get_view(0)?
+    .Some(ProbeConfig {
+        claude_path: s.claude_path.clone(),
+        cwd: s.workdir.clone(),
+        host_env: host.to_vec(),
+        oauth_token: Secret.new(p.oauth_token),
+        config_dir: profile_config_dir(s.config_root, p.id),
+    })
+}
+
+/// The probe's arguments: stream-json both ways, no tools, no settings files, no transcript.
+pub fn probe_argv() -> Vec<str> {
+    ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--tools", "", "--strict-mcp-config", "--setting-sources=", "--no-session-persistence"]
+}
+
+/// A slot's environment (login, config dir, Meridian's variables) without `PROBE_DROPPED_ENV`.
+pub fn probe_env(host: [(str, str)], oauth_token: str, config_dir: str) -> Vec<str> {
+    let all = child_env(LaunchSpec { profile_id: "" }, host, oauth_token, config_dir)
+    all.filter { kv => !dropped_in_probe(kv) }
+}
+
+priv fn dropped_in_probe(kv: str) -> bool {
+    for name in PROBE_DROPPED_ENV {
+        if kv.starts_with("$name=") { return true }
+    }
+    false
+}
+
+/// Probes until one succeeds (or the pool shuts down), then serves its catalog. A failure is
+/// logged and the built-in list stays.
+pub fn catalog_loop(cfg: ProbeConfig) needs { Catalog, Pool, blood_meridian.telemetry.Telemetry, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let delay = cfg.first_retry_ns
+    while !Pool.closing() {
+        let started = std.sys.Clock.now()
+        let r = try probe_models(cfg)
+        if Pool.closing() { return }
+        let wait = match r {
+            .Ok(c) => {
+                log_probed(c, (std.sys.Clock.now() - started) / 1_000_000)
+                Catalog.set(c)
+                delay = cfg.first_retry_ns
+                if cfg.reprobe_ns == 0 { return }
+                cfg.reprobe_ns
+            },
+            .Err(e) => {
+                let line = "[PROXY] models: the CLI probe failed (${e.reason}); ${if Catalog.current().is_probed() { "keeping the last probed list" } else { "serving the built-in list" }}, retrying in ${delay / 1_000_000_000}s"
+                std.sys.Stdio.eprintln(line)
+                blood_meridian.telemetry.log(.Warn, .Lifecycle, .None, line)
+                let w = delay
+                delay = std.num.min(delay.checked_mul(2) ?? std.u64.MAX, cfg.max_retry_ns)
+                w
+            },
+        }
+        sleep_unless_closing(wait)
+    }
+}
+
+priv fn log_probed(c: ModelCatalog, ms: u64) needs { blood_meridian.telemetry.Telemetry, std.sys.Clock, std.sys.Stdio } {
+    let aliases: Vec<str> = []
+    for (a, id) in c.aliases {
+        aliases.push("$a=$id")
+    }
+    let measured = c.models.filter { m => m.context_window.is_some() }.len()
+    let line = "[PROXY] models: Claude Code ${c.cli_version} lists ${c.models.len()} models ($measured with a measured context window; ${std.text.join(aliases, " ")}) in ${ms}ms"
+    std.sys.Stdio.eprintln(line)
+    blood_meridian.telemetry.log(.Info, .Lifecycle, .None, line)
+}
+
+priv fn sleep_unless_closing(ns: u64) needs { Pool, std.sys.Clock } {
+    let until = std.sys.Clock.now().checked_add(ns) ?? std.u64.MAX
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until || Pool.closing() { return }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, PROBE_POLL_NS)))
+    }
+}
+
+/// One probe: start the CLI, ask, stop it.
+pub fn probe_models(cfg: ProbeConfig) -> ModelCatalog needs { Pool, std.sys.Process, std.sys.Clock } fails { ProbeFailed } {
+    let cmd = std.sys.command(cfg.claude_path)
+    for a in probe_argv() {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.cwd = cfg.cwd.clone()
+    cmd.env = .Some(probe_env(cfg.host_env, cfg.oauth_token.expose(), cfg.config_dir))
+    // A backstop: every read and wait fails once this passes.
+    cmd.timeout_ns = cfg.total_timeout_ns + PROBE_EXIT_GRACE_NS
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => fail ProbeFailed { reason: "cannot start claude ($path): $kind" },
+    }
+    let r = try converse(mut child, cfg)
+    child.close_stdin()
+    let _ = try child.wait_within(PROBE_EXIT_GRACE_NS)
+    child.abort()
+    match r {
+        .Ok(c) => c,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn converse(mut child: std.sys.IoChild, cfg: ProbeConfig) -> ModelCatalog needs { Pool, std.sys.Clock } fails { ProbeFailed } {
+    let deadline = std.sys.Clock.now() + cfg.total_timeout_ns
+    let lines = LineBuffer {}
+    let init_raw = match ask(mut child, mut lines, "probe-init", encode_initialize("probe-init", Initialize {}), deadline, cfg.reply_timeout_ns)? {
+        .Ok(r) => r,
+        .Err(error) => fail ProbeFailed { reason: "initialize refused: $error" },
+    }
+    let init = decode_cli_init(init_raw) catch {
+        std.json.Bad { .. } => fail ProbeFailed { reason: "initialize's model list doesn't decode" },
+    }
+    if !(init.models.any { m => m.probed() }) { fail ProbeFailed { reason: "the CLI listed no models" } }
+    let windows: Vec<(str, u64)> = []
+    let asked: Vec<str> = []
+    for row in init.models {
+        if !row.probed() || asked.contains(row.value) { continue }
+        asked.push(row.value.clone())
+        let n = asked.len()
+        // A model the CLI won't switch to keeps no window; the rest still count.
+        let set = ask(mut child, mut lines, "probe-model-$n", encode_set_model("probe-model-$n", .Some(row.value.clone())), deadline, cfg.reply_timeout_ns)?
+        if set.is_err() { continue }
+        let usage = ask(mut child, mut lines, "probe-usage-$n", encode_get_context_usage("probe-usage-$n"), deadline, cfg.reply_timeout_ns)?
+        if move usage is .Ok(raw) && decode_context_window(raw) is .Some(w) {
+            windows.push((row.value.clone(), w))
+        }
+    }
+    build_catalog(init, windows)
+}
+
+/// Sends `line` and waits for the control response to `request_id`: its `response`, or the
+/// error it carried. Fails when the CLI exits, stops answering or the pool shuts down.
+priv fn ask(mut child: std.sys.IoChild, mut lines: LineBuffer, request_id: str, line: str, deadline: u64, reply_ns: u64) -> Result<str, str> needs { Pool, std.sys.Clock } fails { ProbeFailed } {
+    child.write_all(std.bytes.of_str("$line\n")) catch {
+        std.sys.IoError { kind, .. } => fail ProbeFailed { reason: "writing to claude: $kind" },
+    }
+    let until = std.num.min(deadline, std.sys.Clock.now() + reply_ns)
+    loop {
+        while lines.next() is .Some(l) {
+            if decode_line(l) is .ControlResponse { request_id: rid, ok, error, response } && rid == request_id {
+                return if ok { .Ok(response.clone()) } else { .Err(error.clone()) }
+            }
+        }
+        if Pool.closing() { fail ProbeFailed { reason: "shutting down" } }
+        let now = std.sys.Clock.now()
+        if now >= until { fail ProbeFailed { reason: "no answer to $request_id in time" } }
+        let got = try child.read_stdout_within(mut lines.buf, std.num.min(until - now, PROBE_POLL_NS))
+        match got {
+            .Ok(n) => if n == 0 { fail ProbeFailed { reason: "claude exited before answering $request_id" } },
+            .Err(e) => if !(e.kind is .TimedOut) { fail ProbeFailed { reason: "reading claude's output: ${e.kind}" } },
+        }
+    }
+}

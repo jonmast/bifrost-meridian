@@ -102,12 +102,12 @@ test "a plan carries the Task note, tool schemas and structured output" {
     let task = r#"{"name":"task","description":"Available agent types:\n- build: Builds.\n- explore: Looks.","input_schema":{"type":"object","properties":{"subagent_type":{"type":"string"}}}}"#
     let body = jv("{\"model\":\"opus\",\"system\":\"Be kind.\",\"messages\":[],\"tools\":[$task]}")
     let s = blood_meridian.config.Settings { profiles: [blood_meridian.config.Profile { id: "claude", oauth_token: "t" }], proxy_cwd: "/app" }
-    let p = plan(s, Headers { pairs: [("x-opencode-session", "s")] }, Request { model: "opus", body })?
+    let p = plan(s, blood_meridian.cc.ModelCatalog {}, Headers { pairs: [("x-opencode-session", "s")] }, Request { model: "opus", body })?
     assert p.spec.system_prompt.starts_with("Be kind.\n\nIMPORTANT: When using the task/Task tool, the subagent_type parameter must be one of these exact values (case-sensitive, lowercase): build, explore, plan, general, Build, Explore, Plan, General, general-purpose, General-Purpose.")
     assert p.agents.len() == 10 && p.tool_schemas.len() == 1 && p.tool_schemas[0].0 == "task" && !p.structured
-    let pi = plan(s, Headers { pairs: [("x-meridian-agent", "pi"), ("x-session-affinity", "s")] }, Request { model: "opus", body: jv("{\"messages\":[],\"tools\":[$task]}") })?
+    let pi = plan(s, blood_meridian.cc.ModelCatalog {}, Headers { pairs: [("x-meridian-agent", "pi"), ("x-session-affinity", "s")] }, Request { model: "opus", body: jv("{\"messages\":[],\"tools\":[$task]}") })?
     assert pi.agents.is_empty() && !pi.spec.system_prompt.contains("subagent_type")
-    let so = plan(s, Headers { pairs: [("x-session-id", "s")] }, Request { model: "opus", body: jv(r#"{"messages":[],"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}}"#) })?
+    let so = plan(s, blood_meridian.cc.ModelCatalog {}, Headers { pairs: [("x-session-id", "s")] }, Request { model: "opus", body: jv(r#"{"messages":[],"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}}"#) })?
     assert so.structured && so.spec.json_schema == r#"{"type":"object"}"#
 }
 

@@ -81,15 +81,15 @@ test "models map to Meridian's aliases and pins" {
     assert model_alias("claude-mythos-1", true, s) == "fable"
     assert model_alias("sonnet", false, blood_meridian.config.Settings { sonnet_model: "sonnet" }) == "sonnet"
     assert model_alias("sonnet", false, blood_meridian.config.Settings { one_m_support: false }) == "sonnet"
-    assert context_window("sonnet[1m]", "claude-sonnet-5-5", false) == 1_000_000
+    assert context_window("sonnet[1m]", "claude-sonnet-5-5", false, blood_meridian.cc.ModelCatalog {}) == 1_000_000
     assert model_alias("opus", false, blood_meridian.config.Settings { one_m_support: false }) == "opus"
     assert model_pin("claude-opus-4-7") == Option<blood_meridian.cc.ModelPin>.Some(blood_meridian.cc.ModelPin { tier: "OPUS", id: "claude-opus-4-7" })
     assert model_pin("Claude-Sonnet-5-5[1m]") == Option<blood_meridian.cc.ModelPin>.Some(blood_meridian.cc.ModelPin { tier: "SONNET", id: "claude-sonnet-5-5" })
     assert model_pin("claude-mythos-2") == Option<blood_meridian.cc.ModelPin>.Some(blood_meridian.cc.ModelPin { tier: "FABLE", id: "claude-mythos-2" })
     assert model_pin("sonnet").is_none() && model_pin("claude-sonnet").is_none() && model_pin("claude-opus-x").is_none()
-    assert context_window("opus[1m]", "claude-opus-5-5", false) == 1_000_000
-    assert context_window("opus", "claude-opus-5-5", false) == 200_000
-    assert context_window("opus[1m]", "claude-opus-5-5", true) == 200_000
+    assert context_window("opus[1m]", "claude-opus-5-5", false, blood_meridian.cc.ModelCatalog {}) == 1_000_000
+    assert context_window("opus", "claude-opus-5-5", false, blood_meridian.cc.ModelCatalog {}) == 200_000
+    assert context_window("opus[1m]", "claude-opus-5-5", true, blood_meridian.cc.ModelCatalog {}) == 200_000
 }
 
 test "thinking comes from x-opencode-thinking over the body, and any budget is adaptive" {
@@ -179,7 +179,7 @@ priv fn settings() -> blood_meridian.config.Settings {
 
 priv fn plan_of(h: Headers, body: str) -> Plan fails { Invalid } {
     let v = json(body)
-    plan(settings(), h, Request { model: str_of(v, "model"), body: v })?
+    plan(settings(), blood_meridian.cc.ModelCatalog {}, h, Request { model: str_of(v, "model"), body: v })?
 }
 
 test "a plan carries the launch spec Meridian would have run" {
@@ -257,4 +257,41 @@ test "a tool named twice keeps its last definition in its first place" {
     assert defs.defs[0].description == "second" && defs.defs[0].input_schema.contains("required")
     let changed = apply_tool_changes(tools, .Some(json(r#"[{"role":"system","content":[{"type":"tool_removal","tool":{"name":"bash"}}]}]"#)))
     assert names(changed) == ["read"] && str_of(changed[0], "description") == "second"
+}
+
+priv fn probed() -> blood_meridian.cc.ModelCatalog {
+    blood_meridian.cc.ModelCatalog {
+        cli_version: "2.1.358",
+        models: [
+            blood_meridian.cc.CatalogModel { id: "claude-opus-5-6", display_name: "Claude Opus 5.6", context_window: .Some(1_000_000) },
+            blood_meridian.cc.CatalogModel { id: "claude-sonnet-5-6", display_name: "Claude Sonnet 5.6", context_window: .Some(1_000_000) },
+            blood_meridian.cc.CatalogModel { id: "claude-haiku-4-5-20251001", display_name: "Claude Haiku 4.5", context_window: .Some(200_000) },
+            blood_meridian.cc.CatalogModel { id: "claude-opus-5-5", display_name: "Claude Opus 5.5" },
+        ],
+        aliases: [("opus", "claude-opus-5-6"), ("sonnet", "claude-sonnet-5-6")],
+    }
+}
+
+test "the CLI's catalog sets the tier defaults and the context windows it measured" {
+    let c = probed()
+    let none = blood_meridian.cc.ModelCatalog {}
+    assert resolved_model("sonnet[1m]", .None, c) == "claude-sonnet-5-6" && resolved_model("opus", .None, c) == "claude-opus-5-6"
+    // A tier the CLI didn't list keeps the built-in default; a pin wins over both.
+    assert resolved_model("haiku", .None, c) == "claude-haiku-5-5" && resolved_model("sonnet", .None, none) == "claude-sonnet-5-5"
+    assert resolved_model("sonnet", model_pin("claude-sonnet-4-5"), c) == "claude-sonnet-4-5"
+    assert context_window("sonnet", "claude-sonnet-5-6", false, c) == 1_000_000
+    assert context_window("haiku", "claude-haiku-4-5-20251001", false, c) == 200_000
+    // Not measured: Meridian's rule; [1m] and CLAUDE_CODE_DISABLE_1M_CONTEXT as before.
+    assert context_window("opus", "claude-opus-5-5", false, c) == 200_000 && context_window("opus[1m]", "claude-opus-5-5", false, c) == 1_000_000
+    assert context_window("sonnet", "claude-sonnet-5-6", true, c) == 200_000
+    let sub = hdrs([("x-opencode-session", "s"), ("x-opencode-agent-mode", "subagent"), ("x-opencode-agent-name", "explore")])
+    let body = json(r#"{"messages":[]}"#)
+    let p = plan(settings(), c, sub, Request { model: "sonnet", body: body.clone() })?
+    assert p.spec.model == "sonnet" && p.spec.tier_models == c.tier_models() && p.replay_budget == 836_000
+    let builtin = plan(settings(), none, sub, Request { model: "sonnet", body: body.clone() })?
+    assert builtin.spec.tier_models.is_empty() && builtin.replay_budget == 160_000
+    // Sonnet is now the 5.6 model, which takes adaptive thinking only.
+    let off = json(r#"{"messages":[],"thinking":{"type":"disabled"}}"#)
+    assert (try plan(settings(), c, hdrs([("x-opencode-session", "s")]), Request { model: "sonnet", body: off.clone() })).is_err()
+    assert (try plan(settings(), none, hdrs([("x-opencode-session", "s")]), Request { model: "sonnet", body: off })).is_ok()
 }

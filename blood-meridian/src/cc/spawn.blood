@@ -80,6 +80,9 @@ pub struct LaunchSpec {
     /// The CLI's model alias (`opus[1m]`, `sonnet`, ...).
     pub model: str = "sonnet",
     pub model_pin: Option<ModelPin> = .None,
+    /// Each tier's model as the CLI's own catalog resolves its alias, set as
+    /// `ANTHROPIC_DEFAULT_<TIER>_MODEL`; a tier not here keeps the built-in default.
+    pub tier_models: Vec<ModelPin> = [],
     /// `true`: the `claude_code` preset with `system_prompt` appended (Meridian's default for
     /// OpenCode and Pi); `false`: `system_prompt` alone.
     pub preset: bool = true,
@@ -238,6 +241,9 @@ pub fn child_env(spec: LaunchSpec, host: [(str, str)], oauth_token: str, config_
     ]
     for (k, v) in fixed {
         set_var(mut vars, k, v)
+    }
+    for t in spec.tier_models {
+        set_var(mut vars, "ANTHROPIC_DEFAULT_${t.tier}_MODEL", t.id)
     }
     set_var(mut vars, "CLAUDE_CODE_OAUTH_TOKEN", oauth_token)
     set_var(mut vars, "CLAUDE_CONFIG_DIR", config_dir)

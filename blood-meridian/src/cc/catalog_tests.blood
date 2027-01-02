@@ -1,0 +1,73 @@
+namespace blood_meridian.cc
+
+/// `initialize`'s answer as Claude Code 2.1.358 shapes it (fields the catalog doesn't read kept).
+priv const INIT_ANSWER: str = r#"{"commands":[],"claude_code_version":"2.1.358","account":{"subscriptionType":"max"},"models":[
+{"value":"default","resolvedModel":"claude-sonnet-5-6","displayName":"Default (recommended)","description":"d","supportsEffort":true,"supportedEffortLevels":["low","high"],"supportsAdaptiveThinking":true,"supportsFastMode":false},
+{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus","supportsEffort":true},
+{"value":"sonnet","resolvedModel":"claude-sonnet-5-6","displayName":"Sonnet"},
+{"value":"haiku","resolvedModel":"claude-haiku-5-5","displayName":"Haiku"},
+{"value":"claude-sonnet-5-6","resolvedModel":"claude-sonnet-5-6","displayName":"Claude Sonnet 5.6"},
+{"value":"claude-opus-5-5","resolvedModel":"claude-opus-5-5","displayName":"Claude Opus 5.5"},
+{"value":"claude-haiku-4-5-20251001","resolvedModel":"claude-haiku-4-5-20251001","displayName":"Claude Haiku 4.5"},
+{"value":"claude-gone-1","resolvedModel":"claude-gone-1","displayName":""}]}"#
+
+test "initialize's model rows and get_context_usage decode" {
+    let init = decode_cli_init(INIT_ANSWER)?
+    assert init.claude_code_version == "2.1.358" && init.models.len() == 8
+    assert init.models[1] == CliModel { value: "opus", resolved_model: "claude-opus-5-6", display_name: "Opus" }
+    assert init.models[1].is_alias() && !init.models[4].is_alias()
+    assert !init.models[0].probed() && init.models[1].probed()
+    assert !CliModel { value: "opus[1m]", resolved_model: "claude-opus-5-6[1m]" }.probed()
+    assert decode_context_window(r#"{"categories":[],"totalTokens":0,"maxTokens":980000,"rawMaxTokens":1000000,"model":"claude-sonnet-5-6"}"#) == Option<u64>.Some(1_000_000)
+    assert decode_context_window(r#"{"maxTokens":200000}"#).is_none()
+    assert decode_context_window(r#"{"rawMaxTokens":0}"#).is_none()
+    assert decode_context_window("not json").is_none()
+    assert (try decode_cli_init("[1]")).is_err()
+    // An older CLI without a model list decodes to none.
+    assert decode_cli_init(r#"{"commands":[]}"#)?.models.is_empty()
+}
+
+test "the catalog skips default, keeps one entry per id and names it from its own row" {
+    let init = decode_cli_init(INIT_ANSWER)?
+    let windows: Vec<(str, u64)> = [("opus", 1_000_000), ("sonnet", 1_000_000), ("claude-sonnet-5-6", 900_000), ("claude-haiku-4-5-20251001", 200_000)]
+    let c = build_catalog(init, windows)
+    assert c.is_probed() && c.cli_version == "2.1.358"
+    let ids: Vec<str> = []
+    for m in c.models { ids.push(m.id.clone()) }
+    assert ids == ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5", "claude-opus-5-5", "claude-haiku-4-5-20251001", "claude-gone-1"]
+    // The alias row came first, but the model's own row names it; the first measured window wins.
+    assert c.models[1] == CatalogModel { id: "claude-sonnet-5-6", display_name: "Claude Sonnet 5.6", context_window: .Some(1_000_000) }
+    assert c.models[0].display_name == "Opus"
+    assert c.window("claude-haiku-4-5-20251001") == Option<u64>.Some(200_000)
+    assert c.window("claude-haiku-5-5").is_none() && c.window("claude-opus-5-5").is_none() && c.window("nope").is_none()
+    assert c.alias("sonnet") == Option<str>.Some("claude-sonnet-5-6") && c.alias("fable").is_none() && c.alias("default").is_none()
+    assert c.tier_models() == [ModelPin { tier: "OPUS", id: "claude-opus-5-6" }, ModelPin { tier: "SONNET", id: "claude-sonnet-5-6" }, ModelPin { tier: "HAIKU", id: "claude-haiku-5-5" }]
+    assert !ModelCatalog {}.is_probed() && ModelCatalog {}.tier_models().is_empty()
+    let empty: Vec<(str, u64)> = []
+    assert !build_catalog(CliInit { models: [CliModel { value: "default", resolved_model: "claude-sonnet-5-6" }] }, empty).is_probed()
+}
+
+test "the probe runs without the traffic and telemetry switches or the tier pins" {
+    let host: Vec<(str, str)> = [("PATH", "/usr/bin")]
+    let env = probe_env(host, "oauth-1", "/cfg/profiles/claude")
+    for name in PROBE_DROPPED_ENV {
+        assert !env.any { kv => kv.starts_with("$name=") }
+    }
+    assert env.contains("CLAUDE_CODE_OAUTH_TOKEN=oauth-1") && env.contains("CLAUDE_CONFIG_DIR=/cfg/profiles/claude")
+    assert env.contains("PATH=/usr/bin") && env.contains("DISABLE_AUTOUPDATER=1") && env.contains("CLAUDE_CODE_ENTRYPOINT=sdk-ts")
+    let argv = std.text.join(probe_argv(), " ")
+    assert argv == "-p --input-format stream-json --output-format stream-json --verbose --tools  --strict-mcp-config --setting-sources= --no-session-persistence"
+    let s = blood_meridian.config.Settings { profiles: [blood_meridian.config.Profile { id: "a", oauth_token: "t" }, blood_meridian.config.Profile { id: "b", oauth_token: "u" }], config_root: "/root" }
+    let cfg = probe_config(s, host) ?? return
+    assert cfg.config_dir == "/root/profiles/a" && cfg.oauth_token.expose() == "t"
+    assert probe_config(blood_meridian.config.Settings {}, host).is_none()
+}
+
+test "a catalog round-trips through the shared store" {
+    provide { Catalog.Memory } {
+        assert !Catalog.current().is_probed()
+        let c = ModelCatalog { cli_version: "1", models: [CatalogModel { id: "claude-x-1", display_name: "X" }] }
+        Catalog.set(c.clone())
+        assert Catalog.current() == c
+    }
+}

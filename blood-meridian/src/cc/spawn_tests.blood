@@ -74,6 +74,19 @@ test "a model pin overrides the tier default once" {
     assert count == 1
 }
 
+test "the catalog's tier models replace the built-in defaults, and a pin still wins" {
+    let none: Vec<(str, str)> = []
+    let tiers: Vec<ModelPin> = [ModelPin { tier: "SONNET", id: "claude-sonnet-5-6" }, ModelPin { tier: "OPUS", id: "claude-opus-5-6" }]
+    let env = child_env(LaunchSpec { tier_models: tiers.clone(), ..spec_with(.Default) }, none, "t", "/c")
+    assert env_value(env, "ANTHROPIC_DEFAULT_SONNET_MODEL") == Option<str>.Some("claude-sonnet-5-6")
+    assert env_value(env, "ANTHROPIC_DEFAULT_OPUS_MODEL") == Option<str>.Some("claude-opus-5-6")
+    assert env_value(env, "ANTHROPIC_DEFAULT_HAIKU_MODEL") == Option<str>.Some("claude-haiku-5-5")
+    assert env.filter { kv => kv.starts_with("ANTHROPIC_DEFAULT_SONNET_MODEL=") }.len() == 1
+    let pinned = child_env(LaunchSpec { tier_models: tiers.clone(), model_pin: .Some(ModelPin { tier: "SONNET", id: "claude-sonnet-4-5" }), ..spec_with(.Default) }, none, "t", "/c")
+    assert env_value(pinned, "ANTHROPIC_DEFAULT_SONNET_MODEL") == Option<str>.Some("claude-sonnet-4-5")
+    assert launch_key(spec_with(.Default)) != launch_key(LaunchSpec { tier_models: tiers, ..spec_with(.Default) })
+}
+
 test "argv matches Meridian's without --max-turns, fresh and forked" {
     let fresh = std.text.join(argv(spec_with(.Default), .Fresh { session_id: "s-new" }), " ")
     assert fresh.starts_with("--output-format stream-json --verbose --input-format stream-json --thinking adaptive --effort medium --model opus[1m]")

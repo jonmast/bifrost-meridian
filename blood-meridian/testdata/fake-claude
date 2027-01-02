@@ -31,6 +31,11 @@
 # the pool's memory check when a test points PoolConfig.proc_root there.
 # Every control request it receives is appended to fake-<pid>.control.
 # A model named hang-init never gets its initialize answered.
+# initialize lists Claude Code 2.1.358's models: the five alias rows with
+# CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 or DISABLE_TELEMETRY=1, as the CLI does, else the pinned
+# ids too. fake-models-hang in the config dir leaves initialize unanswered, fake-models-none lists
+# no models. set_model refuses claude-gone-1; get_context_usage gives rawMaxTokens 200000 for
+# Haiku 4.5, none for claude-opus-5-5, else 1000000.
 # Assistant messages come one per content block; the last block's comes after message_stop.
 # An interrupt ends a running tool wait with an error result, and does nothing otherwise.
 # It exits at once with status 1 when resuming a session marked broken (fake-broken-<sid>).
@@ -62,6 +67,7 @@ waiting=0
 serial=0
 got=
 started=0
+current=
 
 uuid() {
 	n=$((n + 1))
@@ -82,6 +88,20 @@ assistant() {
 
 field() {
 	printf '%s' "$1" | sed -n "s/.*\"$2\":\"\([^\"]*\)\".*/\1/p"
+}
+
+row() {
+	printf '{"value":"%s","resolvedModel":"%s","displayName":"%s","description":"","supportsEffort":true}' "$1" "$2" "$3"
+}
+
+models() {
+	[ -e "$out/fake-models-none" ] && return
+	printf '%s,%s,%s,%s,%s' "$(row default claude-sonnet-5-6 'Default (recommended)')" "$(row opus claude-opus-5-6 Opus)" "$(row fable claude-fable-5-2 Fable)" "$(row sonnet claude-sonnet-5-6 Sonnet)" "$(row haiku claude-haiku-5-5 Haiku)"
+	[ "${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-}" = 1 ] && return
+	[ "${DISABLE_TELEMETRY:-}" = 1 ] && return
+	for id in claude-opus-5-6:'Claude Opus 5.6' claude-sonnet-5-6:'Claude Sonnet 5.6' claude-opus-5-5:'Claude Opus 5.5' claude-haiku-4-5-20251001:'Claude Haiku 4.5' claude-gone-1:'Claude Gone 1'; do
+		printf ',%s' "$(row "${id%%:*}" "${id%%:*}" "${id#*:}")"
+	done
 }
 
 init_session() {
@@ -175,7 +195,8 @@ while IFS= read -r line; do
 	*'"subtype":"initialize"'*)
 		# A model named hang-init never gets its initialize answered.
 		[ "$model" = hang-init ] && continue
-		printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"commands":[],"models":[],"account":{}}}}\n' "$rid"
+		[ -e "$out/fake-models-hang" ] && continue
+		printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"commands":[],"claude_code_version":"2.1.358","models":[%s],"account":{}}}}\n' "$rid" "$(models)"
 		case "$line" in
 		*'"sdkMcpServers":["oc"]'*)
 			printf '{"type":"control_request","request_id":"mcp-init","request":{"subtype":"mcp_message","server_name":"oc","message":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"claude-code","version":"2.1.322"}}}}}\n'
@@ -183,6 +204,23 @@ while IFS= read -r line; do
 			printf '{"type":"control_request","request_id":"mcp-list","request":{"subtype":"mcp_message","server_name":"oc","message":{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}}}\n'
 			;;
 		esac
+		;;
+	*'"subtype":"set_model"'*)
+		want=$(field "$line" model)
+		if [ "$want" = claude-gone-1 ]; then
+			printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"Model claude-gone-1 not found"}}\n' "$rid"
+		else
+			current=$want
+			printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$rid"
+		fi
+		;;
+	*'"subtype":"get_context_usage"'*)
+		case "$current" in
+		claude-haiku-4-5*) raw=',"rawMaxTokens":200000' ;;
+		claude-opus-5-5) raw= ;;
+		*) raw=',"rawMaxTokens":1000000' ;;
+		esac
+		printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"categories":[],"model":"%s"%s}}}\n' "$rid" "$current" "$raw"
 		;;
 	*'"subtype":"interrupt"'*)
 		printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$rid"
