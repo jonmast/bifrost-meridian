@@ -1,5 +1,5 @@
 /// Retention: deletes Claude Code transcripts and saved fork points nobody used for
-/// `MERIDIAN_RETENTION_DAYS`, as the chart's `meridian-retention.mjs` sidecar did for Meridian.
+/// `MERIDIAN_RETENTION_DAYS`, as Meridian's retention sidecar used to.
 /// Transcripts live under `$HOME/.claude/projects` and `<config root>/profiles/*/projects`.
 /// Files of live sessions are kept whatever their age, symlinks are never followed or deleted,
 /// and directories a sweep empties are removed (never a root).
@@ -131,7 +131,7 @@ pub fn cutoff_ms(now_ms: u64, days: u64) -> u64 {
     if span >= now_ms { 0 } else { now_ms - span }
 }
 
-/// The summary line the sidecar printed.
+/// The summary line, in the format Meridian's retention sidecar printed.
 pub fn sweep_summary(stats: SweepStats, days: u64) -> str {
     "[retention] removed ${stats.files} transcript file(s) and ${stats.entries} session-map entr(y/ies) older than ${days}d"
 }
