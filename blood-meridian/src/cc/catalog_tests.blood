@@ -71,3 +71,10 @@ test "a catalog round-trips through the shared store" {
         assert Catalog.current() == c
     }
 }
+
+test "a catalog of only alias targets is recognised" {
+    let init = decode_cli_init(r#"{"claude_code_version":"2.1.358","models":[{"value":"default","resolvedModel":"claude-sonnet-5-6","displayName":"Default"},{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus"},{"value":"sonnet","resolvedModel":"claude-sonnet-5-6","displayName":"Sonnet"}]}"#)?
+    assert build_catalog(init, [("opus", 1_000_000), ("sonnet", 1_000_000)]).only_aliases()
+    assert !build_catalog(decode_cli_init(INIT_ANSWER)?, []).only_aliases()
+    assert !ModelCatalog {}.only_aliases()
+}

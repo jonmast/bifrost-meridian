@@ -129,3 +129,23 @@ test "the probe loop keeps the built-in list through a failure, then serves the 
         }
     }
 }
+
+test "a CLI that lists only its tier aliases leaves the built-in list serving" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-probe")?
+        defer dir.close_quiet()
+        let cfg = ProbeConfig { reply_timeout_ns: 300_000_000, ..probe_test_config(dir.path()) }
+        std.sys.Fs.make_dir_all(cfg.config_dir)?
+        std.sys.write_text("${cfg.config_dir}/fake-models-alias-only", "")?
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Catalog.Memory, std.sys.Random.Live, Wake.None, Pool.Memory(idle_pool_config()) } {
+            scope {
+                let task = fork { catalog_loop(cfg) }
+                std.tasks.Task.join_ok(move task)
+                assert !Catalog.current().is_probed()
+                let logs = blood_meridian.telemetry.Telemetry.logs(blood_meridian.telemetry.Query { limit: 10 })
+                assert logs.len() == 1 && logs[0].level == "warn" && logs[0].message.contains("listed only its 4 tier aliases")
+                Pool.shutdown()
+            }
+        }
+    }
+}

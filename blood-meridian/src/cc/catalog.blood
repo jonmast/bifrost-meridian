@@ -82,6 +82,21 @@ pub fn ModelCatalog.window(c: ModelCatalog, id: str) -> Option<u64> {
     .None
 }
 
+/// Whether every listed model is merely an alias target: the CLI skipped its remote model list
+/// (its GrowthBook flag can be off for a setup token) and reported only its tier aliases. Such a
+/// catalog is incomplete, so the built-in list is served instead.
+pub fn ModelCatalog.only_aliases(c: ModelCatalog) -> bool {
+    if c.models.is_empty() { return false }
+    for m in c.models {
+        let aliased = false
+        for (_, id) in c.aliases {
+            if id == m.id { aliased = true }
+        }
+        if !aliased { return false }
+    }
+    true
+}
+
 /// `ANTHROPIC_DEFAULT_<TIER>_MODEL` for each tier whose alias the CLI listed.
 pub fn ModelCatalog.tier_models(c: ModelCatalog) -> Vec<ModelPin> {
     let out: Vec<ModelPin> = []

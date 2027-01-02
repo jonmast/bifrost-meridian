@@ -99,6 +99,7 @@ models() {
 	printf '%s,%s,%s,%s,%s' "$(row default claude-sonnet-5-6 'Default (recommended)')" "$(row opus claude-opus-5-6 Opus)" "$(row fable claude-fable-5-2 Fable)" "$(row sonnet claude-sonnet-5-6 Sonnet)" "$(row haiku claude-haiku-5-5 Haiku)"
 	[ "${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-}" = 1 ] && return
 	[ "${DISABLE_TELEMETRY:-}" = 1 ] && return
+	[ -e "$out/fake-models-alias-only" ] && return
 	for id in claude-opus-5-6:'Claude Opus 5.6' claude-sonnet-5-6:'Claude Sonnet 5.6' claude-opus-5-5:'Claude Opus 5.5' claude-haiku-4-5-20251001:'Claude Haiku 4.5' claude-gone-1:'Claude Gone 1'; do
 		printf ',%s' "$(row "${id%%:*}" "${id%%:*}" "${id#*:}")"
 	done

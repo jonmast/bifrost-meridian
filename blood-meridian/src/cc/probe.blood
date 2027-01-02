@@ -85,6 +85,12 @@ pub fn catalog_loop(cfg: ProbeConfig) needs { Catalog, Pool, blood_meridian.tele
         if Pool.closing() { return }
         let wait = match r {
             .Ok(c) => {
+                if c.only_aliases() {
+                    let line = "[PROXY] models: Claude Code ${c.cli_version} listed only its ${c.models.len()} tier aliases; keeping the built-in list"
+                    std.sys.Stdio.eprintln(line)
+                    blood_meridian.telemetry.log(.Warn, .Lifecycle, .None, line)
+                    return
+                }
                 log_probed(c, (std.sys.Clock.now() - started) / 1_000_000)
                 Catalog.set(c)
                 delay = cfg.first_retry_ns
