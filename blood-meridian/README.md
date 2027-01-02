@@ -1,6 +1,6 @@
 # Blood Meridian
 
-A reimplementation of the Meridian Upstream (Claude Code as an Anthropic Messages API) in [Blood](https://github.com/anomalyco/blood) 0.0.25, a pre-alpha language. It is meant to replace `ghcr.io/jonmast/meridian` for the clients this stack has (OpenCode, Pi, Hermes), keeping a Claude Code process per conversation (a lane of its session) instead of starting one per request. It serves `/v1/messages` (streaming and JSON), `/v1/models`, `/health` and Meridian's telemetry, and sweeps old transcripts. The umbrella chart can deploy it beside Meridian, off by default (see the chart README's [Blood Meridian](../charts/bifrost-meridian/README.md#blood-meridian) section). Why: [ADR 0010](../docs/adr/0010-blood-meridian-one-claude-code-process-per-session.md).
+A reimplementation of the Meridian Upstream (Claude Code as an Anthropic Messages API) in [Blood](https://github.com/anomalyco/blood) 0.0.25, a pre-alpha language. It replaced `ghcr.io/jonmast/meridian` for the clients this stack has (OpenCode, Pi, Hermes), keeping a Claude Code process per conversation (a lane of its session) instead of starting one per request. It serves `/v1/messages` (streaming and JSON), `/v1/models`, `/health` and Meridian's telemetry, and sweeps old transcripts. The umbrella chart deploys it as the stack's only Claude-subscription Upstream (see the chart README's [Blood Meridian](../charts/bifrost-meridian/README.md#blood-meridian) section). Why: [ADR 0010](../docs/adr/0010-blood-meridian-one-claude-code-process-per-session.md).
 
 ## Layout
 
@@ -222,7 +222,7 @@ A stream that failed after its 200 is recorded with the error's status, so Sexta
 - **What stays:** files of live sessions, and of sessions with recently used saved points. Symlinks are neither followed nor deleted. A failure is logged without stopping anything.
 - **Logging:** each sweep logs `[retention] removed N transcript file(s) and M session-map entr(y/ies) older than Dd` on stderr and as a `lifecycle` telemetry entry.
 
-This replaces the chart's Node `retention` sidecar.
+This replaced the Node `retention` sidecar the chart ran beside Meridian.
 
 ## Deliberate differences from Meridian
 
@@ -257,7 +257,7 @@ MERIDIAN_API_KEY=dev /tmp/blood-meridian          # listens on 0.0.0.0:3456
 docker build -t blood-meridian:dev .               # linux/amd64
 ```
 
-The image builds with `BLOOD_CPU=generic`, since some nodes have no AVX2 and Blood targets x86-64-v3 by default. It runs as uid 1000 with `HOME=/home/claude` under `tini`, and carries the Claude Code CLI at `/usr/local/bin/claude`, pinned by `CLAUDE_CODE_VERSION` and `CLAUDE_CODE_SHA256` in the `Dockerfile` (2.1.322, the version the Meridian image runs).
+The image builds with `BLOOD_CPU=generic`, since some nodes have no AVX2 and Blood targets x86-64-v3 by default. It runs as uid 1000 with `HOME=/home/claude` under `tini`, and carries the Claude Code CLI at `/usr/local/bin/claude`, pinned by `CLAUDE_CODE_VERSION` and `CLAUDE_CODE_SHA256` in the `Dockerfile` (2.1.322, the version the Meridian image last ran).
 
 ## Config (env)
 
