@@ -9,11 +9,10 @@
 #   client-shared  typecheck and tests of the code both Client Plugins bundle
 #   client-plugin  OpenCode Client Plugin typecheck and tests
 #   pi-extension   Pi extension typecheck and tests
-#   node           Meridian retention sweep and patch tests
 #   quota          Quota Service vet and tests (Postgres testcontainer)
 #   blood-meridian Blood Meridian check, tests and build (fetches the pinned
 #                  Blood release on first use)
-#   images         build the Gateway, Meridian, Blood Meridian and Quota Service
+#   images         build the Gateway, Blood Meridian and Quota Service
 #                  :dev images, smoke test them and check the chart against them
 #   e2e            e2e tests against $E2E_IMAGE (default bifrost-meridian:dev,
 #                  which the images part builds)
@@ -25,7 +24,7 @@
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-fast="bifrost-tags ci-changes plugins client-shared client-plugin pi-extension node quota blood-meridian"
+fast="bifrost-tags ci-changes plugins client-shared client-plugin pi-extension quota blood-meridian"
 every="$fast images e2e"
 
 case "${1:-}" in
@@ -44,7 +43,6 @@ for part in "$@"; do
 	ci-changes) tools="$tools git" ;;
 	plugins) tools="$tools go git" ;;
 	client-shared | client-plugin | pi-extension) tools="$tools bun" ;;
-	node) tools="$tools node" ;;
 	quota) tools="$tools go docker" ;;
 	blood-meridian) tools="$tools curl git clang ld.lld" ;;
 	images) tools="$tools docker git curl helm kubeconform yq" ;;
@@ -110,10 +108,6 @@ run_part() {
 		(cd "$root" && bun install --frozen-lockfile)
 		(cd "$root/$1" && bun run typecheck && bun test ./src)
 		;;
-	node)
-		node --test "$root/charts/bifrost-meridian/files/meridian-retention.test.mjs"
-		node --test "$root/meridian/patch-subagent-cache-ttl.test.mjs"
-		;;
 	quota)
 		# The Quota Service is its own module, outside go.work.
 		(cd "$root/quota-service" && GOWORK=off go vet ./... && GOWORK=off go test ./...)
@@ -131,12 +125,10 @@ run_part() {
 		need_submodule
 		docker build --load --build-arg BIFROST_VERSION="$("$root/scripts/bifrost-version.sh")" -t bifrost-meridian:dev "$root"
 		"$root/scripts/smoke-test.sh" bifrost-meridian:dev
-		docker build --load -t ghcr.io/jonmast/meridian:dev "$root/meridian"
-		"$root/scripts/smoke-test-meridian.sh" ghcr.io/jonmast/meridian:dev
 		docker build --load -t ghcr.io/jonmast/blood-meridian:dev "$root/blood-meridian"
 		"$root/scripts/smoke-test-blood-meridian.sh" ghcr.io/jonmast/blood-meridian:dev
 		docker build --load -t ghcr.io/jonmast/quota-service:dev "$root/quota-service"
-		QUOTA_IMAGE=ghcr.io/jonmast/quota-service:dev MERIDIAN_IMAGE=ghcr.io/jonmast/meridian:dev \
+		QUOTA_IMAGE=ghcr.io/jonmast/quota-service:dev \
 			BLOOD_MERIDIAN_IMAGE=ghcr.io/jonmast/blood-meridian:dev \
 			"$root/scripts/check-chart.sh" bifrost-meridian:dev "$root/charts/bifrost-meridian/ci/plugins-values.yaml"
 		;;
