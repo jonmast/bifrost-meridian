@@ -1,5 +1,6 @@
 {
   "name": "bifrost-meridian-clients",
   "private": true,
-  "workspaces": ["client-shared", "client-plugin", "pi-extension"]
+  "workspaces": ["client-shared", "client-plugin", "pi-extension"],
+  "chord": { "plugins": ["pi-roam-plugin"] }
 }
