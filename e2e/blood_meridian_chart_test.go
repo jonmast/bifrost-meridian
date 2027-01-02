@@ -3,21 +3,12 @@
 package e2e
 
 import (
-	"encoding/json"
 	"maps"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 )
-
-// bloodMeridianValues switches Blood Meridian on and points anthropic-upstream at it.
-func bloodMeridianValues() string {
-	return ChartDir() + "/ci/blood-meridian-values.yaml"
-}
 
 // containerEnv maps a container's env var names to their entries.
 func containerEnv(c any) map[string]any {
@@ -45,104 +36,52 @@ func sextantEnv(t *testing.T, objs []map[string]any) map[string]any {
 	return nil
 }
 
-func TestChartAnthropicUpstreamSwitch(t *testing.T) {
+func TestChartAnthropicUpstreamSelectsBloodMeridian(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		name, selects string
-		values        []string
-	}{
-		{name: "default", selects: "meridian"},
-		{name: "bloodMeridian", selects: "blood-meridian", values: []string{bloodMeridianValues()}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			objs := renderManifests(t, tc.values...)
+	objs := renderManifests(t)
 
-			upstream := find(objs, "Service", "anthropic-upstream")
-			if upstream == nil {
-				t.Fatal("no Service named anthropic-upstream")
-			}
-			if typ := dig(upstream, "spec", "type"); typ != "ClusterIP" {
-				t.Errorf("anthropic-upstream type %v, want ClusterIP", typ)
-			}
-			ports, _ := dig(upstream, "spec", "ports").([]any)
-			if len(ports) != 1 || dig(ports[0], "port") != 3456 || dig(ports[0], "targetPort") != 3456 {
-				t.Errorf("anthropic-upstream ports %v, want 3456:3456", ports)
-			}
-			sel, _ := dig(upstream, "spec", "selector").(map[string]any)
-			want, _ := dig(find(objs, "Service", tc.selects), "spec", "selector").(map[string]any)
-			if len(want) == 0 || !maps.Equal(sel, want) {
-				t.Errorf("anthropic-upstream selects %v, want the %s Service's %v", sel, tc.selects, want)
-			}
-			// It must select the chosen Deployment's pods, and only those.
-			for _, o := range objs {
-				if o["kind"] != "Deployment" {
-					continue
-				}
-				labels, _ := dig(o, "spec", "template", "metadata", "labels").(map[string]any)
-				matches := len(sel) > 0
-				for k, v := range sel {
-					if labels[k] != v {
-						matches = false
-					}
-				}
-				if name := dig(o, "metadata", "name"); matches != (name == tc.selects) {
-					t.Errorf("anthropic-upstream selecting Deployment %v is %v, want %v", name, matches, name == tc.selects)
-				}
-			}
-
-			// Sextant and the Gateway call the Service, whichever Upstream it selects.
-			if v := dig(sextantEnv(t, objs)["MERIDIAN_URL"], "value"); v != "http://anthropic-upstream:3456" {
-				t.Errorf("Sextant MERIDIAN_URL = %v, want http://anthropic-upstream:3456", v)
-			}
-			r, err := renderChart(ChartDir(), append([]string{ChartDir() + "/ci/site-values.yaml"}, tc.values...))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var cfg struct {
-				Providers map[string]struct {
-					NetworkConfig struct {
-						BaseURL string `json:"base_url"`
-					} `json:"network_config"`
-				} `json:"providers"`
-			}
-			if err := json.Unmarshal(r.ConfigJSON, &cfg); err != nil {
-				t.Fatal(err)
-			}
-			if u := cfg.Providers["anthropic"].NetworkConfig.BaseURL; u != "http://anthropic-upstream:3456" {
-				t.Errorf("anthropic base_url %q, want http://anthropic-upstream:3456", u)
-			}
-		})
+	upstream := find(objs, "Service", "anthropic-upstream")
+	if upstream == nil {
+		t.Fatal("no Service named anthropic-upstream")
 	}
-}
-
-func TestChartBloodMeridianOffByDefault(t *testing.T) {
-	t.Parallel()
-	for _, o := range renderManifests(t) {
-		if dig(o, "metadata", "labels", "app.kubernetes.io/name") == "blood-meridian" {
-			t.Errorf("Blood Meridian is off by default, but renders %v %v", o["kind"], dig(o, "metadata", "name"))
+	if typ := dig(upstream, "spec", "type"); typ != "ClusterIP" {
+		t.Errorf("anthropic-upstream type %v, want ClusterIP", typ)
+	}
+	ports, _ := dig(upstream, "spec", "ports").([]any)
+	if len(ports) != 1 || dig(ports[0], "port") != 3456 || dig(ports[0], "targetPort") != 3456 {
+		t.Errorf("anthropic-upstream ports %v, want 3456:3456", ports)
+	}
+	sel, _ := dig(upstream, "spec", "selector").(map[string]any)
+	want, _ := dig(find(objs, "Service", "blood-meridian"), "spec", "selector").(map[string]any)
+	if len(want) == 0 || !maps.Equal(sel, want) {
+		t.Errorf("anthropic-upstream selects %v, want the blood-meridian Service's %v", sel, want)
+	}
+	// It must select Blood Meridian's pods, and only those.
+	for _, o := range objs {
+		if o["kind"] != "Deployment" {
+			continue
+		}
+		labels, _ := dig(o, "spec", "template", "metadata", "labels").(map[string]any)
+		matches := len(sel) > 0
+		for k, v := range sel {
+			if labels[k] != v {
+				matches = false
+			}
+		}
+		if name := dig(o, "metadata", "name"); matches != (name == "blood-meridian") {
+			t.Errorf("anthropic-upstream selecting Deployment %v is %v, want %v", name, matches, name == "blood-meridian")
 		}
 	}
-}
 
-func TestChartRefusesDisabledUpstream(t *testing.T) {
-	t.Parallel()
-	values := filepath.Join(t.TempDir(), "values.yaml")
-	if err := os.WriteFile(values, []byte("anthropicUpstream: bloodMeridian\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	out, err := exec.Command("helm", "template", "e2e", ChartDir(), "-f", ChartDir()+"/ci/site-values.yaml", "-f", values).CombinedOutput()
-	if err == nil {
-		t.Fatal("chart renders anthropicUpstream=bloodMeridian with Blood Meridian disabled")
-	}
-	if !strings.Contains(string(out), "bloodMeridian.enabled is false") {
-		t.Errorf("refusal doesn't name bloodMeridian.enabled:\n%s", out)
+	// Sextant calls the same Service as the Gateway.
+	if v := dig(sextantEnv(t, objs)["MERIDIAN_URL"], "value"); v != "http://anthropic-upstream:3456" {
+		t.Errorf("Sextant MERIDIAN_URL = %v, want http://anthropic-upstream:3456", v)
 	}
 }
 
 func TestChartRendersBloodMeridian(t *testing.T) {
 	t.Parallel()
-	objs := renderManifests(t, bloodMeridianValues())
+	objs := renderManifests(t)
 
 	for _, o := range objs {
 		if o["kind"] == "Ingress" && dig(o, "metadata", "labels", "app.kubernetes.io/name") == "blood-meridian" {
@@ -247,19 +186,5 @@ func TestChartRendersBloodMeridian(t *testing.T) {
 	}
 	if _, ok := env["MERIDIAN_PLUGINS"]; ok {
 		t.Error("Blood Meridian sets MERIDIAN_PLUGINS, which it doesn't support")
-	}
-
-	// Meridian keeps running beside it, retention sidecar and all.
-	mdep := find(objs, "Deployment", "meridian")
-	if mdep == nil {
-		t.Fatal("Meridian doesn't render beside Blood Meridian")
-	}
-	mcs, _ := dig(mdep, "spec", "template", "spec", "containers").([]any)
-	var mnames []string
-	for _, c := range mcs {
-		mnames = append(mnames, dig(c, "name").(string))
-	}
-	if !slices.Equal(mnames, []string{"app", "retention"}) {
-		t.Errorf("meridian containers %v beside Blood Meridian, want [app retention]", mnames)
 	}
 }

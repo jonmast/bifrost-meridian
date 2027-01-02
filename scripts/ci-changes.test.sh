@@ -19,7 +19,7 @@ check() {
 	fi
 }
 
-all="tags plugins clients node gateway meridian blood-meridian quota"
+all="tags plugins clients gateway blood-meridian quota"
 
 check "docs only" "" "\
 README.md
@@ -53,18 +53,9 @@ Dockerfile"
 check "an e2e test" "gateway" "\
 e2e/x.go"
 
-check "Meridian smoke test" "meridian" "\
-scripts/smoke-test-meridian.sh"
-
 check "a rename, as --no-renames lists it" "plugins gateway" "\
 plugins/internal/helloworld/helloworld.go
 docs/helloworld.go.md"
-
-check "chart retention sweep" "node gateway" "\
-charts/bifrost-meridian/files/meridian-retention.mjs"
-
-check "Meridian patch" "node meridian" "\
-meridian/patch-subagent-cache-ttl.mjs"
 
 check "Client Plugins" "clients" "\
 client-plugin/src/index.ts
@@ -89,10 +80,10 @@ check "release-only stamp script" "" "\
 scripts/stamp-chart.sh"
 
 got=$("$here/ci-changes.sh" --all </dev/null | grep -c '=true$')
-if [ "$got" = 8 ]; then
+if [ "$got" = 6 ]; then
 	echo "ok   --all"
 else
-	echo "FAIL --all: $got groups on, want 8"
+	echo "FAIL --all: $got groups on, want 6"
 	failed=1
 fi
 

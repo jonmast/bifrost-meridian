@@ -368,6 +368,17 @@ pub fn encode_set_model(request_id: str, model: Option<str>) -> str {
     encode_control_request(request_id, std.json.encode(SetModel { model: model.clone() }))
 }
 
+@derive(std.Json)
+priv struct GetContextUsage {
+    subtype: str = "get_context_usage",
+    detail: str = "summary",
+}
+
+/// Asks for the context usage summary, whose `rawMaxTokens` is the running model's window.
+pub fn encode_get_context_usage(request_id: str) -> str {
+    encode_control_request(request_id, std.json.encode(GetContextUsage {}))
+}
+
 /// `tokens: .None` resets to the launch budget.
 pub fn encode_set_max_thinking_tokens(request_id: str, tokens: Option<u64>) -> str {
     encode_control_request(request_id, std.json.encode(SetThinking { max_thinking_tokens: tokens }))

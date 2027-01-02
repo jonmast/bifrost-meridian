@@ -12,7 +12,7 @@ quota-service import-cpa --sqlite <file> --dsn <postgres> [--tz <zone>]   # one-
 | Var | Default | |
 |---|---|---|
 | `DATABASE_URL` | required | Postgres DSN. Migrations run at startup; pool max 3. |
-| `MERIDIAN_URL` | `http://meridian:3456` | The chart sets `http://anthropic-upstream:3456`, so it reads Meridian or Blood Meridian, whichever serves the Gateway. |
+| `MERIDIAN_URL` | `http://anthropic-upstream:3456` | Blood Meridian, through the chart's `anthropic-upstream` Service. |
 | `MERIDIAN_API_KEY` | empty | Sent as `x-api-key`. Meridian requires it on `/telemetry/*`. |
 | `CLAUDE_API_URL` | `https://api.anthropic.com` | Anthropic's OAuth usage and profile endpoints. |
 | `CLAUDE_OAUTH_TOKEN_URL` | `https://platform.claude.com/v1/oauth/token` | Where the Claude Login is signed in and renewed. |

@@ -36,19 +36,6 @@
       enabled: false,
     },
     {
-      // The base of meridian/Dockerfile. CI rebuilds it with our patch (ADR 0003) and goes red if the anchor moved.
-      description: 'Meridian: patch and digest auto-merge on green CI; minor and major by hand',
-      matchDatasources: ['docker'],
-      matchPackageNames: ['ghcr.io/rynfar/meridian'],
-      automerge: false,
-    },
-    {
-      matchDatasources: ['docker'],
-      matchPackageNames: ['ghcr.io/rynfar/meridian'],
-      matchUpdateTypes: ['patch', 'digest'],
-      automerge: true,
-    },
-    {
       description: 'app-template: its own PR (both aliases together); patch and minor may auto-merge, majors by hand',
       matchDatasources: ['helm'],
       matchPackageNames: ['app-template'],

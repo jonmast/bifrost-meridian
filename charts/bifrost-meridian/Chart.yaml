@@ -15,11 +15,6 @@ dependencies:
     version: 5.2.1
     repository: https://bjw-s-labs.github.io/helm-charts
   - name: app-template
-    alias: meridian
-    version: 5.2.1
-    repository: https://bjw-s-labs.github.io/helm-charts
-    condition: meridian.enabled
-  - name: app-template
     alias: bloodMeridian
     version: 5.2.1
     repository: https://bjw-s-labs.github.io/helm-charts

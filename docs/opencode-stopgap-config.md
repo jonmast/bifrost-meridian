@@ -10,7 +10,7 @@ Replace `https://bifrost.homelab.jonmast.com` if your Gateway lives elsewhere.
 {
   "$schema": "https://opencode.ai/config.json",
   "provider": {
-    // Claude through Meridian, on the passthrough route. Stock provider, unprefixed model IDs.
+    // Claude through Blood Meridian, on the passthrough route. Stock provider, unprefixed model IDs.
     "anthropic": {
       "options": {
         "baseURL": "https://bifrost.homelab.jonmast.com/anthropic_passthrough/v1"

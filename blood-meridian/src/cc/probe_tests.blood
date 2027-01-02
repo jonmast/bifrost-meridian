@@ -1,0 +1,131 @@
+namespace blood_meridian.cc
+
+priv fn probe_test_config(root: str) -> ProbeConfig needs { std.sys.Fs, std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    ProbeConfig {
+        claude_path: std.sys.Fs.resolve("testdata/fake-claude") ?? "testdata/fake-claude",
+        host_env: [("PATH", path)],
+        oauth_token: Secret.new("tok-probe"),
+        config_dir: profile_config_dir(root, "claude"),
+        reply_timeout_ns: 5_000_000_000,
+        total_timeout_ns: 10_000_000_000,
+    }
+}
+
+priv fn idle_pool_config() -> PoolConfig {
+    PoolConfig { claude_path: "", config_root: "", slots: 1 }
+}
+
+/// The pid of the one fake CLI that ran with config dir `dir`, from the files it wrote.
+priv fn probe_pid(dir: str) -> str needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.name.starts_with("fake-") && e.name.ends_with(".env") { return e.name[5..e.name.len() - 4].clone() }
+    }
+    ""
+}
+
+/// Whether process `pid` is gone (or a zombie nobody reaps would still show), within `ms`.
+priv fn exited_within(pid: str, ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        if !(std.sys.Fs.read_text("/proc/$pid/stat") ?? "").contains("(fake-claude)") { return true }
+        if std.sys.Clock.now() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+test "a probe lists the CLI's models and their windows, asks for no reply and stops the CLI" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-probe")?
+        defer dir.close_quiet()
+        let cfg = probe_test_config(dir.path())
+        provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, Wake.None, Pool.Memory(idle_pool_config()) } {
+            let c = probe_models(cfg) catch { ProbeFailed { reason } => {
+                assert reason == ""
+                return
+            } }
+            assert c.cli_version == "2.1.358"
+            let ids: Vec<str> = []
+            for m in c.models { ids.push(m.id.clone()) }
+            assert ids == ["claude-opus-5-6", "claude-fable-5-2", "claude-sonnet-5-6", "claude-haiku-5-5", "claude-opus-5-5", "claude-haiku-4-5-20251001", "claude-gone-1"]
+            assert c.window("claude-sonnet-5-6") == Option<u64>.Some(1_000_000)
+            assert c.window("claude-haiku-4-5-20251001") == Option<u64>.Some(200_000)
+            // No rawMaxTokens, and a model set_model refuses: no window.
+            assert c.window("claude-opus-5-5").is_none() && c.window("claude-gone-1").is_none()
+            assert c.alias("fable") == Option<str>.Some("claude-fable-5-2") && c.aliases.len() == 4
+            assert c.models[0].display_name == "Claude Opus 5.6"
+            let pid = probe_pid(cfg.config_dir)
+            assert !pid.is_empty() && exited_within(pid, 3_000)
+            let env = std.sys.Fs.read_text("${cfg.config_dir}/fake-$pid.env")?
+            assert env.contains("CLAUDE_CODE_OAUTH_TOKEN=tok-probe\n") && env.contains("CLAUDE_CONFIG_DIR=${cfg.config_dir}\n")
+            assert !env.contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=") && !env.contains("DISABLE_TELEMETRY=") && !env.contains("ANTHROPIC_DEFAULT_")
+            assert std.sys.Fs.read_text("${cfg.config_dir}/fake-$pid.argv")?.starts_with("-p\n--input-format\nstream-json\n")
+            let control = std.sys.Fs.read_text("${cfg.config_dir}/fake-$pid.control")?
+            // One set_model per model row but default, each followed by get_context_usage.
+            assert control.lines().filter { l => l.contains("\"set_model\"") }.len() == 9
+            assert control.lines().filter { l => l.contains("\"get_context_usage\"") }.len() == 8
+            assert !std.sys.Fs.exists("${cfg.config_dir}/fake-$pid.users")?
+        }
+    }
+}
+
+test "a CLI that never answers fails the probe in time, and it is still stopped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-probe")?
+        defer dir.close_quiet()
+        let cfg = ProbeConfig { reply_timeout_ns: 300_000_000, ..probe_test_config(dir.path()) }
+        std.sys.Fs.make_dir_all(cfg.config_dir)?
+        std.sys.write_text("${cfg.config_dir}/fake-models-hang", "")?
+        provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, Wake.None, Pool.Memory(idle_pool_config()) } {
+            let started = std.sys.Clock.now()
+            let r = try probe_models(cfg)
+            assert r is .Err(e) && e.reason.contains("no answer to probe-init")
+            assert std.sys.Clock.now() - started < 3_000_000_000
+            let pid = probe_pid(cfg.config_dir)
+            assert !pid.is_empty() && exited_within(pid, 3_000)
+        }
+        std.sys.Fs.remove("${cfg.config_dir}/fake-models-hang")?
+        std.sys.write_text("${cfg.config_dir}/fake-models-none", "")?
+        provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, Wake.None, Pool.Memory(idle_pool_config()) } {
+            let r = try probe_models(cfg)
+            assert r is .Err(e) && e.reason == "the CLI listed no models"
+        }
+        let missing = ProbeConfig { claude_path: "${dir.path()}/no-such-claude", ..cfg.clone() }
+        provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, Wake.None, Pool.Memory(idle_pool_config()) } {
+            assert (try probe_models(missing)).is_err()
+        }
+    }
+}
+
+test "the probe loop keeps the built-in list through a failure, then serves the CLI's" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bm-probe")?
+        defer dir.close_quiet()
+        let cfg = ProbeConfig { reply_timeout_ns: 300_000_000, first_retry_ns: 500_000_000, ..probe_test_config(dir.path()) }
+        std.sys.Fs.make_dir_all(cfg.config_dir)?
+        let marker = "${cfg.config_dir}/fake-models-hang"
+        std.sys.write_text(marker, "")?
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Catalog.Memory, std.sys.Random.Live, Wake.None, Pool.Memory(idle_pool_config()) } {
+            scope {
+                let task = fork { catalog_loop(cfg) }
+                let deadline = std.sys.Clock.now() + 5_000_000_000
+                while blood_meridian.telemetry.Telemetry.logs(blood_meridian.telemetry.Query { limit: 10 }).is_empty() && std.sys.Clock.now() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+                let failed = blood_meridian.telemetry.Telemetry.logs(blood_meridian.telemetry.Query { limit: 10 })
+                assert failed.len() == 1 && failed[0].level == "warn" && failed[0].message.contains("serving the built-in list, retrying in 0s")
+                assert !Catalog.current().is_probed()
+                std.sys.Fs.remove(marker) ?? ()
+                while !Catalog.current().is_probed() && std.sys.Clock.now() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+                assert Catalog.current().alias("sonnet") == Option<str>.Some("claude-sonnet-5-6")
+                // After a success the loop ends by itself.
+                std.tasks.Task.join_ok(move task)
+                let logs = blood_meridian.telemetry.Telemetry.logs(blood_meridian.telemetry.Query { limit: 10 })
+                assert logs.len() == 2 && logs[0].level == "info" && logs[0].message.contains("Claude Code 2.1.358 lists 7 models")
+                Pool.shutdown()
+            }
+        }
+    }
+}

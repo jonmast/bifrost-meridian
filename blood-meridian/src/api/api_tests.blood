@@ -1,16 +1,39 @@
 namespace blood_meridian.api
 
 test "the model list's page edges" {
-    let all = list_models(ModelPage { limit: 1000 }, "2026-01-01T00:00:00Z", false)
+    let all = list_models(builtin_models(), ModelPage { limit: 1000 }, "2026-01-01T00:00:00Z", false)
     assert all.data.len() == KNOWN_MODELS.len() && !all.has_more
-    let one = list_models(ModelPage { limit: 0 }, "t", false)
+    let one = list_models(builtin_models(), ModelPage { limit: 0 }, "t", false)
     assert one.data.len() == 1 && one.has_more
-    let last = list_models(ModelPage { after_id: .Some("claude-haiku-4-5") }, "t", false)
+    let last = list_models(builtin_models(), ModelPage { after_id: .Some("claude-haiku-4-5") }, "t", false)
     assert last.data.len() == 0 && !last.has_more && last.last_id.is_none()
-    let first = list_models(ModelPage { before_id: .Some("claude-sonnet-5-6") }, "t", false)
+    let first = list_models(builtin_models(), ModelPage { before_id: .Some("claude-sonnet-5-6") }, "t", false)
     assert first.data.len() == 0 && !first.has_more
-    let between = list_models(ModelPage { after_id: .Some("claude-sonnet-5-6"), before_id: .Some("claude-sonnet-5") }, "t", false)
+    let between = list_models(builtin_models(), ModelPage { after_id: .Some("claude-sonnet-5-6"), before_id: .Some("claude-sonnet-5") }, "t", false)
     assert between.data.len() == 2 && between.first_id == Option<str>.Some("claude-opus-5-6")
+}
+
+test "the served list is the CLI's catalog once probed, else the built-in one" {
+    assert served_models(blood_meridian.cc.ModelCatalog {}) == builtin_models()
+    let c = blood_meridian.cc.ModelCatalog {
+        cli_version: "2.1.358",
+        models: [
+            blood_meridian.cc.CatalogModel { id: "claude-sonnet-5-6", display_name: "Claude Sonnet 5.6", context_window: .Some(1_000_000) },
+            blood_meridian.cc.CatalogModel { id: "claude-opus-5-5", display_name: "" },
+            blood_meridian.cc.CatalogModel { id: "claude-new-1", display_name: "", context_window: .Some(500_000) },
+        ],
+    }
+    let served = served_models(c)
+    assert served == [
+        ListedModel { id: "claude-sonnet-5-6", display_name: "Claude Sonnet 5.6", context_window: 1_000_000 },
+        ListedModel { id: "claude-opus-5-5", display_name: "Claude Opus 5.5", context_window: 200_000 },
+        ListedModel { id: "claude-new-1", display_name: "claude-new-1", context_window: 500_000 },
+    ]
+    let capped = list_models(served, ModelPage {}, "t", true)
+    assert capped.data[0].max_input_tokens == 200_000 && capped.data[2].max_input_tokens == 200_000
+    let page = list_models(served, ModelPage { limit: 1, after_id: .Some("claude-sonnet-5-6") }, "t", false)
+    assert page.data.len() == 1 && page.has_more && page.first_id == Option<str>.Some("claude-opus-5-5")
+    assert index_in(served, "claude-new-1") == Option<u64>.Some(2) && index_in(served, "claude-sonnet-5-5").is_none()
 }
 
 test "every known model id is unique" {
@@ -74,7 +97,24 @@ test "the stream echoes the requested model, hides internal tools and renumbers 
     assert text.contains("\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_b\",\"name\":\"read\"")
     assert text.ends_with("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
     assert t.streamed_tools == 2 && t.content_blocks == 3
-    assert t.usage.input_tokens == Option<u64>.Some(5) && t.usage.cache_read_input_tokens == Option<u64>.Some(100)
+    // The client's usage is the last API message's; the request's total counts both.
+    assert t.usage.input_tokens == Option<u64>.Some(5) && t.usage.cache_read_input_tokens.is_none()
+    let total = t.total_usage()
+    assert total.input_tokens == Option<u64>.Some(8) && total.output_tokens == Option<u64>.Some(13)
+    assert total.cache_read_input_tokens == Option<u64>.Some(100) && total.cache_creation_input_tokens == Option<u64>.Some(20)
+}
+
+test "a streamed request keeps its own usage, not the turn's total" {
+    // A parked tool loop is one CLI turn, so the last request's result sums every request's calls.
+    let result = blood_meridian.cc.ResultMsg { usage: .Some(blood_meridian.cc.Usage { input_tokens: .Some(900), cache_read_input_tokens: .Some(5000) }) }
+    let t = Translator { model: "sonnet" }
+    let _ = feed(mut t, [START])
+    let _ = t.ending(.Done { result: result.clone(), raw: "{}" }, 0)
+    assert t.total_usage().input_tokens == Option<u64>.Some(3) && t.total_usage().cache_read_input_tokens == Option<u64>.Some(100)
+    // With nothing streamed, the result's usage is all there is.
+    let u = Translator { model: "sonnet" }
+    let _ = u.ending(.Done { result, raw: "{}" }, 0)
+    assert u.total_usage().input_tokens == Option<u64>.Some(900)
 }
 
 test "a failure after message_start closes blocks, stops at max_tokens, then sends the error" {

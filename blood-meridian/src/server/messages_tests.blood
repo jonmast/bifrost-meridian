@@ -33,7 +33,7 @@ priv fn e2e_settings(root: str, queue_wait_ms: u64) -> blood_meridian.config.Set
 /// Binds the server, hands its handle to `Bell` and its port to `port`, and serves until
 /// `Bell.shutdown()`.
 priv fn e2e_serve(settings: blood_meridian.config.Settings, workers: http.WorkerPool, port: std.sync.Atomic<u64>)
-    needs { blood_meridian.telemetry.Telemetry, blood_meridian.cc.Pool, Bell, Flights, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.SseHub }
+    needs { blood_meridian.telemetry.Telemetry, blood_meridian.cc.Pool, blood_meridian.cc.Catalog, Bell, Flights, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.SseHub }
 {
     let (srv, handle) = http.BoundServer.bind(server_config(settings)) catch {
         std.sys.IoError { .. } => return,
@@ -51,7 +51,7 @@ priv fn e2e_serve(settings: blood_meridian.config.Settings, workers: http.Worker
 /// everything down. `@inline` keeps `body` on the calling task, so it may assert.
 @inline
 priv fn with_server<R>(settings: blood_meridian.config.Settings, body: (u16) -> R) -> R
-    needs { blood_meridian.telemetry.Telemetry, blood_meridian.cc.Fifo, blood_meridian.cc.Pool, blood_meridian.cc.Wake, Bell, Flights, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    needs { blood_meridian.telemetry.Telemetry, blood_meridian.cc.Fifo, blood_meridian.cc.Pool, blood_meridian.cc.Catalog, blood_meridian.cc.Wake, Bell, Flights, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
     fails { http.WorkerLimitExceeded }
 {
     let workers = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 64, retry_after_secs: .Some(5) }, workers: 8 })?
@@ -369,7 +369,7 @@ test "streaming, JSON, thinking and hidden tool calls, through the real server" 
         let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
         defer dir.close_quiet()
         let root = dir.path()
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 4, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 4, 10_000)), Flights.Memory, blood_meridian.cc.Catalog.Memory, blood_meridian.cc.Fifo } {
             let ok = with_server(e2e_settings(root, 20_000)) { port =>
                 // 1. A streamed text reply.
                 let res = call(port, "POST", "/v1/messages", oc("s-stream"), body_of("claude-opus-4-7", true, [user("say:hello")], ""))
@@ -471,7 +471,7 @@ test "tool calls end the reply and their results continue the same process" {
         let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
         defer dir.close_quiet()
         let root = dir.path()
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Catalog.Memory, blood_meridian.cc.Fifo } {
             let ok = with_server(e2e_settings(root, 20_000)) { port =>
                 // 3. One call: stop_reason tool_use, the client's name, then its result on the same process.
                 let r1 = call(port, "POST", "/v1/messages", ocr("t1", "tool-1"), body_of("opus", true, [user("tools:1")], TOOLS))
@@ -525,7 +525,7 @@ test "every request needs a session, sessions run side by side, and a repeated r
         let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
         defer dir.close_quiet()
         let root = dir.path()
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 3, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 3, 10_000)), Flights.Memory, blood_meridian.cc.Catalog.Memory, blood_meridian.cc.Fifo } {
             let ok = with_server(e2e_settings(root, 20_000)) { port =>
                 // No session id: 400, before any process starts.
                 let none = call(port, "POST", "/v1/messages", [("user-agent", "Anthropic/Python"), ("x-request-id", "missing")], body_of("opus", false, [user("say:x")], ""))
@@ -578,7 +578,7 @@ test "a request that can't get a process within the wait is refused with 503 and
         let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
         defer dir.close_quiet()
         let root = dir.path()
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 1, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 1, 10_000)), Flights.Memory, blood_meridian.cc.Catalog.Memory, blood_meridian.cc.Fifo } {
             let ok = with_server(e2e_settings(root, 1_000)) { port =>
                 let hold = send_req(port, "POST", "/v1/messages", oc("A"), body_of("opus", true, [user("hang")], ""))
                 assert poll_until(5_000) { blood_meridian.cc.Pool.counts().busy == 1 }
@@ -615,7 +615,7 @@ test "a stream waiting for a process answers 200 and pings at once, then is serv
         let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
         defer dir.close_quiet()
         let root = dir.path()
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 1, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 1, 10_000)), Flights.Memory, blood_meridian.cc.Catalog.Memory, blood_meridian.cc.Fifo } {
             let ok = with_server(e2e_settings(root, 20_000)) { port =>
                 let a = send_req(port, "POST", "/v1/messages", oc("A"), body_of("opus", true, [user("sleepy:a")], ""))
                 assert poll_until(5_000) { starts(root) == 1 }
@@ -642,7 +642,7 @@ test "a one-off child turn gives its process back; a repaired tool input still c
         let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
         defer dir.close_quiet()
         let root = dir.path()
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 3, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 3, 10_000)), Flights.Memory, blood_meridian.cc.Catalog.Memory, blood_meridian.cc.Fifo } {
             let ok = with_server(e2e_settings(root, 20_000)) { port =>
                 let first = call(port, "POST", "/v1/messages", oc("G"), body_of("opus", true, [user("say:main")], ""))
                 assert streamed_text(sse(first.body)).starts_with("main from ")
@@ -674,7 +674,7 @@ test "a client that leaves mid-stream cancels its turn and leaves nothing behind
         let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
         defer dir.close_quiet()
         let root = dir.path()
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Catalog.Memory, blood_meridian.cc.Fifo } {
             let ok = with_server(e2e_settings(root, 20_000)) { port =>
                 let fd = send_req(port, "POST", "/v1/messages", ocr("D", "gone"), body_of("opus", true, [user("slow:x")], ""))
                 let head = read_until(fd, "\r\n\r\n", 5_000)
@@ -701,7 +701,7 @@ test "a stalled turn is a 504 before headers and an error frame after them" {
         let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
         defer dir.close_quiet()
         let root = dir.path()
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 1_500)), Flights.Memory, blood_meridian.cc.Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 1_500)), Flights.Memory, blood_meridian.cc.Catalog.Memory, blood_meridian.cc.Fifo } {
             let ok = with_server(e2e_settings(root, 20_000)) { port =>
                 let streamed = call(port, "POST", "/v1/messages", ocr("st1", "stall-s"), body_of("opus", true, [user("hang")], ""))
                 let ev = sse(streamed.body)
@@ -724,7 +724,7 @@ test "rate limits and auth failures reach the client as Meridian reports them" {
         let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
         defer dir.close_quiet()
         let root = dir.path()
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Catalog.Memory, blood_meridian.cc.Fifo } {
             let ok = with_server(e2e_settings(root, 20_000)) { port =>
                 // 9. A rate limit on a stream: HTTP 200 and one error frame with retry_after.
                 let rl = call(port, "POST", "/v1/messages", ocr("rl", "rl-s"), body_of("opus", true, [user("ratelimit")], ""))
@@ -756,7 +756,7 @@ test "bad and huge bodies never stop the server, and a big body parses off the r
         let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
         defer dir.close_quiet()
         let root = dir.path()
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Catalog.Memory, blood_meridian.cc.Fifo } {
             let ok = with_server(e2e_settings(root, 20_000)) { port =>
                 // 13. Malformed, deeply nested and over-limit bodies.
                 let bad = call(port, "POST", "/v1/messages", oc("x"), "{\"messages\":")
@@ -798,7 +798,7 @@ test "a non-streaming client that leaves mid-turn cancels it" {
         let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
         defer dir.close_quiet()
         let root = dir.path()
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Catalog.Memory, blood_meridian.cc.Fifo } {
             let ok = with_server(e2e_settings(root, 20_000)) { port =>
                 let fd = send_req_with(port, "POST", "/v1/messages", ocr("N", "gone-json"), body_of("opus", false, [user("sleepy:late")], ""), false)
                 assert poll_until(5_000) { starts(root) == 1 }
@@ -835,7 +835,7 @@ test "a resumed turn that misses the prompt cache raises Meridian's cache_miss a
         let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
         defer dir.close_quiet()
         let root = dir.path()
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Catalog.Memory, blood_meridian.cc.Fifo } {
             let ok = with_server(e2e_settings(root, 20_000)) { port =>
                 let first = streamed_text(sse(call(port, "POST", "/v1/messages", ocr("C", "c1"), body_of("opus", true, [user("say:a")], "")).body))
                 let history: Vec<str> = [user("say:a"), reply(first), user("say:b")]
@@ -961,7 +961,7 @@ test "waiters on one lane are served in order and hold no permit; the queue is b
         let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
         defer dir.close_quiet()
         let root = dir.path()
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 2, 10_000)), Flights.Memory, blood_meridian.cc.Catalog.Memory, blood_meridian.cc.Fifo } {
             let settings = blood_meridian.config.Settings { max_concurrent: 2, max_queued: 2, ..e2e_settings(root, 20_000) }
             let ok = with_server(settings) { port =>
                 let a = send_req(port, "POST", "/v1/messages", ocr("S", "a"), body_of("opus", true, [user("sleepy:a")], ""))
@@ -1030,7 +1030,7 @@ test "a Hermes conversation's delegates and side calls run on lanes of their own
         let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
         defer dir.close_quiet()
         let root = dir.path()
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 6, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 6, 10_000)), Flights.Memory, blood_meridian.cc.Catalog.Memory, blood_meridian.cc.Fifo } {
             let ok = with_server(e2e_settings(root, 20_000)) { port =>
                 let parent = "$TOOLS${system("You are Hermes.")}"
                 let delegate = system("You are a Hermes subagent.")
@@ -1082,7 +1082,7 @@ test "on a full pool the lane cap takes only idle lanes, and a new conversation 
         defer dir.close_quiet()
         let root = dir.path()
         let pool = blood_meridian.cc.PoolConfig { lanes: 2, ..e2e_pool(root, 2, 10_000) }
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(pool), Flights.Memory, blood_meridian.cc.Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(pool), Flights.Memory, blood_meridian.cc.Catalog.Memory, blood_meridian.cc.Fifo } {
             let ok = with_server(e2e_settings(root, 20_000)) { port =>
                 let p1 = call(port, "POST", "/v1/messages", hermes("L", "p1"), body_of("opus", true, [user("tools:1")], TOOLS))
                 let ids = tool_ids(sse(p1.body))
@@ -1114,7 +1114,7 @@ test "a rewritten history starts a new lane, and the old lane idles out" {
         defer dir.close_quiet()
         let root = dir.path()
         let pool = blood_meridian.cc.PoolConfig { idle_timeout_ns: 5_000_000_000, ..e2e_pool(root, 4, 10_000) }
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(pool), Flights.Memory, blood_meridian.cc.Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(pool), Flights.Memory, blood_meridian.cc.Catalog.Memory, blood_meridian.cc.Fifo } {
             let ok = with_server(e2e_settings(root, 20_000)) { port =>
                 let a = streamed_text(sse(call(port, "POST", "/v1/messages", hermes("K", "k1"), body_of("opus", true, [user("say:a")], "")).body))
                 let old = pid_in(a)
@@ -1145,7 +1145,7 @@ test "two delegates with the same first request take turns once, then each has i
         let dir = std.r#test.TempDir.with_prefix("bm-e2e")?
         defer dir.close_quiet()
         let root = dir.path()
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 4, 10_000)), Flights.Memory, blood_meridian.cc.Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(e2e_pool(root, 4, 10_000)), Flights.Memory, blood_meridian.cc.Catalog.Memory, blood_meridian.cc.Fifo } {
             let ok = with_server(e2e_settings(root, 20_000)) { port =>
                 let delegate = system("You are a Hermes subagent.")
                 let d1 = send_req(port, "POST", "/v1/messages", hermes("Q", "q1"), body_of("opus", true, [user("slow:same")], delegate))
@@ -1210,7 +1210,7 @@ test "an idle process stops after the short timeout, a parked one after its own,
         defer dir.close_quiet()
         let root = dir.path()
         let pool = blood_meridian.cc.PoolConfig { idle_timeout_ns: 1_000_000_000, parked_timeout_ns: 10_000_000_000, ..e2e_pool(root, 4, 10_000) }
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(pool), Flights.Memory, blood_meridian.cc.Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(pool), Flights.Memory, blood_meridian.cc.Catalog.Memory, blood_meridian.cc.Fifo } {
             let ok = with_server(e2e_settings(root, 20_000)) { port =>
                 let p1 = call(port, "POST", "/v1/messages", ocr("P", "park-1"), body_of("opus", true, [user("tools:1")], TOOLS))
                 let ids = tool_ids(sse(p1.body))
@@ -1255,7 +1255,7 @@ test "a process past the memory limit is recycled once its turn ends idle, and i
         let root = dir.path()
         // fake-claude claims 10 MiB resident, or 2 GiB after `fat:`.
         let pool = blood_meridian.cc.PoolConfig { max_rss_kb: 1024 * 1024, proc_root: "$root/profiles/claude/proc", ..e2e_pool(root, 4, 10_000) }
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(pool), Flights.Memory, blood_meridian.cc.Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(pool), Flights.Memory, blood_meridian.cc.Catalog.Memory, blood_meridian.cc.Fifo } {
             let ok = with_server(e2e_settings(root, 20_000)) { port =>
                 // Under the limit: the process stays and continues.
                 let s1 = streamed_text(sse(call(port, "POST", "/v1/messages", hermes("S", "s1"), body_of("opus", true, [user("say:small")], "")).body))
@@ -1289,7 +1289,7 @@ test "a fork from a parked point that the API refuses fails clearly, and the nex
         defer dir.close_quiet()
         let root = dir.path()
         let pool = blood_meridian.cc.PoolConfig { parked_timeout_ns: 1_000_000_000, ..e2e_pool(root, 4, 10_000) }
-        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(pool), Flights.Memory, blood_meridian.cc.Fifo } {
+        provide { std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Stdio.Null, blood_meridian.telemetry.Telemetry.Memory, Bell.Memory, ServerWake, blood_meridian.cc.Pool.Memory(pool), Flights.Memory, blood_meridian.cc.Catalog.Memory, blood_meridian.cc.Fifo } {
             let ok = with_server(e2e_settings(root, 20_000)) { port =>
                 let p1 = call(port, "POST", "/v1/messages", ocr("R", "refuse-1"), body_of("opus", true, [user("refuse:1")], TOOLS))
                 let ids = tool_ids(sse(p1.body))

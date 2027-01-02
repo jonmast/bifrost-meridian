@@ -6,9 +6,7 @@
 #   tags            scripts/check.sh bifrost-tags
 #   plugins         scripts/check.sh plugins
 #   clients         scripts/check.sh client-shared client-plugin pi-extension
-#   node            scripts/check.sh node
 #   gateway         the Gateway image, its smoke test, the chart check and e2e
-#   meridian        the Meridian image and its smoke test
 #   blood-meridian  scripts/check.sh blood-meridian, the image and its smoke test
 #   quota           scripts/check.sh quota and the Quota Service image
 # Changes to CI itself turn every group on, and so does any path no rule
@@ -21,7 +19,7 @@
 #        scripts/ci-changes.sh --all
 set -eu
 
-groups="tags plugins clients node gateway meridian blood-meridian quota"
+groups="tags plugins clients gateway blood-meridian quota"
 on=""
 
 add() {
@@ -47,14 +45,10 @@ pick() {
 		go.work | go.work.sum) add plugins gateway quota ;;
 		scripts/check-drift.sh) add plugins ;;
 		client-shared/* | client-plugin/* | pi-extension/* | package.json | bun.lock) add clients ;;
-		# The chart embeds the retention sweep.
-		charts/bifrost-meridian/files/*) add node gateway ;;
 		Dockerfile | .dockerignore | charts/* | e2e/* | scripts/sonic-purego.sh | scripts/smoke-test.sh | \
 			scripts/check-chart.sh | scripts/bifrost-version.sh)
 			add gateway
 			;;
-		meridian/*) add node meridian ;;
-		scripts/smoke-test-meridian.sh) add meridian ;;
 		blood-meridian/* | scripts/smoke-test-blood-meridian.sh) add blood-meridian ;;
 		quota-service/*) add quota ;;
 		*)

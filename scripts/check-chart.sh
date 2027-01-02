@@ -3,7 +3,7 @@
 # then assert on the render:
 #   - the Gateway runs the image under test
 #   - every Plugin the chart enables exists in that image
-#   - no Secret objects are rendered, and Meridian's PVC is the only volume
+#   - no Secret objects are rendered, and Blood Meridian's PVC is the only volume
 #   - Secret references use the fixed names
 #   - the otel plugin traces to Phoenix as the chart intends
 #   - Virtual Keys are enforced and none are rendered into config.json
@@ -13,13 +13,10 @@
 #     its own host as PUBLIC_URL, and
 #     serves quota.homelab.jonmast.com over TLS: /v1/quota, /v1/usage,
 #     /v1/cache and /healthz with no middleware, everything else behind forward-auth
-#   - both Meridian containers run $MERIDIAN_IMAGE (default: the chart's), our
-#     patched image (ADR 0003)
 #   - the Gateway's anthropic provider and Sextant call the anthropic-upstream
-#     Service, which selects Meridian's pods by default
-#   - rendered again with ci/blood-meridian-values.yaml: Blood Meridian runs
-#     $BLOOD_MERIDIAN_IMAGE (default: the chart's) beside Meridian as described,
-#     anthropic-upstream selects it, and the switch refuses a disabled Upstream
+#     Service, which selects Blood Meridian's pods
+#   - Blood Meridian runs $BLOOD_MERIDIAN_IMAGE (default: the chart's) as
+#     described, with its own Service and PVC
 # Extra values files (e.g. ones enabling Plugins) may follow the image.
 # Needs helm, kubeconform, docker and mikefarah yq v4.
 # Usage: scripts/check-chart.sh <repository:tag> [values.yaml...]
@@ -33,7 +30,6 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 chart="$root/charts/bifrost-meridian"
 secret_names="bifrost-secrets bifrost-postgres-credentials postgres-superuser bifrost-phoenix-key meridian-api-key meridian-claude-token quota-postgres-credentials bifrost-setup-token"
 quota_image=${QUOTA_IMAGE:-}
-meridian_image=${MERIDIAN_IMAGE:-}
 blood_image=${BLOOD_MERIDIAN_IMAGE:-}
 
 for f in "$@"; do
@@ -52,24 +48,18 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 # kubeconform only reads files with a YAML extension.
 out="$tmp/render.yaml"
-blood_out="$tmp/render-blood-meridian.yaml"
 render() {
 	helm template bifrost-meridian "$chart" -n bifrost "$@" \
 		--set bifrost.image.repository="$repo" \
 		--set bifrost.image.tag="$tag" \
 		${quota_image:+--set quota-service.controllers.quota-service.containers.app.image.repository="${quota_image%:*}"} \
 		${quota_image:+--set quota-service.controllers.quota-service.containers.app.image.tag="${quota_image##*:}"} \
-		${meridian_image:+--set meridian.controllers.meridian.containers.app.image.repository="${meridian_image%:*}"} \
-		${meridian_image:+--set meridian.controllers.meridian.containers.app.image.tag="${meridian_image##*:}"} \
-		${meridian_image:+--set meridian.controllers.meridian.containers.retention.image.repository="${meridian_image%:*}"} \
-		${meridian_image:+--set meridian.controllers.meridian.containers.retention.image.tag="${meridian_image##*:}"} \
 		${blood_image:+--set bloodMeridian.controllers.blood-meridian.containers.app.image.repository="${blood_image%:*}"} \
 		${blood_image:+--set bloodMeridian.controllers.blood-meridian.containers.app.image.tag="${blood_image##*:}"}
 }
 render "$@" >"$out"
-render "$@" -f "$chart/ci/blood-meridian-values.yaml" >"$blood_out"
 
-kubeconform -strict -summary "$out" "$blood_out"
+kubeconform -strict -summary "$out"
 
 failed=0
 fail() {
@@ -80,8 +70,8 @@ fail() {
 secrets=$(yq ea -N 'select(.kind == "Secret") | .metadata.name' "$out")
 [ -z "$secrets" ] || fail "chart renders Secret objects: $secrets"
 
-# Meridian's $HOME PVC is the only volume.
-volumes=$(yq ea -N 'select((.kind == "PersistentVolumeClaim" and .metadata.name != "meridian") or .kind == "StatefulSet") | .metadata.name' "$out")
+# Blood Meridian's $HOME PVC is the only volume.
+volumes=$(yq ea -N 'select((.kind == "PersistentVolumeClaim" and .metadata.name != "blood-meridian") or .kind == "StatefulSet") | .metadata.name' "$out")
 [ -z "$volumes" ] || fail "chart renders an unexpected PVC or StatefulSet: $volumes"
 
 deploy='select(.kind == "Deployment" and .metadata.labels["app.kubernetes.io/name"] == "bifrost")'
@@ -237,39 +227,21 @@ if helm template bifrost-meridian "$chart" -n bifrost "$@" \
 	fail "chart renders Sextant's UI Ingress without a forward-auth middleware"
 fi
 
-# Meridian: the app and retention containers both run our patched image.
-mc='select(.kind == "Deployment" and .metadata.labels["app.kubernetes.io/name"] == "meridian") | .spec.template.spec.containers[]'
-for c in app retention; do
-	got=$(yq ea -N "$mc | select(.name == \"$c\") | .image" "$out")
-	[ -z "$meridian_image" ] || [ "$got" = "$meridian_image" ] || fail "Meridian $c image is '$got', want '$meridian_image'"
-	case "$got" in ghcr.io/jonmast/meridian:*) ;; *) fail "Meridian $c image is '$got', want ghcr.io/jonmast/meridian" ;; esac
-done
-
 # The anthropic-upstream Service: the Gateway's anthropic provider and Sextant
-# call it, and anthropicUpstream picks whose pods it selects.
+# call it, and it selects Blood Meridian's pods.
 upstream_url=http://anthropic-upstream:3456
 got=$(echo "$config" | yq -p json '.providers.anthropic.network_config.base_url')
 [ "$got" = "$upstream_url" ] || fail "anthropic base_url is '$got', want $upstream_url"
 got=$(yq ea -N "$qc | .env[] | select(.name == \"MERIDIAN_URL\") | .value" "$out")
 [ "$got" = "$upstream_url" ] || fail "Sextant MERIDIAN_URL is '$got', want $upstream_url"
-service() { yq ea -N -o json -I0 "select(.kind == \"Service\" and .metadata.name == \"$2\") | $3" "$1"; }
-selects() {
-	got=$(service "$1" anthropic-upstream '.spec.selector | sort_keys(.)')
-	want=$(service "$1" "$2" '.spec.selector | sort_keys(.)')
-	[ -n "$want" ] && [ "$got" = "$want" ] || fail "anthropic-upstream selects $got, want the $2 Service's $want ($3)"
-	got=$(service "$1" anthropic-upstream '.spec.type + " " + (.spec.ports[] | (.port | tostring) + ":" + (.targetPort | tostring))')
-	[ "$got" = '"ClusterIP 3456:3456"' ] || fail "anthropic-upstream is $got, want ClusterIP 3456:3456 ($3)"
-}
-selects "$out" meridian default
+service() { yq ea -N -o json -I0 "select(.kind == \"Service\" and .metadata.name == \"$1\") | $2" "$out"; }
+got=$(service anthropic-upstream '.spec.selector | sort_keys(.)')
+want=$(service blood-meridian '.spec.selector | sort_keys(.)')
+[ -n "$want" ] && [ "$got" = "$want" ] || fail "anthropic-upstream selects $got, want the blood-meridian Service's $want"
+got=$(service anthropic-upstream '.spec.type + " " + (.spec.ports[] | (.port | tostring) + ":" + (.targetPort | tostring))')
+[ "$got" = '"ClusterIP 3456:3456"' ] || fail "anthropic-upstream is $got, want ClusterIP 3456:3456"
 
-# Blood Meridian, rendered with ci/blood-meridian-values.yaml: beside Meridian,
-# with its own Service and PVC, and anthropic-upstream selecting it.
-got=$(yq ea -N 'select(.kind == "Secret") | .metadata.name' "$blood_out")
-[ -z "$got" ] || fail "chart renders Secret objects with Blood Meridian: $got"
-got=$(yq -N 'select(.kind == "PersistentVolumeClaim" or .kind == "StatefulSet") | .kind + "/" + .metadata.name' "$blood_out" | sort | tr '\n' ' ')
-[ "$got" = "PersistentVolumeClaim/blood-meridian PersistentVolumeClaim/meridian " ] || fail "volumes with Blood Meridian are '$got', want the blood-meridian and meridian PVCs"
-[ -n "$(yq ea -N 'select(.kind == "Deployment" and .metadata.name == "meridian") | .metadata.name' "$blood_out")" ] || fail "Meridian doesn't render beside Blood Meridian"
-selects "$blood_out" blood-meridian "with ci/blood-meridian-values.yaml"
+# Blood Meridian, with its own Service and PVC.
 bd='select(.kind == "Deployment" and .metadata.name == "blood-meridian") | .spec'
 bc="$bd | .template.spec.containers[0]"
 for pair in \
@@ -287,39 +259,33 @@ for pair in \
 	'.template.spec.volumes[] | .name + "=" + .persistentVolumeClaim.claimName:home=blood-meridian'; do
 	path=${pair%%:*}
 	want=${pair#*:}
-	got=$(yq ea -N "$bd | $path" "$blood_out")
+	got=$(yq ea -N "$bd | $path" "$out")
 	[ "$got" = "$want" ] || fail "Blood Meridian $path is '$got', want '$want'"
 done
-got=$(yq ea -N "$bd | .template.spec.terminationGracePeriodSeconds" "$blood_out")
+got=$(yq ea -N "$bd | .template.spec.terminationGracePeriodSeconds" "$out")
 case "$got" in '' | *[!0-9]*) got=0 ;; esac
 [ "$got" -gt 30 ] || fail "Blood Meridian terminationGracePeriodSeconds is $got, want more than its 30 s drain"
-got=$(yq ea -N "$bc | .image" "$blood_out")
+got=$(yq ea -N "$bc | .image" "$out")
 [ -z "$blood_image" ] || [ "$got" = "$blood_image" ] || fail "Blood Meridian image is '$got', want '$blood_image'"
 case "$got" in ghcr.io/jonmast/blood-meridian:*) ;; *) fail "Blood Meridian image is '$got', want ghcr.io/jonmast/blood-meridian" ;; esac
 for pair in MERIDIAN_CLAUDE_TOKEN:meridian-claude-token MERIDIAN_API_KEY:meridian-api-key; do
 	var=${pair%%:*}
 	want=${pair#*:}
-	got=$(yq ea -N "$bc | .env[] | select(.name == \"$var\") | .valueFrom.secretKeyRef.name" "$blood_out")
+	got=$(yq ea -N "$bc | .env[] | select(.name == \"$var\") | .valueFrom.secretKeyRef.name" "$out")
 	[ "$got" = "$want" ] || fail "Blood Meridian $var comes from '$got', want Secret $want"
 done
 # Compared, never printed: the value only names $(MERIDIAN_CLAUDE_TOKEN), but stay safe.
-profiles() { yq ea -N "$1 | .env[] | select(.name == \"MERIDIAN_PROFILES\") | .value" "$blood_out"; }
-[ -n "$(profiles "$bc")" ] && [ "$(profiles "$bc")" = "$(profiles "$mc | select(.name == \"app\")")" ] ||
-	fail "Blood Meridian MERIDIAN_PROFILES differs from Meridian's"
-got=$(yq ea -N "$bc | .env[] | select(.name == \"MERIDIAN_RETENTION_DAYS\") | .value" "$blood_out")
+got=$(yq ea -N "$bc | .env[] | select(.name == \"MERIDIAN_PROFILES\") | .value" "$out")
+[ "$got" = '[{"id":"claude","oauthToken":"$(MERIDIAN_CLAUDE_TOKEN)"}]' ] ||
+	fail "Blood Meridian MERIDIAN_PROFILES isn't the setup-token profile"
+got=$(yq ea -N "$bc | .env[] | select(.name == \"MERIDIAN_RETENTION_DAYS\") | .value" "$out")
 [ "$got" = "30" ] || fail "Blood Meridian MERIDIAN_RETENTION_DAYS is '$got', want 30"
-got=$(yq ea -N "$bc | .env[] | select(.name == \"MERIDIAN_PLUGINS\") | .name" "$blood_out")
+got=$(yq ea -N "$bc | .env[] | select(.name == \"MERIDIAN_PLUGINS\") | .name" "$out")
 [ -z "$got" ] || fail "Blood Meridian sets MERIDIAN_PLUGINS, which it doesn't support"
-got=$(yq ea -N 'select(.kind == "PersistentVolumeClaim" and .metadata.name == "blood-meridian") | .spec.accessModes[0] + " " + .spec.resources.requests.storage' "$blood_out")
+got=$(yq ea -N 'select(.kind == "PersistentVolumeClaim" and .metadata.name == "blood-meridian") | .spec.accessModes[0] + " " + .spec.resources.requests.storage' "$out")
 [ "$got" = "ReadWriteOnce 1Gi" ] || fail "Blood Meridian PVC is '$got', want ReadWriteOnce 1Gi"
-got=$(service "$blood_out" blood-meridian '.spec.type + " " + (.spec.ports[] | .port | tostring)')
+got=$(service blood-meridian '.spec.type + " " + (.spec.ports[] | .port | tostring)')
 [ "$got" = '"ClusterIP 3456"' ] || fail "blood-meridian Service is $got, want ClusterIP on 3456"
-if err=$(render "$@" --set anthropicUpstream=bloodMeridian 2>&1 >/dev/null); then
-	fail "chart renders anthropicUpstream=bloodMeridian with Blood Meridian disabled"
-else
-	echo "$err" | grep -q "bloodMeridian.enabled is false" || fail "anthropicUpstream=bloodMeridian without Blood Meridian fails with: $err"
-fi
-
 plugins=$(echo "$config" | yq -p json '.plugins // [] | .[] | select(.enabled) | .path // ""')
 for path in $plugins; do
 	docker run --rm --entrypoint test "$image" -f "$path" ||

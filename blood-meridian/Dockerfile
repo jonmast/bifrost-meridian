@@ -20,11 +20,11 @@ COPY src/ ./src/
 ENV BLOOD_CPU=generic
 RUN blood build blood_meridian.main -o /out/blood-meridian
 
-# The Claude Code CLI, a self-contained binary from npm's linux-x64 package. 2.1.322 is what the
-# Meridian image runs today.
+# The Claude Code CLI, a self-contained binary from npm's linux-x64 package. Its version decides
+# which models `/v1/models` lists.
 FROM tools AS claude
-ARG CLAUDE_CODE_VERSION=2.1.322
-ARG CLAUDE_CODE_SHA256=3cc175d82980c20ab66057d345bd2d913244f8cf1791d10722a1225214b57219
+ARG CLAUDE_CODE_VERSION=2.1.358
+ARG CLAUDE_CODE_SHA256=2da49c7c61ec87f27789f9f2e0cbd40b39a1dffa156f10df74c3e674cd83368a
 RUN curl -fsSL --retry 3 -o /tmp/claude.tgz \
       "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-${CLAUDE_CODE_VERSION}.tgz" \
  && echo "${CLAUDE_CODE_SHA256}  /tmp/claude.tgz" | sha256sum -c - \

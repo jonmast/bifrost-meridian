@@ -1,0 +1,158 @@
+/// The models the Claude Code CLI itself offers, as its `initialize` answer lists them and
+/// `get_context_usage` sizes them after a `set_model`. `/v1/models`, the tier defaults and the
+/// context windows read this catalog once a probe has filled it, and the built-in list until then.
+namespace blood_meridian.cc
+
+/// The context window a listed model without a measured one is given.
+pub const CATALOG_DEFAULT_WINDOW: u64 = 200_000
+/// The CLI's tier aliases, and the `ANTHROPIC_DEFAULT_<TIER>_MODEL` each sets.
+pub const TIER_ALIASES: [(str, str); 4] = [("opus", "OPUS"), ("sonnet", "SONNET"), ("haiku", "HAIKU"), ("fable", "FABLE")]
+
+/// One row of `initialize`'s `models`.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct CliModel {
+    /// What `--model` / `set_model` takes: `default`, an alias (`sonnet`) or an id.
+    pub value: str = "",
+    pub resolved_model: str = "",
+    pub display_name: str = "",
+}
+
+/// The parts of `initialize`'s answer the catalog reads.
+@derive(std.Json, Eq, Show)
+pub struct CliInit {
+    pub claude_code_version: str = "",
+    pub models: Vec<CliModel> = [],
+}
+
+@derive(std.Json, Copy)
+@std.Json(rename_all: "camelCase")
+priv struct ContextUsageIn {
+    raw_max_tokens: Option<u64> = .None,
+}
+
+/// `initialize`'s answer (the control response's `response`).
+pub fn decode_cli_init(response: str) -> CliInit fails { std.json.Bad } {
+    std.json.decode<CliInit>(response)?
+}
+
+/// `get_context_usage`'s `rawMaxTokens`, when the answer has a positive one.
+pub fn decode_context_window(response: str) -> Option<u64> {
+    let usage = (try std.json.decode<ContextUsageIn>(response)).ok()?
+    let n = usage.raw_max_tokens?
+    if n == 0 { .None } else { .Some(n) }
+}
+
+@derive(Eq, Show)
+pub struct CatalogModel {
+    pub id: str,
+    pub display_name: str,
+    /// `rawMaxTokens` after `set_model` to this model; `.None` when it couldn't be measured.
+    pub context_window: Option<u64> = .None,
+}
+
+/// What the CLI reported. Empty (`ModelCatalog {}`) until a probe succeeds: every reader then
+/// falls back to the built-in list and rules.
+@derive(Eq, Show)
+pub struct ModelCatalog {
+    pub cli_version: str = "",
+    /// Distinct model ids, in the CLI's order.
+    pub models: Vec<CatalogModel> = [],
+    /// Each alias row's value and the id it resolves to (`sonnet` -> `claude-sonnet-5-6`).
+    pub aliases: Vec<(str, str)> = [],
+}
+
+pub fn ModelCatalog.is_probed(c: ModelCatalog) -> bool {
+    !c.models.is_empty()
+}
+
+/// The id an alias (`opus`, `sonnet`...) resolves to, when the CLI listed it.
+pub fn ModelCatalog.alias(c: ModelCatalog, alias: str) -> Option<str> {
+    for (a, id) in c.aliases {
+        if a == alias { return .Some(id.clone()) }
+    }
+    .None
+}
+
+/// The measured context window of `id`, when known.
+pub fn ModelCatalog.window(c: ModelCatalog, id: str) -> Option<u64> {
+    for m in c.models {
+        if m.id == id { return m.context_window }
+    }
+    .None
+}
+
+/// `ANTHROPIC_DEFAULT_<TIER>_MODEL` for each tier whose alias the CLI listed.
+pub fn ModelCatalog.tier_models(c: ModelCatalog) -> Vec<ModelPin> {
+    let out: Vec<ModelPin> = []
+    for (alias, tier) in TIER_ALIASES {
+        if c.alias(alias) is .Some(id) { out.push(ModelPin { tier: tier.clone(), id }) }
+    }
+    out
+}
+
+/// `id` without a trailing `[1m]`.
+pub fn strip_1m(id: str) -> str {
+    if id.ends_with("[1m]") { id[0..id.len() - 4].clone() } else { id.clone() }
+}
+
+/// An alias row: its value isn't the id it resolves to.
+pub fn CliModel.is_alias(m: CliModel) -> bool {
+    strip_1m(m.value) != strip_1m(m.resolved_model)
+}
+
+/// The rows worth a `set_model`: not `default`, not a `[1m]` variant, with a value.
+pub fn CliModel.probed(m: CliModel) -> bool {
+    !m.value.is_empty() && m.value != "default" && !m.value.ends_with("[1m]") && !m.resolved_model.is_empty()
+}
+
+/// The catalog from `initialize`'s rows and the windows measured for row values. `default` is
+/// skipped; ids are distinct, in first-seen order; a model's name comes from its own row
+/// (`value == id`) when there is one, since an alias row may name the alias instead; the first
+/// measured window of an id wins.
+pub fn build_catalog(init: CliInit, windows: [(str, u64)]) -> ModelCatalog {
+    let c = ModelCatalog { cli_version: init.claude_code_version.clone() }
+    for row in init.models {
+        if row.value.is_empty() || row.value == "default" { continue }
+        let id = strip_1m(row.resolved_model.trim())
+        if id.is_empty() { continue }
+        let window: Option<u64> = .None
+        for (v, w) in windows {
+            if v == row.value { window = .Some(w) }
+        }
+        let own = !row.is_alias()
+        if !own && c.alias(row.value).is_none() {
+            c.aliases.push((row.value.clone(), id.clone()))
+        }
+        let found = false
+        for m in mut c.models {
+            if m.id != id { continue }
+            found = true
+            if own && !row.display_name.is_empty() { m.display_name = row.display_name.clone() }
+            if m.context_window.is_none() { m.context_window = window }
+        }
+        if !found {
+            c.models.push(CatalogModel { id: id.clone(), display_name: row.display_name.clone(), context_window: window })
+        }
+    }
+    c
+}
+
+/// The catalog the server answers from, shared by the HTTP side and the probe task.
+pub shareable service Catalog {
+    /// What the CLI reported, or an empty catalog before a probe succeeded.
+    fn current() -> ModelCatalog
+    fn set(move c: ModelCatalog)
+}
+
+pub layer Catalog.Memory: Catalog {
+    let cell: std.sync.Mutex<ModelCatalog> = std.sync.Mutex.new(ModelCatalog {})
+
+    fn current() -> ModelCatalog {
+        cell.with { mut c => c.clone() }
+    }
+
+    fn set(move c: ModelCatalog) {
+        cell.with { mut cur => { let _ = std.mem.replace(mut cur, c.clone()) } }
+    }
+}

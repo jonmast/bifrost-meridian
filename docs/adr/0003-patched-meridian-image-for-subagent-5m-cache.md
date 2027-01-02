@@ -1,6 +1,6 @@
 # Patched Meridian image so subagents use a 5m prompt cache
 
-Carried over by [ADR 0010](0010-blood-meridian-one-claude-code-process-per-session.md): Blood Meridian applies the same rule when it starts a subagent or compaction Session's process. This ADR stands for Meridian while it runs.
+_Superseded: the stack no longer builds or deploys Meridian, and `meridian/` is gone. Blood Meridian serves every Claude request ([ADR 0010](0010-blood-meridian-one-claude-code-process-per-session.md)) and applies the same rule when it starts a subagent or compaction Session's process. Kept as history._
 
 The chart runs our own Meridian image, `ghcr.io/jonmast/meridian`, instead of upstream's. It is upstream's pinned `ghcr.io/rynfar/meridian` image with one line of its bundled server patched at build time (`meridian/`): when a request is a subagent (`x-meridian-source: subagent-*` or `x-opencode-agent-mode: subagent`, Meridian's own `isSubagentRequest`), the Claude Code CLI process it starts gets `CLAUDE_CODE_PROMPT_CACHE_TTL=5m`. Main-thread requests are untouched and keep the CLI's default, a 1h TTL on a subscription. Without the patch every OpenCode subagent request also writes the cache at 1h, at 2x base input instead of 1.25x, although its turns come seconds apart and a 5m cache stays warm for the whole tool loop.
 

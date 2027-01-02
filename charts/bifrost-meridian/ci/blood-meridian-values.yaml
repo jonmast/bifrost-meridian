@@ -1,4 +1,0 @@
-# CI only: run Blood Meridian beside Meridian and point the Gateway at it.
-bloodMeridian:
-  enabled: true
-anthropicUpstream: bloodMeridian

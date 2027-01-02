@@ -69,7 +69,7 @@ bifrost:
       # listed ones to the Upstream under their bare names. Covers every
       # header the Upstreams rely on (spec #22). Bifrost doesn't apply it to
       # /anthropic_passthrough, which forwards all non-credential client
-      # headers to Meridian; that is intended (#65).
+      # headers to Blood Meridian; that is intended (#65).
       headerFilterConfig:
         allowlist:
           # OpenCode session headers: Go needs x-opencode-session for sticky
@@ -78,7 +78,7 @@ bifrost:
           - x-opencode-request
           - x-opencode-client
           - x-opencode-project
-          # Meridian's client-adapter detection and session resume.
+          # Blood Meridian's client-adapter detection and session keys.
           - user-agent
           - x-meridian-agent
           - anthropic-beta
@@ -140,7 +140,7 @@ bifrost:
             models: ["*"]
             weight: 1
       # Anthropic's API on a pay-per-token key, served as anthropic-api/<model>.
-      # Meridian keeps the built-in anthropic slot and /anthropic_passthrough.
+      # Blood Meridian keeps the built-in anthropic slot and /anthropic_passthrough.
       anthropic-api:
         keys:
           - name: anthropic-api
@@ -152,9 +152,9 @@ bifrost:
           default_request_timeout_in_seconds: 600
         custom_provider_config:
           base_provider_type: anthropic
-      # The Claude-subscription Upstream (Meridian, or Blood Meridian: see
-      # anthropicUpstream) takes the anthropic slot. Clients reach it through
-      # /anthropic_passthrough with unprefixed Claude model IDs.
+      # The Claude-subscription Upstream (Blood Meridian) takes the anthropic
+      # slot. Clients reach it through /anthropic_passthrough with unprefixed
+      # Claude model IDs.
       anthropic:
         keys:
           - name: meridian
@@ -162,8 +162,7 @@ bifrost:
             models: ["*"]
             weight: 1
         network_config:
-          # The anthropic-upstream Service, which anthropicUpstream points at
-          # Meridian or Blood Meridian.
+          # The anthropic-upstream Service, which selects Blood Meridian's pods.
           base_url: http://anthropic-upstream:3456
           # A ClusterIP Service; without this the Gateway returns a bare 502.
           allow_private_network: true
@@ -262,137 +261,13 @@ bifrost:
       existingSecret: bifrost-postgres-credentials
       passwordKey: password
 
-# Meridian: the Claude-subscription Upstream, passed to bjw-s app-template.
-# ClusterIP only and never client-facing: http://meridian:3456, and the
-# Gateway's http://anthropic-upstream:3456 while anthropicUpstream is
-# `meridian`. Every resource is named `meridian`.
-meridian:
-  enabled: true
-  global:
-    fullnameOverride: meridian
-    nameOverride: meridian
-
-  defaultPodOptions:
-    securityContext:
-      runAsUser: 1000
-      runAsGroup: 1000
-      runAsNonRoot: true
-      fsGroup: 1000
-      fsGroupChangePolicy: OnRootMismatch
-
-  controllers:
-    meridian:
-      type: deployment
-      replicas: 1
-      # One RWO volume: the old pod must stop before the new one mounts it.
-      strategy: Recreate
-      containers:
-        app:
-          # Built from meridian/ (ADR 0003). Stamped with the release version
-          # and digest at release time.
-          image: &meridianImage
-            repository: ghcr.io/jonmast/meridian
-            tag: dev
-          env:
-            - name: MERIDIAN_CLAUDE_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: meridian-claude-token
-                  key: token
-            # One setup-token profile. Kubernetes expands $(MERIDIAN_CLAUDE_TOKEN).
-            - name: MERIDIAN_PROFILES
-              value: '[{"id":"claude","oauthToken":"$(MERIDIAN_CLAUDE_TOKEN)"}]'
-            - name: MERIDIAN_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: meridian-api-key
-                  key: api-key
-            # Stable session-lock identity across restarts (one instance).
-            - name: MERIDIAN_HOST_ID
-              value: meridian
-            # Don't append a "Files changed:" summary to Pi (and other
-            # file-tracking adapters') final responses. Any non-empty value.
-            - name: MERIDIAN_NO_FILE_CHANGES
-              value: "1"
-            # Official Meridian plugins: strip the harness's identifying prompt
-            # fingerprints before Claude sees them (opencode / pi adapters, and
-            # Hermes Agent's tool identifiers on any adapter).
-            # The image entrypoint `npm install`s them into the PVC-backed
-            # config dir on every start, so Meridian needs npm-registry egress.
-            - name: MERIDIAN_PLUGINS
-              value: "@rynfar/meridian-plugin-opencode-scrub@0.3.0,@rynfar/meridian-plugin-pi-scrub@0.2.3,@rynfar/meridian-plugin-hermes-scrub@0.2.0"
-          ports:
-            - name: http
-              containerPort: 3456
-          probes:
-            liveness:
-              enabled: true
-              custom: true
-              spec:
-                httpGet:
-                  path: /health
-                  port: 3456
-            readiness:
-              enabled: true
-              custom: true
-              spec:
-                httpGet:
-                  path: /health
-                  port: 3456
-        # In-pod retention sweep: deletes SDK transcripts and session-map
-        # entries older than 30 days. Not a CronJob: the volume is RWO.
-        retention:
-          image: *meridianImage
-          command: ["node", "/retention/meridian-retention.mjs", "--loop"]
-          env:
-            - name: HOME
-              value: /home/claude
-            - name: MERIDIAN_RETENTION_DAYS
-              value: "30"
-          resources:
-            requests:
-              cpu: 5m
-              memory: 32Mi
-
-  service:
-    meridian:
-      controller: meridian
-      type: ClusterIP
-      ports:
-        http:
-          port: 3456
-
-  persistence:
-    # $HOME: .claude, .config/meridian and .cache/meridian. Deleted with the release.
-    home:
-      type: persistentVolumeClaim
-      accessMode: ReadWriteOnce
-      size: 1Gi
-      # Site: storage class ("" uses the cluster default).
-      storageClass: ""
-      globalMounts:
-        - path: /home/claude
-    retention:
-      type: configMap
-      name: meridian-retention
-      advancedMounts:
-        meridian:
-          retention:
-            - path: /retention
-              readOnly: true
-
-# Which Upstream serves the Gateway's anthropic provider: `meridian` or
-# `bloodMeridian` (needs bloodMeridian.enabled). The Gateway calls the
-# `anthropic-upstream` Service, whose selector this sets, so switching back is
-# this one value. Both Upstreams keep running.
-anthropicUpstream: meridian
-
-# Blood Meridian: the Blood reimplementation of Meridian (blood-meridian/), one
-# Claude Code process per session. Off by default; runs beside Meridian with
-# its own Service (http://blood-meridian:3456) and PVC. Every resource is named
-# `blood-meridian`. Retention is built in, so there is no sidecar.
+# Blood Meridian (blood-meridian/): the Claude-subscription Upstream, passed to
+# bjw-s app-template, one Claude Code process per session. ClusterIP only and
+# never client-facing: http://blood-meridian:3456, and the Gateway's
+# http://anthropic-upstream:3456. Every resource is named `blood-meridian`.
+# Retention is built in, so there is no sidecar.
 bloodMeridian:
-  enabled: false
+  enabled: true
   global:
     fullnameOverride: blood-meridian
     nameOverride: blood-meridian
@@ -426,7 +301,7 @@ bloodMeridian:
                 secretKeyRef:
                   name: meridian-claude-token
                   key: token
-            # Meridian's one setup-token profile. Kubernetes expands $(MERIDIAN_CLAUDE_TOKEN).
+            # One setup-token profile. Kubernetes expands $(MERIDIAN_CLAUDE_TOKEN).
             - name: MERIDIAN_PROFILES
               value: '[{"id":"claude","oauthToken":"$(MERIDIAN_CLAUDE_TOKEN)"}]'
             - name: MERIDIAN_API_KEY
@@ -563,7 +438,7 @@ quota-service:
                 secretKeyRef:
                   name: quota-postgres-credentials
                   key: password
-            # Telemetry comes from whichever Upstream anthropicUpstream picks.
+            # Telemetry comes from Blood Meridian.
             MERIDIAN_URL: http://anthropic-upstream:3456
             MERIDIAN_API_KEY:
               valueFrom:
