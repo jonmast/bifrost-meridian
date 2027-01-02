@@ -79,7 +79,7 @@ func ConfigFromEnv() (Config, error) {
 	cfg := Config{
 		ListenAddr:     getenv("LISTEN_ADDR", ":8080"),
 		DatabaseURL:    os.Getenv("DATABASE_URL"),
-		MeridianURL:    getenv("MERIDIAN_URL", "http://meridian:3456"),
+		MeridianURL:    getenv("MERIDIAN_URL", "http://anthropic-upstream:3456"),
 		MeridianAPIKey: os.Getenv("MERIDIAN_API_KEY"),
 		PollInterval:   5 * time.Minute,
 
