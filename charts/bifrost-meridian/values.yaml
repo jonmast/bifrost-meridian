@@ -309,6 +309,12 @@ bloodMeridian:
                 secretKeyRef:
                   name: meridian-api-key
                   key: api-key
+            # Anthropic Models API for the model catalog (same key as Bifrost's anthropic-api provider).
+            - name: MERIDIAN_MODELS_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: bifrost-secrets
+                  key: anthropic_api_key
             # Built-in sweep of transcripts and saved fork points.
             - name: MERIDIAN_RETENTION_DAYS
               value: "30"

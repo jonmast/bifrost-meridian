@@ -173,10 +173,13 @@ func TestChartRendersBloodMeridian(t *testing.T) {
 	}
 
 	env := containerEnv(app)
-	for name, secret := range map[string]string{"MERIDIAN_CLAUDE_TOKEN": "meridian-claude-token", "MERIDIAN_API_KEY": "meridian-api-key"} {
+	for name, secret := range map[string]string{"MERIDIAN_CLAUDE_TOKEN": "meridian-claude-token", "MERIDIAN_API_KEY": "meridian-api-key", "MERIDIAN_MODELS_API_KEY": "bifrost-secrets"} {
 		if got := dig(env[name], "valueFrom", "secretKeyRef", "name"); got != secret {
 			t.Errorf("%s comes from Secret %v, want %s", name, got, secret)
 		}
+	}
+	if got := dig(env["MERIDIAN_MODELS_API_KEY"], "valueFrom", "secretKeyRef", "key"); got != "anthropic_api_key" {
+		t.Errorf("MERIDIAN_MODELS_API_KEY comes from key %v, want anthropic_api_key", got)
 	}
 	if v := dig(env["MERIDIAN_PROFILES"], "value"); v != `[{"id":"claude","oauthToken":"$(MERIDIAN_CLAUDE_TOKEN)"}]` {
 		t.Errorf("MERIDIAN_PROFILES = %v, want a setup-token profile from MERIDIAN_CLAUDE_TOKEN", v)
