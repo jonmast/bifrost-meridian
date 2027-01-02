@@ -8,16 +8,15 @@ Self-hosted LLM gateway stack: a client-facing gateway, with a Claude-subscripti
 Bifrost, the single client-facing LLM API endpoint. Clients talk only to the Gateway.
 _Avoid_: proxy, router
 
-**Meridian**:
-The bridge that exposes a Claude subscription as an Anthropic/OpenAI-compatible API. It is an **Upstream** of the Gateway, not a client entry point.
-_Avoid_: Claude proxy, CC gateway
-
 **Blood Meridian**:
-Our reimplementation of **Meridian** in Blood, which keeps one Claude Code process per **Session**. It is the same kind of **Upstream**; at any time either it or Meridian serves the Gateway's Claude requests, never both.
-_Avoid_: Meridian 2, the Blood port
+The bridge that exposes a Claude subscription as an Anthropic-compatible API, keeping one Claude Code process per **Session**. It is the Gateway's one Claude-subscription **Upstream**, not a client entry point. Written in Blood as a reimplementation of **Meridian**, which it replaced.
+_Avoid_: Claude proxy, CC gateway, Meridian 2, the Blood port
+
+**Meridian**:
+The open-source Node bridge (rynfar/meridian) this stack ran as its Claude-subscription **Upstream** before **Blood Meridian**. It is no longer deployed. Its name lives on in the `MERIDIAN_*` settings, the `x-meridian-*` headers and the `meridian-*` Secrets, which Blood Meridian kept.
 
 **Upstream**:
-A provider the Gateway forwards requests to (Meridian or Blood Meridian, or a direct vendor API).
+A provider the Gateway forwards requests to (Blood Meridian, or a direct vendor API).
 
 **Virtual Key**:
 The Gateway's credential for one user's client, or for one user's client on one machine when the Gateway creates it on a Pocket ID sign-in. The Gateway mints and owns it; it is not an Upstream's key. Clients present a Virtual Key or a Pocket ID token, which the Gateway swaps for the Virtual Key of that user, client and machine, so the Gateway attributes every request to a Virtual Key.
@@ -40,15 +39,15 @@ An Upstream's own usage allowance for our subscription (e.g. Claude 5h/7d window
 _Avoid_: budget, rate limit (those are Gateway governance)
 
 **Claude Login**:
-The full Claude account sign-in that the **Telemetry Hub** holds only to read Claude **Quota**. It renews itself, but it expires on a fixed date, so someone has to sign in again every few weeks. It is distinct from Meridian's setup-token, which serves inference and never expires that way.
+The full Claude account sign-in that the **Telemetry Hub** holds only to read Claude **Quota**. It renews itself, but it expires on a fixed date, so someone has to sign in again every few weeks. It is distinct from Blood Meridian's setup-token, which serves inference and never expires that way.
 _Avoid_: usage login, credentials file
 
 **Telemetry Hub**:
-Sextant, the standalone service that keeps history the Gateway and Upstreams don't: each Upstream's **Quota** with projected exhaustion, and every request joined across the Gateway and Meridian (or Blood Meridian).
+Sextant, the standalone service that keeps history the Gateway and Upstreams don't: each Upstream's **Quota** with projected exhaustion, and every request joined across the Gateway and Blood Meridian.
 _Avoid_: Quota Service (its old name), quota plugin
 
 **Session**:
-A client's conversation, identified by the client's own session ID (an OpenCode session). A subagent runs in its own Session, linked to the Session that spawned it. Some clients (Hermes, Claude Code) send one Session ID for a conversation together with its subagents and side calls; Blood Meridian runs each conversation within it on its own **Lane**. Not Meridian's or Blood Meridian's internal Claude Code session.
+A client's conversation, identified by the client's own session ID (an OpenCode session). A subagent runs in its own Session, linked to the Session that spawned it. Some clients (Hermes, Claude Code) send one Session ID for a conversation together with its subagents and side calls; Blood Meridian runs each conversation within it on its own **Lane**. Not Blood Meridian's internal Claude Code session.
 _Avoid_: conversation, thread
 
 **Lane**:

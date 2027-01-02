@@ -10,8 +10,7 @@ Gateway image: Bifrost (the `bifrost/` submodule, pinned at a stable `transports
 - `go.work`: joins `bifrost/transports` and `plugins`.
 - `charts/bifrost-meridian/`: the umbrella chart. See its README for values and required Secrets.
 - `quota-service/`: the Quota Service, a separate Go module deliberately outside `go.work`, with its own `Dockerfile` (`ghcr.io/jonmast/quota-service`). See `quota-service/README.md`.
-- `meridian/`: the Meridian image (`ghcr.io/jonmast/meridian`): upstream's pinned image plus `patch-subagent-cache-ttl.mjs`, which gives subagent and compaction requests a 5m prompt cache TTL (ADR 0003). When a Meridian bump moves the patched line, the image build fails; update the anchor in the script. Upstream registers tools Pi adds mid-conversation by value since 1.101.0, so that patch was dropped.
-- `blood-meridian/`: Blood Meridian, a reimplementation of the Meridian Upstream in [Blood](https://github.com/anomalyco/blood), with its own `Dockerfile` (`ghcr.io/jonmast/blood-meridian`). The chart can run it beside Meridian, off by default (see the chart README). See `blood-meridian/README.md`.
+- `blood-meridian/`: Blood Meridian, the Claude-subscription Upstream: a reimplementation of Meridian in [Blood](https://github.com/anomalyco/blood), with its own `Dockerfile` (`ghcr.io/jonmast/blood-meridian`). It replaced the Node Meridian image, which the stack no longer builds or deploys. See `blood-meridian/README.md`.
 - `Dockerfile`: Bifrost's transports Dockerfile, linked dynamically so it can load Plugins.
 - `client-plugin/`: the OpenCode Client Plugin (TS/Bun). See `client-plugin/README.md` to install and configure it.
 - `pi-extension/`: the Pi extension, the Client Plugin for Pi (TS/Bun). See `pi-extension/README.md` to install and configure it.
@@ -27,7 +26,7 @@ Create `plugins/<name>/main.go` (a `main` package; `GetName()` must return `<nam
 
 **What CI runs.** `ci.yml` runs on PRs and on `workflow_dispatch`, not on merges to `main`. A PR runs only the checks its files need: `scripts/ci-changes.sh` maps each path to checks, and changes to a workflow, `scripts/check.sh` or a path with no rule run them all. A docs-only PR (`*.md`, `docs/`) runs nothing. A new push to a PR cancels its running checks. Dispatching CI (as `bump-bifrost.yml` does) and every release run every check. When you add a file a check reads, add its rule to `scripts/ci-changes.sh` and a case to `scripts/ci-changes.test.sh`.
 
-**Caches.** Image builds cache their layers in the GitHub Actions cache, one scope per image (`gateway`, `quota-service`, `blood-meridian`; Meridian has none). A PR or tag run reads its own caches and `main`'s, and nothing else reads what it writes, so `main-cache.yml` writes `main`'s copies when a push to `main` changes their inputs:
+**Caches.** Image builds cache their layers in the GitHub Actions cache, one scope per image (`gateway`, `quota-service`, `blood-meridian`). A PR or tag run reads its own caches and `main`'s, and nothing else reads what it writes, so `main-cache.yml` writes `main`'s copies when a push to `main` changes their inputs:
 
 - the `gateway` image layers (`Dockerfile`, `.dockerignore`, `bifrost`, `go.work*`, `plugins/`, `scripts/sonic-purego.sh`, `scripts/bifrost-version.sh`), which spares PRs and releases a ~16 minute rebuild of the Bifrost UI and Go modules;
 - the `blood-meridian` image layers (the files `blood-meridian/Dockerfile` copies);
@@ -40,7 +39,7 @@ Nothing can read a closed PR's or a released tag's caches, so `cache-cleanup.yml
 
 ```sh
 git submodule update --init       # once: the Plugins checks and the Gateway image need bifrost/
-scripts/check.sh                  # fast parts: bifrost-tags ci-changes plugins client-shared client-plugin pi-extension node quota blood-meridian
+scripts/check.sh                  # fast parts: bifrost-tags ci-changes plugins client-shared client-plugin pi-extension quota blood-meridian
 scripts/check.sh quota            # one part
 scripts/check.sh images e2e       # build the :dev images, smoke test them, check the chart, run e2e
 scripts/check.sh all              # every part
@@ -53,10 +52,9 @@ scripts/check.sh --help           # what each part runs
 | `ci-changes` | `scripts/ci-changes.test.sh`: which checks CI runs for canned lists of changed paths | sh |
 | `plugins` | `go test ./...` in `plugins/`, then `scripts/check-drift.sh` | go, the submodule |
 | `client-shared`, `client-plugin`, `pi-extension` | `bun install --frozen-lockfile` at the root, then typecheck and `bun test ./src` in the package | bun |
-| `node` | the Meridian retention sweep and patch tests (`node --test`) | node |
 | `quota` | `GOWORK=off go vet` and `go test` in `quota-service/` | go, Docker |
 | `blood-meridian` | `blood check`, `blood test` and `blood build` in `blood-meridian/`, through `blood-meridian/scripts/blood`, which installs the pinned Blood release on first use. CI runs it on Ubuntu 24.04 with apt's `clang-19` and `lld-19` | curl, git, clang and ld.lld (Clang 16+), network on first use |
-| `images` | builds `bifrost-meridian:dev`, `ghcr.io/jonmast/meridian:dev`, `ghcr.io/jonmast/blood-meridian:dev` and `ghcr.io/jonmast/quota-service:dev`; `scripts/smoke-test.sh`, `scripts/smoke-test-meridian.sh`, `scripts/smoke-test-blood-meridian.sh`, `scripts/check-chart.sh` | Docker, curl, helm, kubeconform, mikefarah yq v4, the submodule, network (`bifrost-version.sh` asks GitHub for the tag; the Blood Meridian image fetches Blood and the Claude Code CLI) |
+| `images` | builds `bifrost-meridian:dev`, `ghcr.io/jonmast/blood-meridian:dev` and `ghcr.io/jonmast/quota-service:dev`; `scripts/smoke-test.sh`, `scripts/smoke-test-blood-meridian.sh`, `scripts/check-chart.sh` | Docker, curl, helm, kubeconform, mikefarah yq v4, the submodule, network (`bifrost-version.sh` asks GitHub for the tag; the Blood Meridian image fetches Blood and the Claude Code CLI) |
 | `e2e` | `helm dependency build`, then `go test -tags e2e` in `e2e/` against `$E2E_IMAGE` | go, Docker, helm |
 
 **Tools.** `flake.nix` has a dev shell with every tool but Docker. If a tool is missing from PATH and `nix` is installed, `scripts/check.sh` re-runs itself in that shell, or you can enter it yourself with `nix develop`. Go comes from the toolchain each `go.mod` names (`GOTOOLCHAIN=auto`). The flake also carries Clang and lld 19 for Blood, and sets `BLOOD_CC` to the wrapped `clang`. The flake ships Helm 4, while CI pins Helm 3.18. CI pins Bun 1.3.13, and the flake has a newer 1.x.
@@ -82,7 +80,7 @@ To add a test, call `e2e.Start` with the stub Upstreams it needs and any test-on
 
 ## Releasing
 
-Push a `vX.Y.Z` tag. `.github/workflows/release.yml` publishes the Gateway, Quota Service, Meridian and Blood Meridian images, the chart, the OpenCode Client Plugin and the Pi extension at exactly that version. See `docs/runbooks/release.md`.
+Push a `vX.Y.Z` tag. `.github/workflows/release.yml` publishes the Gateway, Quota Service and Blood Meridian images, the chart, the OpenCode Client Plugin and the Pi extension at exactly that version. See `docs/runbooks/release.md`.
 
 ## Bumping Bifrost
 
