@@ -4,9 +4,8 @@ A release is one git tag `vX.Y.Z`. [`release.yml`](../../.github/workflows/relea
 
 - Gateway image `ghcr.io/jonmast/bifrost-with-plugins:X.Y.Z`. No `latest`, `X.Y` or `sha-` tags.
 - Quota Service image `ghcr.io/jonmast/quota-service:X.Y.Z`, same tag rules.
-- Meridian image `ghcr.io/jonmast/meridian:X.Y.Z` (upstream Meridian plus our patch, [ADR 0003](../adr/0003-patched-meridian-image-for-subagent-5m-cache.md)), same tag rules.
 - Blood Meridian image `ghcr.io/jonmast/blood-meridian:X.Y.Z`, same tag rules.
-- Chart `oci://ghcr.io/jonmast/charts/bifrost-meridian` version `X.Y.Z`, with `appVersion` set to the Bifrost version of the `bifrost/` submodule, `bifrost.image.tag: X.Y.Z@sha256:<digest>` and the Quota Service, Meridian and Blood Meridian image tags pinned the same way.
+- Chart `oci://ghcr.io/jonmast/charts/bifrost-meridian` version `X.Y.Z`, with `appVersion` set to the Bifrost version of the `bifrost/` submodule, `bifrost.image.tag: X.Y.Z@sha256:<digest>` and the Quota Service and Blood Meridian image tags pinned the same way.
 - Client Plugin `@jonmast/opencode-bifrost@X.Y.Z` on GitHub Packages npm (`npm.pkg.github.com`). `package.json` is stamped in CI only; `main` keeps `0.0.0` and `private: true`.
 - Pi extension `@jonmast/pi-bifrost@X.Y.Z` on GitHub Packages npm, stamped the same way.
 - A GitHub Release listing the Bifrost version, every image digest and both npm package versions.
@@ -33,9 +32,11 @@ A failed release can be retried by re-running the workflow. A re-run skips publi
 - **Minor:** new Plugins or behaviour changes.
 - **Major:** a breaking change to the values or contract `k8s-conf` relies on.
 
+The first release without Meridian is a major one: upgrading to it deletes the `meridian` Deployment, Service, ConfigMap and PVC, and the chart ignores `meridian.*` and `anthropicUpstream` values. Say so in its release notes and follow the chart README's [upgrade notes](../../charts/bifrost-meridian/README.md#upgrading-from-a-release-with-meridian) in `k8s-conf`. The old `ghcr.io/jonmast/meridian` package gets no new versions; leave its published versions in place for rollbacks.
+
 ## One-time: make the packages public
 
-GHCR creates packages as private on first push. After the first release, make them public so `k8s-conf` can pull without credentials: on GitHub, go to your profile → Packages, open `bifrost-with-plugins`, `quota-service`, `meridian`, `blood-meridian` and `charts/bifrost-meridian`, then Package settings → Change visibility → Public. Later artifacts need the same once.
+GHCR creates packages as private on first push. After the first release, make them public so `k8s-conf` can pull without credentials: on GitHub, go to your profile → Packages, open `bifrost-with-plugins`, `quota-service`, `blood-meridian` and `charts/bifrost-meridian`, then Package settings → Change visibility → Public. Later artifacts need the same once.
 
 Making the npm packages public doesn't remove the need for a token: GitHub Packages npm always wants one with `read:packages` (see [client-plugin/README.md](../../client-plugin/README.md#install)).
 

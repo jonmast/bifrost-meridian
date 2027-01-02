@@ -1,6 +1,6 @@
-# Runbook: rotate Meridian's Claude setup-token
+# Runbook: rotate Blood Meridian's Claude setup-token
 
-Meridian holds one Claude credential for inference ([ADR 0004](../adr/0004-meridian-setup-token-for-inference-login-for-usage.md)): a long-lived token from `claude setup-token`, held in the `meridian-claude-token` Secret (key `token`) and fed to Meridian (and Blood Meridian, if enabled) as its one `MERIDIAN_PROFILES` setup-token profile. Rotate it before it expires, or when Meridian starts returning auth errors. Claude Quota uses a separate Claude Login that Sextant holds ([ADR 0009](../adr/0009-sextant-holds-the-claude-login-for-quota.md), [runbook](claude-login.md)). Rotating the setup-token doesn't affect it.
+Blood Meridian holds one Claude credential for inference, as Meridian did before it ([ADR 0004](../adr/0004-meridian-setup-token-for-inference-login-for-usage.md)): a long-lived token from `claude setup-token`, held in the `meridian-claude-token` Secret (key `token`) and fed to Blood Meridian as its one `MERIDIAN_PROFILES` setup-token profile. Rotate it before it expires, or when Blood Meridian starts returning auth errors. Claude Quota uses a separate Claude Login that Sextant holds ([ADR 0009](../adr/0009-sextant-holds-the-claude-login-for-quota.md), [runbook](claude-login.md)). Rotating the setup-token doesn't affect it.
 
 1. **Mint a new token on the workstation:**
 
@@ -37,29 +37,29 @@ Meridian holds one Claude credential for inference ([ADR 0004](../adr/0004-merid
      sh -c 'T=$(cat); case $T in sk-ant-oat01-*) echo "prefix ok" ;; *) echo "BAD PREFIX" ;; esac; echo "length ${#T}"'
    ```
 
-5. **Restart Meridian.** Reloader is not installed, so env vars built from the Secret only change when the pod restarts:
+5. **Restart Blood Meridian.** Reloader is not installed, so env vars built from the Secret only change when the pod restarts:
 
    ```sh
-   kubectl -n bifrost rollout restart deploy/meridian
-   kubectl -n bifrost rollout status deploy/meridian
+   kubectl -n bifrost rollout restart deploy/blood-meridian
+   kubectl -n bifrost rollout status deploy/blood-meridian
    ```
 
-   The Deployment uses `Recreate`, so Meridian is briefly unavailable while the pod swaps. Sessions survive: they live on the `meridian` PVC.
+   The Deployment uses `Recreate`, so Blood Meridian is unavailable while the pod swaps, and each Session replays or forks from disk once afterwards. Transcripts survive: they live on the `blood-meridian` PVC.
 
-   If Blood Meridian is enabled, it reads the same Secret: restart `deploy/blood-meridian` the same way. It is also briefly unavailable, and each Session replays once afterwards.
-
-6. **Verify a Claude request succeeds through Meridian.** `/health` is not enough: it reports `loggedIn: true` even when the token is truncated. Send a real request (use `127.0.0.1`: Meridian listens on IPv4 only):
+6. **Verify a Claude request succeeds through Blood Meridian.** `/health` is not enough: it doesn't check the token at all. Send a real request. The image has neither `node` nor `curl`, so port-forward to it and send the request from the workstation. The API key goes into a shell variable, never onto the screen:
 
    ```sh
-   kubectl -n bifrost exec deploy/meridian -c app -- node -e '
-   const res = await fetch("http://127.0.0.1:3456/v1/messages", { method: "POST",
-     headers: { "content-type": "application/json", "x-api-key": process.env.MERIDIAN_API_KEY, "anthropic-version": "2023-06-01" },
-     body: JSON.stringify({ model: "sonnet", max_tokens: 16, messages: [{ role: "user", content: "Say ok" }] }) })
-   console.log(res.status, await res.text())'
+   kubectl -n bifrost port-forward deploy/blood-meridian 3456:3456 >/dev/null & PF=$!; sleep 2
+   KEY=$(kubectl -n bifrost get secret meridian-api-key -o jsonpath='{.data.api-key}' | base64 -d)
+   curl -sS -w '\n%{http_code}\n' http://127.0.0.1:3456/v1/messages \
+     -H "x-api-key: $KEY" -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' \
+     -H 'x-session-id: token-check' \
+     -d '{"model":"sonnet","max_tokens":16,"messages":[{"role":"user","content":"Say ok"}]}'
+   unset KEY; kill $PF
    ```
 
-   To check Blood Meridian, whose image has no `node`, run the same command in the Meridian pod with `http://blood-meridian:3456/v1/messages` and an added `"x-session-id": "token-check"` header (it refuses requests without a session id).
+   Blood Meridian refuses a request without a session id, hence `x-session-id`.
 
-   It should print `200` and a message with Claude's reply. A `401` with `authentication_error` (here, or on every Claude request afterwards) most likely means the saved token is truncated: check its length as in step 4, then go back to step 1 and copy both lines.
+   It should print Claude's reply followed by `200`. A `401` with `authentication_error` (here, or on every Claude request afterwards) most likely means the saved token is truncated: check its length as in step 4, then go back to step 1 and copy both lines.
 
 Use the release namespace in place of `bifrost` if it differs.
